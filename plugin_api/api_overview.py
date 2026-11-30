@@ -19,7 +19,7 @@ try:
         resolve_send_video_attachments,
     )
     from ..scheduler import ScheduleGroup
-    from ..shared import format_subscription_count
+    from ..shared import format_subscription_count, safe_block_log
 except ImportError:
     from config import (
         config_get,
@@ -29,7 +29,7 @@ except ImportError:
         resolve_send_video_attachments,
     )
     from scheduler import ScheduleGroup
-    from shared import format_subscription_count
+    from shared import format_subscription_count, safe_block_log
 
 
 class WebAPIOverviewMixin:
@@ -97,7 +97,11 @@ class WebAPIOverviewMixin:
         }
         control = getattr(self.scheduler, "push_control_snapshot", None)
         if callable(control):
-            scheduler_state["push_control"] = await control()
+            try:
+                scheduler_state["push_control"] = await control()
+            except Exception as exc:
+                safe_block_log("warning", f"[NitterTweets] 读取推送控制状态失败: {exc}")
+                scheduler_state["push_control"] = None
         features = {
             "images": resolve_send_image_attachments(self.config),
             "videos": resolve_send_video_attachments(self.config),

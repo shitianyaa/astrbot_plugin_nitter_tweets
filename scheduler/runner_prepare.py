@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
+
 try:
     from ..config import media_only_unavailable_reason
     from ..shared import (
@@ -15,6 +17,7 @@ try:
         safe_block_log,
         sanitize_diagnostic,
     )
+    from ..shared.push_control import PushStopped
     from ..shared.media_status import (
         MEDIA_STATUS_NO_CANDIDATE,
         MEDIA_STATUS_POLICY_SKIPPED,
@@ -43,6 +46,7 @@ except ImportError:
         safe_block_log,
         sanitize_diagnostic,
     )
+    from shared.push_control import PushStopped
     from shared.media_status import (
         MEDIA_STATUS_NO_CANDIDATE,
         MEDIA_STATUS_POLICY_SKIPPED,
@@ -95,6 +99,7 @@ class SchedulerPrepareMixin:
                         tweet_index,
                         seen_map,
                     )
+                    retry_tweet = deepcopy(tweet)
                     try:
                         prepared = await self._interruptible_push_step(
                             lambda: self._prepare_immediate_batch(
@@ -104,7 +109,12 @@ class SchedulerPrepareMixin:
                     except Exception as exc:
                         await self._cleanup_batch_media(current_batch)
                         await self._track_prepare_retry(
-                            group.group_id, result, current_batch, seen_map, str(exc)
+                            group.group_id,
+                            result,
+                            current_batch,
+                            retry_tweet,
+                            seen_map,
+                            str(exc),
                         )
                         current_batch = None
                         continue
@@ -115,6 +125,7 @@ class SchedulerPrepareMixin:
                             current_batch,
                             prepared.media_status,
                             prepared.media_error,
+                            retry_tweet,
                             seen_map,
                             group.group_id,
                         )
@@ -159,22 +170,29 @@ class SchedulerPrepareMixin:
         return pending_batches, immediate_batches_sent
 
     async def _track_prepare_retry(
-        self, group_id, result, batch, seen_map, error
+        self, group_id, result, batch, tweet, seen_map, error
     ) -> None:
-        tweet = batch.tweets[0]
         source = format_subscription_source(batch.username, result.group_type)
         reason = sanitize_diagnostic(redact_instance_urls(error or "没有可用媒体"))
         async with self._push_control_lock:
             self._push_checkpoint()
-            attempts = await self.storage.record_prepare_retry(
-                group_id,
-                batch.username,
-                tweet,
-                batch.instance,
-                result.targets,
-                "媒体准备重试耗尽：" + reason,
-                3,
-            )
+            try:
+                attempts = await self.storage.record_prepare_retry(
+                    group_id,
+                    batch.username,
+                    tweet,
+                    batch.instance,
+                    result.targets,
+                    "媒体准备重试耗尽：" + reason,
+                    3,
+                )
+            except Exception as exc:
+                safe_block_log(
+                    "error",
+                    f"[NitterTweets] 保存媒体重试失败: group={group_id}, "
+                    f"source={source}, status={tweet.status_id}, error={exc}",
+                )
+                raise PushStopped("push_storage_failed") from exc
         if attempts < 3:
             result.media_only_retrying += 1
             safe_block_log(
@@ -299,6 +317,7 @@ class SchedulerPrepareMixin:
         batch: PendingTweetBatch,
         status: str,
         error: str,
+        retry_tweet: TweetItem,
         seen_map: dict[str, list[str]],
         group_id: str,
     ) -> None:
@@ -325,7 +344,9 @@ class SchedulerPrepareMixin:
             )
             return
 
-        await self._track_prepare_retry(group_id, result, batch, seen_map, error)
+        await self._track_prepare_retry(
+            group_id, result, batch, retry_tweet, seen_map, error
+        )
 
     @staticmethod
     def _has_prepared_media(tweets: list[TweetItem]) -> bool:

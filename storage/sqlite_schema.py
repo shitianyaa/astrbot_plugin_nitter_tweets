@@ -497,6 +497,7 @@ class SQLiteSchemaMixin:
         self._merge_scan_watermarks(cursor, legacy_id, default_id)
         for table, keys in (
             ("schedule_sources", "username"),
+            ("schedule_recovery_seen", ("username", "status_id")),
             ("schedule_tweets", "status_id"),
             ("schedule_delivery", ("status_id", "target")),
         ):
@@ -615,6 +616,18 @@ class SQLiteSchemaMixin:
                       SELECT username, status_id FROM seen_tweets
                       WHERE group_id = ? AND handled = 1
                   )
+                """,
+                (default_id, legacy_id),
+            )
+        if table == "schedule_sources":
+            cursor.execute(
+                """
+                UPDATE schedule_sources AS target
+                SET last_success = MAX(target.last_success, legacy.last_success),
+                    history_cutoff = MAX(target.history_cutoff, legacy.history_cutoff)
+                FROM schedule_sources AS legacy
+                WHERE target.group_id = ? AND legacy.group_id = ?
+                  AND target.username = legacy.username
                 """,
                 (default_id, legacy_id),
             )

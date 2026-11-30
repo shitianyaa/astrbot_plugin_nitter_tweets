@@ -222,6 +222,8 @@ class SQLiteMigrationTest(unittest.IsolatedAsyncioTestCase):
                 storage.add_seen_ids("default", "other", ["120"])
                 storage.add_seen_ids("global", "nasa", ["120", "123"], handled=True)
                 storage.add_seen_ids("global", "nasa", ["121", "122"])
+                storage.record_source_success("default", "nasa", 300, 240)
+                storage.record_source_success("global", "nasa", 500, 100)
                 reader = SchedulerConfigReader(
                     {
                         "tweet_groups": [
@@ -234,6 +236,10 @@ class SQLiteMigrationTest(unittest.IsolatedAsyncioTestCase):
                 storage.sync_config_groups(reader.schedule_groups())
 
                 self.assertEqual(storage.get_group_seen_map("global"), {})
+                self.assertEqual(storage.get_schedule_sources("global"), {})
+                self.assertEqual(
+                    storage.get_schedule_sources("default"), {"nasa": (500, 240)}
+                )
                 self.assertEqual(
                     set(storage.get_seen_ids("default", "nasa")),
                     {"120", "121", "122", "123"},

@@ -1545,12 +1545,20 @@ class NitterTweetScheduler(
                         if tweet.status_id not in tweet_ids
                     ),
                 ]
+                history_cutoff = source_states.get(source_key, (0, 0))[1]
+                recovery_ids = (
+                    await self.storage.get_source_recovery_ids(
+                        group_id, source_key, [tweet.status_id for tweet in tweets]
+                    )
+                    if history_cutoff
+                    else set()
+                )
                 new_tweets, historical_unseen_ids = (
                     self._select_new_tweets_after_scan_watermark(
                         tweets,
-                        seen_ids,
+                        [*seen_ids, *recovery_ids],
                         watermark,
-                        history_cutoff=source_states.get(source_key, (0, 0))[1],
+                        history_cutoff=history_cutoff,
                         retry_ids=retry_ids,
                     )
                 )

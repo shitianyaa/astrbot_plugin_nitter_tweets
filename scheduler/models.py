@@ -153,7 +153,7 @@ class ScheduledCheckResult:
     limit_skipped_count: int = 0
     historical_skipped: int = 0
     recovery_observed: int = 0
-    recovered_baselines: int = 0
+    recovered_baselines: set[str] = field(default_factory=set)
     prepare_exhausted: int = 0
     prepare_exhausted_details: list[str] = field(default_factory=list)
     stopped_stage: str = ""
@@ -578,18 +578,9 @@ class ScheduledCheckResult:
         if filter_stats:
             lines.append(f"  过滤统计: {'; '.join(filter_stats)}")
 
-        if self.baseline_rebuilt_users:
-            rebuilt_items = [
-                sanitize_diagnostic(
-                    f"{self._subscription_label(user)} ({count} 个第一页基准 ID)"
-                )
-                for user, count in self.baseline_rebuilt_users.items()
-            ]
-            lines.append(
-                "  基准重建: "
-                + _format_limited_values(rebuilt_items, limit=5, separator="; ")
-                + sanitize_diagnostic(self._baseline_rebuild_notice())
-            )
+        lines.extend(
+            "  " + sanitize_diagnostic(line) for line in self._baseline_rebuild_lines()
+        )
 
         if self.baseline_rebuild_failed_users:
             failed_rebuilds = [
@@ -674,15 +665,30 @@ class ScheduledCheckResult:
             return f"List {user[5:]}"
         return self._failure_label(user)
 
-    def _baseline_rebuild_notice(self) -> str:
-        if self.recovered_baselines == len(self.baseline_rebuilt_users):
-            return "；恢复检查已跳过积压，下轮继续增量推送"
-        if self.max_tweets_per_check <= 0:
-            return "；未配置单轮推送上限，本轮未推送并自动重建基准，旧积压可能被跳过"
-        return (
-            f"；已按单轮推送上限 {self.max_tweets_per_check} 条处理并自动重建基准，"
-            "旧积压可能被跳过"
-        )
+    def _baseline_rebuild_lines(self) -> list[str]:
+        recovered = []
+        incomplete = []
+        for user, count in self.baseline_rebuilt_users.items():
+            items = recovered if user in self.recovered_baselines else incomplete
+            items.append(f"{self._subscription_label(user)} {count} 个第一页基线 ID")
+        lines = []
+        if recovered:
+            lines.append(
+                "恢复检查，已重建基线: "
+                + _format_limited_values(recovered)
+                + "；已跳过积压，下轮继续增量推送"
+            )
+        if incomplete:
+            limit = self.max_tweets_per_check
+            handling = (
+                f"按单轮上限 {limit} 条处理" if limit else "未配置单轮上限，本轮未推送"
+            )
+            lines.append(
+                "扫描未完整，自动重建基准: "
+                + _format_limited_values(incomplete)
+                + f"；{handling}，旧积压可能被跳过"
+            )
+        return lines
 
     def format_message(self, title: str = "Nitter 定时检查结果") -> str:
         lines = [
@@ -737,16 +743,7 @@ class ScheduledCheckResult:
             ]
             lines.append("首次记录: " + _format_limited_values(items))
 
-        if self.baseline_rebuilt_users:
-            items = [
-                f"{self._subscription_label(user)} {count} 个第一页基线 ID"
-                for user, count in self.baseline_rebuilt_users.items()
-            ]
-            lines.append(
-                "扫描未完整，自动重建基准: "
-                + _format_limited_values(items, separator="; ")
-                + self._baseline_rebuild_notice()
-            )
+        lines.extend(self._baseline_rebuild_lines())
 
         if self.baseline_rebuild_failed_users:
             items = [

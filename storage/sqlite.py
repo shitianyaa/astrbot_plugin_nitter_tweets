@@ -616,6 +616,19 @@ class SQLiteStorage(SQLiteSchemaMixin, SQLiteSerdeMixin, SQLiteScheduleMixin):
             self._add_seen_ids_unlocked(group_id, username, seen_ids)
         self._set_scan_watermark_unlocked(group_id, username, status_ids)
         if recovered_at:
+            assert self.conn is not None
+            self.conn.executemany(
+                "INSERT OR IGNORE INTO schedule_recovery_seen VALUES (?, ?, ?)",
+                [
+                    (
+                        normalize_stable_group_id(group_id),
+                        normalize_seen_account_key(username),
+                        sid,
+                    )
+                    for sid in seen_ids
+                    if sid
+                ],
+            )
             self._record_source_success_unlocked(
                 normalize_stable_group_id(group_id),
                 normalize_seen_account_key(username),
@@ -1193,6 +1206,7 @@ for _method_name in (
     "record_source_success",
     "expire_source_baseline",
     "get_schedule_tweet_states",
+    "get_source_recovery_ids",
     "mark_schedule_tweets",
     "get_prepare_retries",
     "record_prepare_retry",

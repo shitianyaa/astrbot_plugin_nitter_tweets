@@ -10,13 +10,15 @@ function renderRailStatus() {
   const p = state.overview; if (!p) return;
   const s = p.scheduler || {}; const c = p.counts || {};
   const inv = c.invalid_push_targets || 0;
-  const running = !!s.running && !!s.schedule_enabled && !s.push_control?.paused;
+  const running = !!s.running && !!s.schedule_enabled && s.push_control !== null && !s.push_control?.paused;
   const el = els.railSchedulerStatus;
   if (!el) return;
   const cls = inv > 0 ? "danger" : running ? "ok" : "warn";
   const text = inv > 0
     ? `${inv} 个失效目标`
-    : running ? "运行中" : (s.running ? "调度已停用" : "调度器未启动");
+    : s.push_control?.paused ? "推送已暂停"
+      : s.push_control === null ? "推送状态暂不可用"
+      : running ? "运行中" : (s.running ? "调度已停用" : "调度器未启动");
   el.className = `badge-env ${cls}`;
   el.replaceChildren(h("span", { class: "dot-live" }), h("span", { text }));
   // 三个旧 pill 的语义合并进徽标 title，悬停即可看到细分状态
@@ -105,7 +107,7 @@ function renderOverview() {
 
   // ---- 2. Hero 卡：定时推送服务管道 ----
   const control = s.push_control;
-  const running = !!s.running && !!s.schedule_enabled && !control?.paused;
+  const running = !!s.running && !!s.schedule_enabled && control !== null && !control?.paused;
   const active = control?.active;
   const phaseLabels = { fetch: "抓取订阅", prepare: "准备内容", send: "发送", stopping: "停止收尾" };
   const lastCheck = s.last_check_at ? relativeTime(s.last_check_at) : "暂无记录";
@@ -125,13 +127,14 @@ function renderOverview() {
         h("h2", { text: "定时推送服务管道" }),
         h("span", {
           class: `badge-status ${running ? "ready" : "warn"}`,
-          text: control?.paused ? "推送已暂停" : running ? "正常运行中" : (s.running ? "调度已停用" : "调度器未启动"),
+          text: control === null ? "推送状态暂不可用" : control?.paused ? "推送已暂停"
+            : running ? "正常运行中" : (s.running ? "调度已停用" : "调度器未启动"),
         }),
         h("span", { class: "branch-tag", text: `${cfg.check_interval_minutes || 0} 分钟轮询检查` }),
       ]),
       h("div", {
         class: "hero-desc",
-        text: running
+        text: control === null ? "暂时无法读取推送控制状态。" : running
           ? `定时调度引擎运行正常。活跃分组已挂载 ${c.watch_users || 0} 位博主、${c.watch_queries || 0} 个搜索源与 ${c.watch_lists || 0} 个 List，通过 Nitter 实例抓取并分发。`
           : control?.paused ? "全局暂停已生效。" : "调度引擎当前未在运行定时检查，请检查插件配置中的调度开关与分组启用状态。",
       }),
@@ -595,6 +598,7 @@ function openHistoryDetail(recordId) {
       renderErrorTerminal(r.delivery_error, {
         title: `delivery_trace_#${r.id}.log`,
         status: r.delivery_status === "partial_failed" ? "PARTIAL" : "FAILED",
+        uncertain: r.delivery_status === "uncertain",
       }),
     ]) : null,
   ]);

@@ -127,7 +127,14 @@ class SchedulerSendMixin:
         completed = {}
 
         def record_completed(chunk_ids, outcome):
-            completed.update((sid, outcome) for sid in chunk_ids)
+            for row in self._scheduled_delivery_rows(chunk_ids, outcome):
+                previous = completed.get(row[0])
+                # An enclosing split result can be less precise than a confirmed part.
+                confirmed = row[3] and row[1] in {"success", "partial_failed"}
+                if previous is None or (
+                    confirmed and (not previous[3] or previous[1] == "failed")
+                ):
+                    completed[row[0]] = row
 
         ids_token = platform_tweet_ids.set(tuple(ids))
         completed_token = platform_chunk_completed.set(record_completed)
@@ -147,18 +154,17 @@ class SchedulerSendMixin:
         finally:
             platform_chunk_completed.reset(completed_token)
             platform_tweet_ids.reset(ids_token)
-        history_ids = set(
-            self._delivery_history_status_ids(outcome, [tweet for _, _, tweet in items])
-        )
-        status = self._delivery_history_status(outcome)
-        error = self._delivery_history_error(outcome)
+        rows = self._scheduled_delivery_rows(ids, outcome)
         await self._settle_scheduled_target(
-            group_id,
-            target,
-            [(sid, status, error, sid in history_ids) for sid in ids],
-            scope=scope,
+            group_id, target, [completed.get(row[0], row) for row in rows], scope=scope
         )
         return outcome
+
+    def _scheduled_delivery_rows(self, ids, outcome):
+        history_ids = set(self._delivery_history_ids(outcome, ids))
+        status = self._delivery_history_status(outcome)
+        error = self._delivery_history_error(outcome)
+        return [(sid, status, error, sid in history_ids) for sid in ids]
 
     async def _settle_interrupted_target(
         self, group_id, target, ids, completed, scope, *, error=None
@@ -167,15 +173,7 @@ class SchedulerSendMixin:
         unsent = []
         for sid in ids:
             if sid in completed:
-                outcome = completed[sid]
-                rows.append(
-                    (
-                        sid,
-                        self._delivery_history_status(outcome),
-                        self._delivery_history_error(outcome),
-                        True,
-                    )
-                )
+                rows.append(completed[sid])
             elif sid in self._active_push.submitted_ids:
                 rows.append((sid, "uncertain", "发送中断，平台投递结果待核实", True))
             elif error is not None:
@@ -1045,7 +1043,11 @@ class SchedulerSendMixin:
     @classmethod
     def _delivery_history_status_ids(cls, outcome, tweets) -> tuple[str, ...]:
         """Return the tweet IDs that should be persisted for this outcome."""
-        available = cls._status_ids_for_history(tweets)
+        return cls._delivery_history_ids(outcome, cls._status_ids_for_history(tweets))
+
+    @classmethod
+    def _delivery_history_ids(cls, outcome, available) -> tuple[str, ...]:
+        available = tuple(available)
         if cls._delivery_is_complete(outcome):
             return available
         status = str(getattr(outcome, "delivery_status", "") or "").strip().lower()

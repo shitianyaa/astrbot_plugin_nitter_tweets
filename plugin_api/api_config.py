@@ -95,7 +95,10 @@ class WebAPIConfigMixin:
         result = await self.update_config_items({"changes": {key: data.get("value")}})
         if not result.get("success"):
             return result
-        return self._ok(key=key, value=result["values"][key])
+        response = self._ok(key=key, value=result["values"][key])
+        if "warning" in result:
+            response["warning"] = result["warning"]
+        return response
 
     async def update_config_items(self, data: dict[str, Any]) -> dict[str, Any]:
         changes = data.get("changes")

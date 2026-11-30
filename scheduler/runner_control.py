@@ -50,6 +50,7 @@ class SchedulerControlMixin:
         self._paused_groups: set[str] = set()
         self._active_push: ActivePushCheck | None = None
         self._push_switch_snapshot: bool | None = None
+        self._push_switch_off_pending = False
         self._last_push_stats: dict[str, dict] = {}
         self._push_stopping = False
 
@@ -75,9 +76,15 @@ class SchedulerControlMixin:
         enabled = self._push_config_enabled()
         if not enabled and self._active_push is not None:
             self._active_push.stop.set()
-        if enabled == self._push_switch_snapshot:
+        if not enabled and self._push_switch_snapshot is not False:
+            self._push_switch_off_pending = True
+        if enabled == self._push_switch_snapshot and not self._push_switch_off_pending:
             return
         async with self._push_control_lock:
+            if self._push_switch_off_pending:
+                await self.storage.sync_push_switch(False, [])
+                self._push_switch_snapshot = False
+                self._push_switch_off_pending = False
             enabled = self._push_config_enabled()
             if enabled == self._push_switch_snapshot:
                 return

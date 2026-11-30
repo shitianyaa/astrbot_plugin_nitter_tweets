@@ -179,7 +179,7 @@ class SchedulerSeenMixin:
             )
             return
         result.baseline_rebuilt_users[username] = count
-        result.recovered_baselines += 1
+        result.recovered_baselines.add(username)
         result.recovery_observed += len(set(fetched.scanned_status_ids))
         result.source_statuses[username] = SourceStatus.BASELINE_REBUILT
 
@@ -201,9 +201,9 @@ class SchedulerSeenMixin:
         anchor_times = [
             stamp for sid in anchors if (stamp := cls._snowflake_timestamp(sid))
         ]
-        # A normal out-of-order result may be slightly older than the anchor.
-        # Require both timestamps to predate the entire anchor window by a day.
-        recent_floor = min(anchor_times, default=0) - 86400
+        # A recovery cutoff takes precedence so late arrivals since recovery
+        # remain eligible even after the anchors have moved forward.
+        history_floor = history_cutoff or (min(anchor_times, default=0) - 86400)
         new_tweets: list[TweetItem] = []
         historical: list[str] = []
 
@@ -217,13 +217,7 @@ class SchedulerSeenMixin:
                 if (
                     published
                     and snowflake
-                    and (
-                        max(published, snowflake) < recent_floor
-                        or (
-                            history_cutoff
-                            and max(published, snowflake) < history_cutoff
-                        )
-                    )
+                    and (max(published, snowflake) < history_floor)
                     and not tweet.is_retweet
                 ):
                     historical.append(status_id)

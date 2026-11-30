@@ -312,6 +312,7 @@ function groupPushControls(groupId, control, expandedChecks) {
     ]),
     sources.length ? sourceList : h("div", { text: "暂无成功检查记录" }),
     remaining > 0 ? h("button", {
+      id: `${sourcesId}-toggle`,
       class: "btn btn-sm gc-checks-more", type: "button",
       "aria-controls": sourcesId, "aria-expanded": String(showAll),
       text: showAll ? "收起来源" : showMoreLabel,
@@ -333,7 +334,7 @@ function groupPushControls(groupId, control, expandedChecks) {
   return h("div", { class: "gc-push-controls" }, [
     h("div", { class: "gc-push-toolbar" }, [
       h("button", {
-        class: "btn btn-sm gc-checks-toggle", type: "button",
+        id: `${panelId}-toggle`, class: "btn btn-sm gc-checks-toggle", type: "button",
         "aria-controls": panelId, "aria-expanded": String(expanded),
         onClick: e => {
           e.stopPropagation();
@@ -342,7 +343,7 @@ function groupPushControls(groupId, control, expandedChecks) {
         },
       }, [iconEl("chevron", 14), "最近检查"]),
       h("button", {
-        class: "btn btn-sm gc-pause-btn", type: "button",
+        id: `${panelId}-pause`, class: "btn btn-sm gc-pause-btn", type: "button",
         text: control.group_paused ? "解除分组暂停" : "暂停推送",
         onClick: e => { e.stopPropagation(); changePushPause(groupId, !control.group_paused, e.currentTarget); },
       }),
@@ -1090,7 +1091,7 @@ async function saveGroup(gid, successText = "分组已保存") {
       // update 响应自带最新分组（与 web/groups 同一序列化），原位替换省一次拉取
       state.groups = state.groups.map(g => (g.group_id === res.group.group_id ? res.group : g));
       try {
-        state.overview = await apiGet("web/overview");
+        await reloadOverviewData();
       } catch (err) {
         await reloadGroupState();
       }

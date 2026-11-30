@@ -181,6 +181,11 @@ class StorageAdapter:
             SQLiteStorage.expire_source_baseline, group_id, username
         )
 
+    async def get_source_recovery_ids(self, group_id, username, status_ids):
+        return await self._schedule_call(
+            SQLiteStorage.get_source_recovery_ids, group_id, username, status_ids
+        )
+
     async def get_schedule_tweet_states(self, group_id, status_ids):
         return await self._schedule_call(
             SQLiteStorage.get_schedule_tweet_states, group_id, status_ids

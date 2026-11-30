@@ -1515,6 +1515,11 @@ input[type="number"] { -moz-appearance: textfield; }
   color: #f87171;
   border: 1px solid rgba(239, 68, 68, 0.3);
 }
+.mac-terminal-status-badge.warn {
+  background: rgba(245, 158, 11, 0.15);
+  color: #fbbf24;
+  border: 1px solid rgba(245, 158, 11, 0.3);
+}
 .mac-terminal-status-badge .status-dot {
   width: 5px;
   height: 5px;

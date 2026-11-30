@@ -27,6 +27,12 @@ class SQLiteScheduleMixin:
             )
         """)
         cursor.execute("""
+            CREATE TABLE IF NOT EXISTS schedule_recovery_seen (
+                group_id TEXT NOT NULL, username TEXT NOT NULL, status_id TEXT NOT NULL,
+                PRIMARY KEY (group_id, username, status_id)
+            )
+        """)
+        cursor.execute("""
             CREATE TABLE IF NOT EXISTS schedule_delivery (
                 group_id TEXT NOT NULL, status_id TEXT NOT NULL, target TEXT NOT NULL,
                 state TEXT NOT NULL,
@@ -120,6 +126,22 @@ class SQLiteScheduleMixin:
             "WHERE group_id = ? AND username = ? AND state = 'retry'",
             (group_id, username),
         )
+
+    def get_source_recovery_ids(
+        self, group_id: str, username: str, status_ids: list[str]
+    ) -> set[str]:
+        assert self.conn is not None
+        seen = set()
+        for start in range(0, len(status_ids), 400):
+            chunk = status_ids[start : start + 400]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = self.conn.execute(
+                f"SELECT status_id FROM schedule_recovery_seen "
+                f"WHERE group_id = ? AND username = ? AND status_id IN ({placeholders})",
+                (group_id, username, *chunk),
+            )
+            seen.update(row[0] for row in rows)
+        return seen
 
     def get_schedule_tweet_states(
         self, group_id: str, status_ids: list[str]
@@ -326,7 +348,12 @@ class SQLiteScheduleMixin:
 
     def _clear_schedule_runtime(self, group_id: str | None) -> None:
         assert self.conn is not None
-        for table in ("schedule_sources", "schedule_tweets", "schedule_delivery"):
+        for table in (
+            "schedule_sources",
+            "schedule_tweets",
+            "schedule_delivery",
+            "schedule_recovery_seen",
+        ):
             if group_id is None:
                 self.conn.execute(f"DELETE FROM {table}")
             else:

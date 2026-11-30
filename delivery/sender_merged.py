@@ -413,17 +413,20 @@ class SenderMergedForwardMixin:
                 )
                 index = tweet_start_index
                 for offset, part in enumerate(parts):
-                    part_outcome = await self._send_merged_forward_chunk_to_umo(
-                        context,
-                        umo,
-                        part,
-                        group_label if offset == 0 else "",
-                        batch_summary if offset == 0 else "",
-                        tweet_start_index=index,
-                        media_only=media_only,
-                        omit_status_url=omit_status_url,
-                        hide_original_when_translated=hide_original_when_translated,
-                        link_style=link_style,
+                    part_outcome = await send_platform_chunk(
+                        self._status_ids_from_batches(part),
+                        lambda: self._send_merged_forward_chunk_to_umo(
+                            context,
+                            umo,
+                            part,
+                            group_label if offset == 0 else "",
+                            batch_summary if offset == 0 else "",
+                            tweet_start_index=index,
+                            media_only=media_only,
+                            omit_status_url=omit_status_url,
+                            hide_original_when_translated=hide_original_when_translated,
+                            link_style=link_style,
+                        ),
                     )
                     split_omitted_videos += part_outcome.omitted_videos
                     part_delivered = tuple(

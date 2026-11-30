@@ -121,6 +121,17 @@ def test_scheduler_state_exposes_last_check_at():
     assert payload["push_stats"] == {"total": 0, "success": 0, "success_rate": None}
 
 
+def test_push_control_snapshot_failure_keeps_overview_available():
+    class BrokenControl(_Scheduler):
+        async def push_control_snapshot(self):
+            raise OSError("storage busy")
+
+    payload = asyncio.run(_make_overview_api(BrokenControl()).build_overview())
+    assert payload["success"]
+    assert payload["scheduler"]["push_control"] is None
+    assert payload["counts"]["groups"] == 0
+
+
 def test_scheduler_state_last_check_at_defaults_to_none():
     class _BareScheduler:
         is_running = False

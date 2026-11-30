@@ -11,6 +11,11 @@ import pytest
 from delivery.outcomes import SendAttempt, SendOutcome
 from delivery.sender import TweetSender
 from rendering.tweets import TweetMessageRenderer
+from shared.push_control import (
+    PushStopped,
+    platform_chunk_completed,
+    platform_tweet_ids,
+)
 from shared.utils import TweetItem, TweetMedia
 
 
@@ -596,6 +601,48 @@ async def test_umo_forward_remainder_only_after_partial_split():
     assert len(direct_payloads) == 1
     assert [t.link for t in direct_payloads[0]] == [t.link for t in tweets[2:]]
     assert outcome.delivery_status == "partial_failed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("merged", [False, True])
+async def test_recursive_forward_preserves_left_receipt_when_right_stops(merged):
+    sender = TweetSender.__new__(TweetSender)
+    sender.FORWARD_SPLIT_MIN_TWEETS = 1
+    sender.renderer = MagicMock()
+    sender.renderer.build_nodes_for_uin.return_value = "nodes"
+    sender.renderer.build_merged_nodes_for_uin.return_value = "nodes"
+    sender.send_video_attachments = False
+    first, second = _tweets(2)
+    rejected = SendAttempt(
+        success=False,
+        retryable=True,
+        error="ActionFailed: retcode=1200 发送转发消息（res_id：x 失败",
+    )
+    sender._send_context_message = AsyncMock(
+        side_effect=[rejected, SendAttempt(success=True), PushStopped("push_paused")]
+    )
+    observed = []
+    token = platform_chunk_completed.set(
+        lambda ids, outcome: observed.append((ids, outcome.success))
+    )
+    ids_token = platform_tweet_ids.set((first.status_id, second.status_id))
+    try:
+        with pytest.raises(PushStopped):
+            if merged:
+                await sender._send_merged_forward_chunk_to_umo(
+                    MagicMock(),
+                    "aiocqhttp:GroupMessage:1",
+                    [("u", "", [first, second])],
+                    "",
+                )
+            else:
+                await sender._send_forward_chunk_to_umo(
+                    MagicMock(), "aiocqhttp:GroupMessage:1", "u", "", [first, second]
+                )
+    finally:
+        platform_tweet_ids.reset(ids_token)
+        platform_chunk_completed.reset(token)
+    assert observed == [((first.status_id,), True)]
 
 
 @pytest.mark.asyncio
