@@ -140,10 +140,14 @@ function renderGroupCards() {
     els.groupsGrid.replaceChildren(h("div", { class: "panel empty-note", text: "暂无分组，点击右上角新建。" }));
     return;
   }
-  els.groupsGrid.replaceChildren(...state.groups.map(g => groupCard(g)));
+  const expandedChecks = new Set(
+    [...els.groupsGrid.querySelectorAll('.gc-push-controls button[aria-expanded="true"]')]
+      .map(button => button.getAttribute("aria-controls")),
+  );
+  els.groupsGrid.replaceChildren(...state.groups.map(g => groupCard(g, expandedChecks)));
 }
 
-function groupCard(g) {
+function groupCard(g, expandedChecks) {
   const d = state.groupDrafts[g.group_id] || snapshotGroup(g);
   const control = state.overview?.scheduler?.push_control?.groups?.[g.group_id];
   const pushStatus = control?.paused ? "已暂停" : !d.enabled ? "已停用"
@@ -269,22 +273,81 @@ function groupCard(g) {
         onClick: e => { e.stopPropagation(); openGroupSheet(g.group_id); },
       }),
     ]),
-    control ? h("button", {
-      class: "btn btn-sm", type: "button",
-      text: control.group_paused ? "解除分组暂停" : "暂停分组",
-      onClick: e => { e.stopPropagation(); changePushPause(g.group_id, !control.group_paused, e.currentTarget); },
+    control ? groupPushControls(g.group_id, control, expandedChecks) : null,
+  ]);
+}
+
+function groupPushControls(groupId, control, expandedChecks) {
+  const panelId = `gc-checks-${groupId}`;
+  const expanded = expandedChecks.has(panelId);
+  const sourcesId = `${panelId}-sources`;
+  const previewLimit = 5;
+  const pending = new Set(control.pending || []);
+  const lastSuccess = control.last_success || {};
+  const sources = [...new Set([...pending, ...Object.keys(lastSuccess)])];
+  const remaining = sources.length - previewLimit;
+  const showAll = remaining > 0 && expandedChecks.has(sourcesId);
+  const rows = sources.map((source, index) => {
+    const stamp = Object.hasOwn(lastSuccess, source) ? lastSuccess[source] : null;
+    const awaitingBaseline = pending.has(source);
+    return h("div", { class: "gc-checks-source", hidden: index >= previewLimit && !showAll }, [
+      h("span", { text: source }),
+      h("span", { class: "gc-checks-result" }, [
+        awaitingBaseline ? h("span", { text: "待重建基线" }) : null,
+        stamp ? h("span", { class: "gc-checks-time", text: formatDateTime(stamp), title: "上次成功检查" }) : null,
+      ]),
+    ]);
+  });
+  const sourceList = h("div", {
+    id: sourcesId, class: "gc-checks-sources", tabindex: showAll ? "0" : null,
+  }, rows);
+  const showMoreLabel = `查看其余 ${remaining} 个来源`;
+  const panel = h("div", { id: panelId, class: "gc-checks-panel", hidden: !expanded }, [
+    h("div", { class: "gc-checks-stats" }, [
+      h("span", { text: `历史过滤 ${control.historical_skipped || 0}` }),
+      control.recovery_observed ? h("span", { text: `恢复扫描 ${control.recovery_observed}` }) : null,
+      control.limit_skipped ? h("span", { text: `超额跳过 ${control.limit_skipped}` }) : null,
+      h("span", { text: `待重试 ${control.preparation_retries || 0}` }),
+      h("span", { text: `重试耗尽 ${control.preparation_exhausted || 0}` }),
+    ]),
+    sources.length ? sourceList : h("div", { text: "暂无成功检查记录" }),
+    remaining > 0 ? h("button", {
+      class: "btn btn-sm gc-checks-more", type: "button",
+      "aria-controls": sourcesId, "aria-expanded": String(showAll),
+      text: showAll ? "收起来源" : showMoreLabel,
+      onClick: e => {
+        e.stopPropagation();
+        const button = e.currentTarget;
+        const reveal = button.getAttribute("aria-expanded") === "false";
+        rows.slice(previewLimit).forEach(row => { row.hidden = !reveal; });
+        if (reveal) sourceList.tabIndex = 0;
+        else {
+          sourceList.removeAttribute("tabindex");
+          sourceList.scrollTop = 0;
+        }
+        button.setAttribute("aria-expanded", String(reveal));
+        button.textContent = reveal ? "收起来源" : showMoreLabel;
+      },
     }) : null,
-    control ? h("details", { class: "hint" }, [
-      h("summary", { text: "最近检查与重试" }),
-      h("div", { text: [
-        "历史跳过 " + (control.historical_skipped || 0),
-        "待重试 " + (control.preparation_retries || 0),
-        "重试耗尽 " + (control.preparation_exhausted || 0),
-      ].join(" · ") }),
-      ...(control.pending || []).map(source => h("div", { text: source + " · 待重建基线" })),
-      ...Object.entries(control.last_success || {}).map(([source, stamp]) =>
-        h("div", { text: source + " · " + formatDateTime(stamp) })),
-    ]) : null,
+  ]);
+  return h("div", { class: "gc-push-controls" }, [
+    h("div", { class: "gc-push-toolbar" }, [
+      h("button", {
+        class: "btn btn-sm gc-checks-toggle", type: "button",
+        "aria-controls": panelId, "aria-expanded": String(expanded),
+        onClick: e => {
+          e.stopPropagation();
+          panel.hidden = !panel.hidden;
+          e.currentTarget.setAttribute("aria-expanded", String(!panel.hidden));
+        },
+      }, [iconEl("chevron", 14), "最近检查"]),
+      h("button", {
+        class: "btn btn-sm gc-pause-btn", type: "button",
+        text: control.group_paused ? "解除分组暂停" : "暂停推送",
+        onClick: e => { e.stopPropagation(); changePushPause(groupId, !control.group_paused, e.currentTarget); },
+      }),
+    ]),
+    panel,
   ]);
 }
 

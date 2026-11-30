@@ -19,7 +19,7 @@ from media_support.client import SchedulerFetchResult
 from rendering import TweetMessageRenderer
 from scheduler import NitterTweetScheduler
 from shared.push_control import before_platform_send, send_platform_chunk
-from shared import TweetItem, TweetMedia
+from shared import TweetItem, TweetMedia, log_buffer
 from storage import SQLiteStorage, StorageAdapter
 
 
@@ -925,12 +925,22 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         ]
         checking = asyncio.create_task(scheduler.run_check())
         await asyncio.wait_for(first_request.wait(), 3)
+        cursor = log_buffer.next_seq() - 1
         await asyncio.wait_for(scheduler.set_push_paused("", True), 3)
         self.assertFalse(checking.done())
         release.set()
-        self.assertEqual(
-            (await asyncio.wait_for(checking, 3)).skipped_reason, "push_paused"
+        result = await asyncio.wait_for(checking, 3)
+        self.assertEqual(result.skipped_reason, "push_paused")
+        logs = "\n".join(
+            line for entry in log_buffer.snapshot(cursor) for line in entry["lines"]
         )
+        self.assertIn("推文检查中止", logs)
+        self.assertIn("停止阶段: 发送，已提交平台请求 1 次", logs)
+        self.assertIn("已记录投递: 成功 1 条", logs)
+        self.assertIn("入选 2", logs)
+        self.assertNotIn("无新推文", logs)
+        self.assertIn("本批未提交 1 条", logs)
+        self.assertNotIn("推文检查任务完成", logs)
         self.assertEqual(len(submitted), 1)
         history = await scheduler.storage.get_push_history("global")
         self.assertEqual(
@@ -958,10 +968,13 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         scheduler = self._create_scheduler(config, nitter=nitter, sender=sender)
         await scheduler.run_check()
         nitter.tweets_by_user["NASA"].insert(0, self._make_tweet("NASA", "102"))
+        cursor = log_buffer.next_seq() - 1
         with patch.object(
             scheduler.storage,
             "settle_schedule_delivery",
-            side_effect=OSError("disk full"),
+            side_effect=OSError(
+                "disk full token=synthetic-secret https://private.example.test/storage"
+            ),
         ):
             stopped = await scheduler.run_check()
         self.assertEqual(stopped.skipped_reason, "push_storage_failed")
@@ -970,6 +983,16 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(await scheduler.storage.get_push_history("global"), [])
         await scheduler.run_check()
+        logs = "\n".join(
+            line for entry in log_buffer.snapshot(cursor) for line in entry["lines"]
+        )
+        self.assertIn(
+            f"保存投递结果失败: group={stopped.group_id}, source=@NASA, error=disk full",
+            logs,
+        )
+        self.assertIn(f"group={stopped.group_id}，投递待核实 1 条", logs)
+        self.assertNotIn("synthetic-secret", logs)
+        self.assertNotIn("private.example.test", logs)
         self.assertEqual(
             [(item[0], item[3]) for item in sender.sent],
             [(first, ["102"]), (second, ["102"])],
@@ -1000,6 +1023,15 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         restored = self._create_scheduler(config, nitter=nitter)
         result = await restored.run_check()
         self.assertIn("NASA", result.baseline_rebuilt_users)
+        self.assertEqual(result.recovery_observed, 2)
+        self.assertEqual(result.historical_skipped, 0)
+        self.assertIn(
+            "恢复扫描: 共观察到 2 条推文", result.format_structured_task_log()
+        )
+        stats = (await restored.push_control_snapshot())["groups"][result.group_id]
+        self.assertEqual(stats["recovery_observed"], 2)
+        self.assertEqual(stats["historical_skipped"], 0)
+        self.assertEqual(stats["limit_skipped"], 0)
         self.assertEqual(restored.media.attached, 0)
         self.assertEqual(restored.sender.sent, [])
 
@@ -1058,7 +1090,7 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         await scheduler.set_push_paused("", True)
         await scheduler.set_push_paused("", False)
         result = await scheduler.run_check()
-        self.assertEqual(result.recovery_skipped, len(backlog))
+        self.assertEqual(result.recovery_observed, len(backlog))
         self.assertIn(
             old_outside_watermark.status_id,
             await scheduler.storage.get_seen_ids("global", "NASA"),
@@ -1109,12 +1141,44 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         scheduler = self._create_scheduler(config, nitter=nitter, media=media)
         await scheduler.run_check()
         nitter.tweets_by_user["NASA"].insert(0, self._make_tweet("NASA", "102"))
-        self.assertEqual((await scheduler.run_check()).media_only_retrying, 1)
+        original_prepare = media.attach_media_with_results
+
+        async def fail_preparation(tweets):
+            await original_prepare(tweets)
+            raise OSError("temporary media timeout")
+
+        cursor = log_buffer.next_seq() - 1
+        with patch.object(
+            media, "attach_media_with_results", side_effect=fail_preparation
+        ):
+            result = await scheduler.run_check()
+        self.assertEqual(result.media_only_retrying, 1)
+        self.assertFalse(result.failed_users)
+        debug = "\n".join(
+            line
+            for entry in log_buffer.snapshot(cursor, ring="debug")
+            for line in entry["lines"]
+        )
+        main = "\n".join(
+            line for entry in log_buffer.snapshot(cursor) for line in entry["lines"]
+        )
+        self.assertIn(
+            "source=@NASA, status=102, attempts=1/3, error=temporary media timeout",
+            debug,
+        )
+        self.assertIn("媒体待重试 1 条", main)
+        self.assertNotIn("temporary media timeout", main)
         nitter.tweets_by_user["NASA"].pop(0)
         scheduler.storage.close()
         restored = self._create_scheduler(config, nitter=nitter, media=media)
         self.assertEqual((await restored.run_check()).media_only_retrying, 1)
+        cursor = log_buffer.next_seq() - 1
         self.assertEqual((await restored.run_check()).prepare_exhausted, 1)
+        main = "\n".join(
+            line for entry in log_buffer.snapshot(cursor) for line in entry["lines"]
+        )
+        self.assertIn("媒体准备重试耗尽 1 条", main)
+        self.assertIn("@NASA（推文 102）没有可用媒体", main)
         await restored.run_check()
         self.assertEqual(media.attached, 3)
         history = await restored.storage.get_push_history(group_id="global")

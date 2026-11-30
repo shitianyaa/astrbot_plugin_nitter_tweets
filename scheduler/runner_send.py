@@ -15,6 +15,7 @@ from astrbot.api import logger
 try:
     from ..shared.push_control import (
         PushStopped,
+        before_platform_send,
         platform_chunk_completed,
         platform_tweet_ids,
         wait_before_platform_retry,
@@ -22,6 +23,7 @@ try:
 except ImportError:
     from shared.push_control import (
         PushStopped,
+        before_platform_send,
         platform_chunk_completed,
         platform_tweet_ids,
         wait_before_platform_retry,
@@ -106,9 +108,20 @@ class SchedulerSendMixin:
             for tweet in tweets
         ]
         ids = [tweet.status_id for _, _, tweet in items]
+        sources = scheduler_format_limited_values(
+            [
+                format_subscription_source(batch.username, check.result.group_type)
+                for batch, _ in batches
+            ],
+            limit=3,
+        )
+        scope = f"group={group_id}, source={sources}"
         try:
             await self.storage.begin_schedule_delivery(group_id, target, items)
         except Exception as exc:
+            safe_block_log(
+                "error", f"[NitterTweets] 保存待发送记录失败: {scope}, error={exc}"
+            )
             raise PushStopped("push_storage_failed") from exc
         check.submitted_ids.clear()
         completed = {}
@@ -122,11 +135,13 @@ class SchedulerSendMixin:
             self._push_checkpoint()
             outcome = await send()
         except (PushStopped, asyncio.CancelledError):
-            await self._settle_interrupted_target(group_id, target, ids, completed)
+            await self._settle_interrupted_target(
+                group_id, target, ids, completed, scope
+            )
             raise
         except Exception as exc:
             await self._settle_interrupted_target(
-                group_id, target, ids, completed, error=exc
+                group_id, target, ids, completed, scope, error=exc
             )
             raise
         finally:
@@ -141,11 +156,12 @@ class SchedulerSendMixin:
             group_id,
             target,
             [(sid, status, error, sid in history_ids) for sid in ids],
+            scope=scope,
         )
         return outcome
 
     async def _settle_interrupted_target(
-        self, group_id, target, ids, completed, *, error=None
+        self, group_id, target, ids, completed, scope, *, error=None
     ):
         rows = []
         unsent = []
@@ -166,14 +182,23 @@ class SchedulerSendMixin:
                 rows.append((sid, "failed", str(error), True))
             else:
                 unsent.append(sid)
-        await self._settle_scheduled_target(group_id, target, rows, unsent)
+        await self._settle_scheduled_target(group_id, target, rows, unsent, scope=scope)
 
-    async def _settle_scheduled_target(self, group_id, target, rows, unsent=()):
+    async def _settle_scheduled_target(
+        self, group_id, target, rows, unsent=(), *, scope
+    ):
         try:
             await self.storage.settle_schedule_delivery(group_id, target, rows, unsent)
         except Exception as exc:
-            safe_block_log("error", f"[NitterTweets] 保存投递结果失败: {exc}")
+            safe_block_log(
+                "error", f"[NitterTweets] 保存投递结果失败: {scope}, error={exc}"
+            )
             raise PushStopped("push_storage_failed") from exc
+        result = self._active_push.result
+        result.delivery_outcomes.update(
+            state for _, state, _, written in rows if written
+        )
+        result.cleared_delivery_intents += len(unsent)
 
     @property
     def send_batch_summary_enabled(self) -> bool:
@@ -231,19 +256,22 @@ class SchedulerSendMixin:
         text = result.format_message("Nitter 定时检查无更新")
         success = 0
         for target_index, umo in enumerate(result.targets):
-            self._check_scheduled_send()
             try:
-                sent = await self.context.send_message(umo, MessageChain([Plain(text)]))
+                chain = MessageChain([Plain(text)])
+                before_platform_send()
+                sent = await self.context.send_message(umo, chain)
                 if sent is not False:
                     success += 1
                 else:
-                    logger.warning(
+                    safe_block_log(
+                        "warning",
                         "[NitterTweets] 发送无更新提示失败: "
-                        f"target={umo}, error=未找到目标平台或平台不支持主动发送"
+                        f"target={umo}, error=未找到目标平台或平台不支持主动发送",
                     )
             except Exception as exc:
-                logger.warning(
-                    f"[NitterTweets] 发送无更新提示失败: target={umo}, error={exc}"
+                safe_block_log(
+                    "warning",
+                    f"[NitterTweets] 发送无更新提示失败: target={umo}, error={exc}",
                 )
             if target_index < len(result.targets) - 1 and target_interval > 0:
                 await wait_before_platform_retry(target_interval, asyncio.sleep)
@@ -406,9 +434,10 @@ class SchedulerSendMixin:
                             target_batch_summary,
                         )
                         if not summary_outcome.success:
-                            logger.warning(
+                            safe_block_log(
+                                "warning",
                                 "[NitterTweets] 定时推送概括发送失败: "
-                                f"target={umo}, error={summary_outcome.error}"
+                                f"target={umo}, error={summary_outcome.error}",
                             )
                         if summary_outcome.warning:
                             result.delivery_warnings.append(summary_outcome.warning)
@@ -483,10 +512,11 @@ class SchedulerSendMixin:
                     if outcome.warning:
                         result.delivery_warnings.append(outcome.warning)
                 except Exception as exc:
-                    logger.warning(
+                    safe_block_log(
+                        "warning",
                         "[NitterTweets] 定时推送失败: "
                         f"source={format_subscription_source(batch.username, result.group_type)}, "
-                        f"target={umo}, error={exc}"
+                        f"target={umo}, error={exc}",
                     )
                     if send_attempted and not send_settled:
                         await self._mark_batch_target_delivered(
@@ -728,10 +758,11 @@ class SchedulerSendMixin:
                     delivery_error,
                 )
             except Exception as exc:
-                logger.warning(
+                safe_block_log(
+                    "warning",
                     "[NitterTweets] 记录推送历史失败: "
                     f"group={group_id}, source={format_subscription_source(batch.username)}, "
-                    f"status={tweet.status_id}, target={target_umo}, error={exc}"
+                    f"status={tweet.status_id}, target={target_umo}, error={exc}",
                 )
 
     async def _record_failed_batch_push_history(
@@ -883,13 +914,15 @@ class SchedulerSendMixin:
                             f"[NitterTweets] QQ 合并推送使用普通发送路径：mode={outcome.mode}"
                         )
                 else:
-                    logger.warning(
+                    safe_block_log(
+                        "warning",
                         f"[NitterTweets] 定时合并推送失败: target={umo}, "
-                        f"error={outcome.error}"
+                        f"error={outcome.error}",
                     )
             except Exception as exc:
-                logger.warning(
-                    f"[NitterTweets] 定时合并推送失败: target={umo}, error={exc}"
+                safe_block_log(
+                    "warning",
+                    f"[NitterTweets] 定时合并推送失败: target={umo}, error={exc}",
                 )
                 if send_attempted and not send_settled:
                     for batch, target_tweets in target_batches:

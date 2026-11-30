@@ -9,11 +9,11 @@ from __future__ import annotations
 import datetime as dt
 
 try:
-    from ..shared import TweetItem
+    from ..shared import TweetItem, safe_block_log
     from ..shared.group_ids import GLOBAL_GROUP_ID
     from ..shared.utils import CN_TZ, format_tweet_published
 except ImportError:
-    from shared import TweetItem
+    from shared import TweetItem, safe_block_log
     from shared.group_ids import GLOBAL_GROUP_ID
     from shared.utils import CN_TZ, format_tweet_published
 
@@ -167,15 +167,20 @@ class SchedulerSeenMixin:
                 recovered_at=checked_at,
                 observed_ids=fetched.scanned_status_ids,
             )
-        except Exception:
+        except Exception as exc:
             result.source_statuses[username] = SourceStatus.BASELINE_REBUILD_FAILED
             result.baseline_rebuild_failed_users[username] = (
-                "恢复基线写入失败，下轮重试"
+                f"恢复基线写入失败，下轮重试（{type(exc).__name__}）"
+            )
+            safe_block_log(
+                "debug",
+                f"[NitterTweets] 恢复基线写入失败: group={group.group_id}, "
+                f"source={username}, error={exc}",
             )
             return
         result.baseline_rebuilt_users[username] = count
         result.recovered_baselines += 1
-        result.recovery_skipped += len(set(fetched.scanned_status_ids))
+        result.recovery_observed += len(set(fetched.scanned_status_ids))
         result.source_statuses[username] = SourceStatus.BASELINE_REBUILT
 
     def _merge_seen_ids(self, new_ids: list[str], old_ids: list[str]) -> list[str]:

@@ -40,7 +40,9 @@ class MaintenanceCommandMixin:
             self._command_tokens(event, args if isinstance(args, str) else "")
         )
         try:
-            scope = await self.scheduler.set_push_paused(group_name, paused)
+            scope = await self.scheduler.set_push_paused(
+                group_name, paused, origin="聊天指令"
+            )
         except ValueError:
             message = "未找到指定分组。请用 /推文状态 查看分组。"
         except Exception as exc:

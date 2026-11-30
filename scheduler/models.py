@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -151,9 +152,14 @@ class ScheduledCheckResult:
     selected_tweet_count: int = 0
     limit_skipped_count: int = 0
     historical_skipped: int = 0
-    recovery_skipped: int = 0
+    recovery_observed: int = 0
     recovered_baselines: int = 0
     prepare_exhausted: int = 0
+    prepare_exhausted_details: list[str] = field(default_factory=list)
+    stopped_stage: str = ""
+    platform_submissions: int = 0
+    delivery_outcomes: Counter[str] = field(default_factory=Counter)
+    cleared_delivery_intents: int = 0
     skipped_reason: str = ""
     initialized_users: dict[str, int] = field(default_factory=dict)
     no_new_users: list[str] = field(default_factory=list)
@@ -209,9 +215,15 @@ class ScheduledCheckResult:
             or self.delivery_warnings
             or self.media_only_retrying
             or self.prepare_exhausted
+            or self.delivery_outcomes["uncertain"]
             or self.pushed_target_successes < self.pushed_target_attempts
             or self.skipped_reason
-            in {"storage_not_ready", "unknown_group", "no_push_targets"}
+            in {
+                "storage_not_ready",
+                "unknown_group",
+                "no_push_targets",
+                "push_storage_failed",
+            }
         )
 
     @property
@@ -355,7 +367,8 @@ class ScheduledCheckResult:
             f"new_tweets={self.new_tweet_count}, no_new={len(self.no_new_users)}, "
             f"group_limit={self.max_tweets_per_check}, selected={self.selected_tweet_count}, "
             f"limit_skipped={self.limit_skipped_count}, "
-            f"historical_skipped={self.historical_skipped + self.recovery_skipped}, "
+            f"historical_skipped={self.historical_skipped}, "
+            f"recovery_observed={self.recovery_observed}, "
             f"empty={len(self.empty_users)}, "
             f"filtered_empty={len(self.filtered_empty_users)}, "
             f"failed={len(self.failed_users)}, "
@@ -380,7 +393,13 @@ class ScheduledCheckResult:
         type_cn = type_map.get(self.group_type, self.group_type)
         sources_count = len(self.users)
 
-        title = "检查跳过" if self.skipped_reason else "推文检查任务完成"
+        title = (
+            "推文检查中止"
+            if self.stopped_stage
+            else "检查跳过"
+            if self.skipped_reason
+            else "推文检查任务完成"
+        )
         lines = [f"[NitterTweets] {title}"]
         group_display = sanitize_diagnostic(f"{self.group_name} ({self.group_id})")
         lines.append(f"  分组名称: {group_display}")
@@ -398,9 +417,15 @@ class ScheduledCheckResult:
             f"  分组额度: {self.max_tweets_per_check or '不限'}，入选 {self.selected_tweet_count}，超额跳过 {self.limit_skipped_count}"
         )
         if self.skipped_reason:
-            lines.append(
-                f"  执行状态: 已跳过 ({sanitize_diagnostic(self.skipped_reason)})"
-            )
+            state = "已中止" if self.stopped_stage else "已跳过"
+            reason = {
+                "push_paused": "订阅推送已暂停",
+                "push_disabled": "后台推送总开关已关闭",
+                "group_disabled": "分组已停用",
+                "push_stopped": "订阅推送已停止",
+                "push_storage_failed": "投递记录写入失败",
+            }.get(self.skipped_reason, self.skipped_reason)
+            lines.append(f"  执行状态: {state}（{sanitize_diagnostic(reason)}）")
             lines.append(
                 f"  目标统计: 有效 {len(self.targets)} 个, "
                 f"无效 {len(self.invalid_targets)} 个"
@@ -488,11 +513,13 @@ class ScheduledCheckResult:
         if self.users:
             lines.append(f"  水位状态: {self._watermark_message()}")
 
-        stats = [
-            f"发现新推文 {self.new_tweet_count} 条"
-            if self.new_tweet_count
-            else "无新推文"
-        ]
+        stats = []
+        if not self.stopped_stage:
+            stats.append(
+                f"发现新推文 {self.new_tweet_count} 条"
+                if self.new_tweet_count
+                else "无新推文"
+            )
         if self.initialized_users:
             stats.append(f"首次初始化 {len(self.initialized_users)} 个源")
         if self.no_new_users:
@@ -507,10 +534,24 @@ class ScheduledCheckResult:
             stats.append(f"过滤转推 {self.retweet_filtered} 条")
         if self.plain_text_filtered:
             stats.append(f"过滤纯文本 {self.plain_text_filtered} 条")
-        lines.append(f"  推文统计: {'; '.join(stats)}")
+        if stats:
+            lines.append(f"  推文统计: {'; '.join(stats)}")
 
-        # Push delivery results
-        if self.pushed_target_attempts > 0:
+        # Delivery outcomes count each tweet at each target.
+        if self.stopped_stage:
+            stage = {"fetch": "抓取", "prepare": "准备", "send": "发送"}.get(
+                self.stopped_stage, self.stopped_stage
+            )
+            lines.append(
+                f"  停止阶段: {stage}，已提交平台请求 {self.platform_submissions} 次"
+            )
+            counts = self.delivery_outcomes
+            lines.append(
+                f"  已记录投递: 成功 {counts['success']} 条，部分送达 {counts['partial_failed']} 条，"
+                f"失败 {counts['failed']} 条，待核实 {counts['uncertain']} 条，"
+                f"本批未提交 {self.cleared_delivery_intents} 条"
+            )
+        elif self.pushed_target_attempts > 0:
             lines.append(
                 f"  推送结果: 成功推送 {self.pushed_target_successes}/{self.pushed_target_attempts} 个目标"
             )
@@ -528,8 +569,12 @@ class ScheduledCheckResult:
             filter_stats.append(f"媒体待重试 {self.media_only_retrying} 条")
         if self.prepare_exhausted:
             filter_stats.append(f"媒体准备重试耗尽 {self.prepare_exhausted} 条")
-        if skipped := self.historical_skipped + self.recovery_skipped:
-            filter_stats.append(f"历史推文跳过 {skipped} 条")
+        if self.historical_skipped:
+            filter_stats.append(f"历史推文过滤 {self.historical_skipped} 条")
+        if self.recovered_baselines:
+            lines.append(f"  恢复扫描: 共观察到 {self.recovery_observed} 条推文")
+        if self.delivery_outcomes["uncertain"] and not self.stopped_stage:
+            lines.append(f"  投递待核实: {self.delivery_outcomes['uncertain']} 条")
         if filter_stats:
             lines.append(f"  过滤统计: {'; '.join(filter_stats)}")
 
@@ -574,6 +619,14 @@ class ScheduledCheckResult:
             lines.append(
                 "  发送状态提示: "
                 + _format_limited_values(warning_items, limit=5, separator="; ")
+            )
+
+        if self.prepare_exhausted_details:
+            lines.append(
+                "  准备失败详情: "
+                + _format_limited_values(
+                    self.prepare_exhausted_details, limit=3, separator="; "
+                )
             )
 
         # Failures detail
@@ -670,7 +723,8 @@ class ScheduledCheckResult:
                 "push_storage_failed": "投递记录写入失败，已停止本轮发送",
                 "group_disabled": "分组已停用",
             }.get(self.skipped_reason, self.skipped_reason)
-            lines.append(f"检查跳过: {reason_text}")
+            state = "检查中止" if self.stopped_stage else "检查跳过"
+            lines.append(f"{state}: {reason_text}")
             if self.available_groups:
                 lines.append(
                     "可用分组: " + _format_limited_values(self.available_groups)

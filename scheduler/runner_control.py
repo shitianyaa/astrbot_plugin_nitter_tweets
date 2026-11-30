@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
+from time import perf_counter
 
 try:
     from ..config import config_get, parse_config_bool
+    from ..shared import safe_block_log
     from ..shared.push_control import (
         PushStopped,
         platform_checkpoint,
@@ -15,6 +17,7 @@ try:
     )
 except ImportError:
     from config import config_get, parse_config_bool
+    from shared import safe_block_log
     from shared.push_control import (
         PushStopped,
         platform_checkpoint,
@@ -23,10 +26,14 @@ except ImportError:
     )
 
 
+from .models import ScheduledCheckResult
+
+
 @dataclass
 class ActivePushCheck:
     group_id: str
     reason: str
+    result: ScheduledCheckResult
     stop: asyncio.Event = field(default_factory=asyncio.Event)
     finished: asyncio.Event = field(default_factory=asyncio.Event)
     stage: str = "fetch"
@@ -82,7 +89,9 @@ class SchedulerControlMixin:
             await self.storage.sync_push_switch(enabled, groups)
             self._push_switch_snapshot = enabled
 
-    async def set_push_paused(self, group_name: str, paused: bool) -> str:
+    async def set_push_paused(
+        self, group_name: str, paused: bool, *, origin: str = "调度器"
+    ) -> str:
         """Durably pause or resume subscription pushes, without the check lock."""
         group = (
             self._schedule_group(group_name, log_invalid_targets=False)
@@ -95,6 +104,7 @@ class SchedulerControlMixin:
         if not await self._ensure_storage_ready():
             raise RuntimeError("调度存储尚未就绪")
 
+        reset_groups = []
         async with self._push_control_lock:
             if paused:
                 if group_id:
@@ -106,7 +116,6 @@ class SchedulerControlMixin:
                     check.stop.set()
                 await self.storage.set_push_pause(group_id, True, [])
             else:
-                reset_groups = []
                 if (
                     group_id
                     and group_id in self._paused_groups
@@ -125,6 +134,13 @@ class SchedulerControlMixin:
                 else:
                     self._push_paused = False
                     self._paused_groups.clear()
+            scope = f"{group.name} ({group_id})" if group else "全部分组"
+            details = "" if paused else f"，待重建分组 {len(reset_groups)} 个"
+            safe_block_log(
+                "info",
+                f"[NitterTweets] {origin}{'暂停推送' if paused else '解除推送暂停'}，"
+                f"范围 {scope}{details}",
+            )
         return group.name if group else "全部分组"
 
     async def push_control_snapshot(self) -> dict:
@@ -201,18 +217,23 @@ class SchedulerControlMixin:
     async def _run_controlled_push(
         self, group, reason, notify_no_updates, target_override
     ):
-        check = ActivePushCheck(group.group_id, reason)
+        result = self._new_check_result(reason, group, target_override)
+        check = ActivePushCheck(group.group_id, reason, result)
+        started = perf_counter()
         self._active_push = check
         token = platform_checkpoint.set(lambda: self._push_checkpoint(submission=True))
         wait_token = platform_wait.set(self._push_delay)
         try:
             return await self._run_check_unlocked(
-                group, reason, notify_no_updates, target_override
+                group, reason, notify_no_updates, result
             )
         except PushStopped as exc:
-            result = self._new_check_result(reason, group, target_override)
             result.skipped_reason = str(exc)
-            self._log_check_result(result)
+            result.stopped_stage = check.stage
+            result.platform_submissions = check.submitted
+            self._log_check_result(
+                result, duration_ms=(perf_counter() - started) * 1000
+            )
             return result
         finally:
             platform_wait.reset(wait_token)

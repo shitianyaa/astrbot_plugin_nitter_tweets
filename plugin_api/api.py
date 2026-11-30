@@ -122,7 +122,7 @@ class NitterWebAPI(
                 return self._error("paused 必须是布尔值")
             try:
                 scope = await self.scheduler.set_push_paused(
-                    self._data_text(data, "group_id"), paused
+                    self._data_text(data, "group_id"), paused, origin="Dashboard"
                 )
             except ValueError as exc:
                 return self._error(str(exc))

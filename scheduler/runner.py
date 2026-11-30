@@ -279,7 +279,7 @@ class NitterTweetScheduler(
             try:
                 schedule_groups = self._schedule_groups(log_invalid_targets=False)
                 await self.storage.migrate_and_sync(schedule_groups)
-                await self.storage.recover_schedule_deliveries()
+                await self._recover_interrupted_deliveries()
                 if self._plugin_reenabled:
                     await self.storage.reset_push_baselines(
                         [group.group_id for group in schedule_groups]
@@ -310,6 +310,14 @@ class NitterTweetScheduler(
                 f"groups={len(schedule_groups)}, duration_ms={duration_ms:.1f}"
             )
             return True
+
+    async def _recover_interrupted_deliveries(self) -> None:
+        counts = await self.storage.recover_schedule_deliveries()
+        for group_id, count in counts.items():
+            safe_block_log(
+                "warning",
+                f"[NitterTweets] 恢复未结算的投递记录: group={group_id}，投递待核实 {count} 条",
+            )
 
     def _log_check_result(
         self, result: ScheduledCheckResult, duration_ms: float | None = None
@@ -530,7 +538,7 @@ class NitterTweetScheduler(
                         result = self._new_check_result(reason, group, target_override)
                         result.skipped_reason = blocked or "push_stopped"
                         return result
-                    await self.storage.recover_schedule_deliveries()
+                    await self._recover_interrupted_deliveries()
                     reset_token = getattr(current_group, "baseline_reset_token", "")
                     if reset_token:
                         await self.storage.apply_baseline_reset(
@@ -1238,10 +1246,9 @@ class NitterTweetScheduler(
         group: ScheduleGroup,
         reason: str,
         notify_no_updates: bool | None,
-        target_override: list[str] | None = None,
+        result: ScheduledCheckResult,
     ) -> ScheduledCheckResult:
         self._consume_schedule_slots(group, reason)
-        result = self._new_check_result(reason, group, target_override)
         users = result.users
         targets = result.targets
         check_started = time.perf_counter()
@@ -1779,20 +1786,21 @@ class NitterTweetScheduler(
                 )
                 result.source_statuses[username] = SourceStatus.UPDATED
 
-            duration_ms = (time.perf_counter() - check_started) * 1000
-            self._log_check_result(result, duration_ms=duration_ms)
             if (
                 not recovering
                 and not group.hide_media_text
                 and self._should_notify_no_updates(result, notify_no_updates, group)
             ):
+                self._push_stage("send")
                 await self._send_no_update_notice(result, target_interval)
+            duration_ms = (time.perf_counter() - check_started) * 1000
+            self._log_check_result(result, duration_ms=duration_ms)
             return result
         finally:
             self._last_push_stats[group.group_id] = {
-                "historical_skipped": result.historical_skipped
-                + result.recovery_skipped
-                + result.limit_skipped_count,
+                "historical_skipped": result.historical_skipped,
+                "recovery_observed": result.recovery_observed,
+                "limit_skipped": result.limit_skipped_count,
                 "preparation_retries": result.media_only_retrying,
                 "preparation_exhausted": result.prepare_exhausted,
                 "delivery_attempts": result.pushed_target_attempts,

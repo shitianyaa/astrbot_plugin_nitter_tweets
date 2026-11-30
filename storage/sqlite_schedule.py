@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from collections import Counter
 
 
 class SQLiteScheduleMixin:
@@ -277,8 +278,8 @@ class SQLiteScheduleMixin:
 
     def recover_schedule_deliveries(
         self, group_id: str = "", target: str = "", status_ids: list[str] | None = None
-    ) -> None:
-        """Expose unresolved submissions as uncertain history after interruption."""
+    ) -> dict[str, int]:
+        """Expose unresolved submissions as uncertain history and count them by group."""
         assert self.conn is not None
         if status_ids is None:
             rows = self.conn.execute(
@@ -310,6 +311,8 @@ class SQLiteScheduleMixin:
                 "WHERE group_id = ? AND status_id = ? AND target = ?",
                 (row["group_id"], row["status_id"], row["target"]),
             )
+
+        return dict(Counter(row["group_id"] for row in rows))
 
     def _clear_schedule_intents(
         self, group_id: str, target: str, status_ids: list[str]

@@ -87,7 +87,7 @@ def _storage_gate_scheduler():
     scheduler._init_push_control()
     scheduler.storage = SimpleNamespace(
         migrate_and_sync=AsyncMock(),
-        recover_schedule_deliveries=AsyncMock(),
+        recover_schedule_deliveries=AsyncMock(return_value={}),
         get_push_pauses=AsyncMock(return_value=(False, set())),
         sync_push_switch=AsyncMock(),
     )

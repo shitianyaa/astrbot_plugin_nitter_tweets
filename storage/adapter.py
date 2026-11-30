@@ -220,9 +220,9 @@ class StorageAdapter:
 
     async def recover_schedule_deliveries(
         self, group_id="", target="", status_ids=None
-    ):
+    ) -> dict[str, int]:
         sqlite = await self._ensure_sqlite_connected()
-        await asyncio.to_thread(
+        return await asyncio.to_thread(
             sqlite.recover_schedule_deliveries,
             self._storage_group_id(group_id) if group_id else "",
             target,

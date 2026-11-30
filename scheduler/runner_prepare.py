@@ -6,13 +6,12 @@
 
 from __future__ import annotations
 
-from astrbot.api import logger
-
 try:
     from ..config import media_only_unavailable_reason
     from ..shared import (
         TweetItem,
         format_subscription_source,
+        redact_instance_urls,
         safe_block_log,
         sanitize_diagnostic,
     )
@@ -27,7 +26,6 @@ try:
         PendingTweetBatch,
         PreparedBatchResult,
         ScheduledCheckResult,
-        SchedulerTaskError,
     )
 except ImportError:
     from config import media_only_unavailable_reason
@@ -37,11 +35,11 @@ except ImportError:
         PendingTweetBatch,
         PreparedBatchResult,
         ScheduledCheckResult,
-        SchedulerTaskError,
     )
     from shared import (
         TweetItem,
         format_subscription_source,
+        redact_instance_urls,
         safe_block_log,
         sanitize_diagnostic,
     )
@@ -104,7 +102,7 @@ class SchedulerPrepareMixin:
                             )
                         )
                     except Exception as exc:
-                        await self._record_prepare_failure(result, current_batch, exc)
+                        await self._cleanup_batch_media(current_batch)
                         await self._track_prepare_retry(
                             group.group_id, result, current_batch, seen_map, str(exc)
                         )
@@ -162,8 +160,10 @@ class SchedulerPrepareMixin:
 
     async def _track_prepare_retry(
         self, group_id, result, batch, seen_map, error
-    ) -> bool:
+    ) -> None:
         tweet = batch.tweets[0]
+        source = format_subscription_source(batch.username, result.group_type)
+        reason = sanitize_diagnostic(redact_instance_urls(error or "没有可用媒体"))
         async with self._push_control_lock:
             self._push_checkpoint()
             attempts = await self.storage.record_prepare_retry(
@@ -172,17 +172,24 @@ class SchedulerPrepareMixin:
                 tweet,
                 batch.instance,
                 result.targets,
-                "媒体准备重试耗尽：" + sanitize_diagnostic(error or "没有可用媒体"),
+                "媒体准备重试耗尽：" + reason,
                 3,
             )
         if attempts < 3:
             result.media_only_retrying += 1
-            return False
+            safe_block_log(
+                "debug",
+                f"[NitterTweets] 媒体准备失败，下轮重试: group={group_id}, "
+                f"source={source}, status={tweet.status_id}, attempts={attempts}/3, error={reason}",
+            )
+            return
         result.prepare_exhausted += 1
+        result.prepare_exhausted_details.append(
+            f"{source}（推文 {tweet.status_id}）{reason}"
+        )
         await self._store_incremental_seen_ids(
             group_id, batch.username, [tweet.status_id], seen_map, handled=True
         )
-        return True
 
     async def _prepare_immediate_batch(
         self,
@@ -245,30 +252,6 @@ class SchedulerPrepareMixin:
             hide_original_when_translated=bool(
                 getattr(discovered_batch, "hide_original_when_translated", False)
             ),
-        )
-
-    async def _record_prepare_failure(
-        self,
-        result: ScheduledCheckResult,
-        batch: PendingTweetBatch,
-        error: SchedulerTaskError | Exception,
-    ) -> None:
-        username = batch.username
-        tweet = batch.tweets[0]
-        tweet_index = batch.tweet_index
-        status_id = tweet.status_id or f"index-{tweet_index}"
-        if isinstance(error, SchedulerTaskError):
-            error_message = error.message
-        else:
-            error_message = str(error)
-        await self._cleanup_batch_media(batch)
-        result.failed_users[f"{username}:{status_id}"] = (
-            f"推文准备失败: {error_message}"
-        )
-        source_label = format_subscription_source(username, result.group_type)
-        logger.warning(
-            "[NitterTweets] 定时推送准备失败: "
-            f"source={source_label}, status={status_id}, error={error_message}"
         )
 
     async def _handle_immediate_prepare_success(
@@ -342,21 +325,7 @@ class SchedulerPrepareMixin:
             )
             return
 
-        safe_error = sanitize_diagnostic(error) if error else "no media"
-        if await self._track_prepare_retry(
-            group_id, result, batch, seen_map, safe_error
-        ):
-            safe_block_log(
-                "warning",
-                f"[NitterTweets] 媒体准备重试已耗尽: source={source_label}, status={status_id}",
-            )
-            return
-        safe_block_log(
-            "warning",
-            "[NitterTweets] 仅媒体推文准备失败，保留未读，下轮重试: "
-            f"source={source_label}, status={status_id}, "
-            f"media_status={status}, error={safe_error}",
-        )
+        await self._track_prepare_retry(group_id, result, batch, seen_map, error)
 
     @staticmethod
     def _has_prepared_media(tweets: list[TweetItem]) -> bool:
