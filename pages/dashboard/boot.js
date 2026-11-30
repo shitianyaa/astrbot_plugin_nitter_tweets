@@ -257,6 +257,7 @@ function boot() {
     updateHeader();
     bindEvents();
     reloadAll({ preserveDrafts: false });
+    setInterval(pollPushControl, 4000);
   } catch (err) {
     console.error("Nitter dashboard boot failed", err);
     const message = document.createElement("div");

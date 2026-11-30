@@ -14,6 +14,74 @@ from storage.seen import SeenStore
 
 
 class SQLiteMigrationTest(unittest.IsolatedAsyncioTestCase):
+    async def test_unsettled_platform_intent_becomes_uncertain_once(self):
+        with TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "state.db"
+            storage = SQLiteStorage(path)
+            await storage.connect()
+            tweet = TweetItem("post", "https://x.com/NASA/status/101", "")
+            target = "telegram:FriendMessage:1"
+            storage.begin_schedule_delivery("g", target, [("NASA", "", tweet)])
+            storage.close()
+
+            restored = SQLiteStorage(path)
+            await restored.connect()
+            try:
+                restored.recover_schedule_deliveries()
+                restored.recover_schedule_deliveries()
+                self.assertEqual(
+                    restored.get_schedule_deliveries("g", target, ["101"]), {"101"}
+                )
+                rows = restored.get_push_history(group_id="g")
+                self.assertEqual(
+                    [(row.status_id, row.delivery_status) for row in rows],
+                    [("101", "uncertain")],
+                )
+            finally:
+                restored.close()
+
+    async def test_scheduled_receipts_and_history_roll_back_together(self):
+        temp_dir = self.enterContext(TemporaryDirectory())
+        storage = SQLiteStorage(Path(temp_dir) / "state.db")
+        await storage.connect()
+        self.addCleanup(storage.close)
+        ids = ("101", "102")
+        storage.begin_schedule_delivery(
+            "g",
+            "target",
+            [
+                (
+                    "NASA",
+                    "",
+                    TweetItem("post", f"https://x.com/NASA/status/{sid}", ""),
+                )
+                for sid in ids
+            ],
+        )
+        write_history = storage._record_push_history_unlocked
+
+        def fail_second(*args, **kwargs):
+            if args[2].status_id == ids[1]:
+                raise sqlite3.OperationalError("disk full")
+            return write_history(*args, **kwargs)
+
+        with patch.object(
+            storage, "_record_push_history_unlocked", side_effect=fail_second
+        ):
+            with self.assertRaises(sqlite3.OperationalError):
+                storage.settle_schedule_delivery(
+                    "g", "target", [(sid, "success", "", True) for sid in ids]
+                )
+        self.assertFalse(storage.get_push_history(group_id="g"))
+        storage.recover_schedule_deliveries()
+        self.assertCountEqual(
+            [
+                (row.status_id, row.delivery_status)
+                for row in storage.get_push_history(group_id="g")
+            ],
+            [(sid, "uncertain") for sid in ids],
+        )
+
     async def test_v10_migration_keeps_legacy_seen_scoped_and_preserves_handled_ids(
         self,
     ):
@@ -39,7 +107,7 @@ class SQLiteMigrationTest(unittest.IsolatedAsyncioTestCase):
             storage = SQLiteStorage(db_path)
             await storage.connect()
             try:
-                self.assertEqual(storage.get_meta("schema_version"), "10")
+                self.assertEqual(storage.get_meta("schema_version"), "11")
                 self.assertEqual(storage.get_seen_ids("g", "list:12345"), ["100"])
                 self.assertEqual(storage.get_group_handled_seen_map("g"), {})
                 storage.add_seen_ids("g", "list:12345", ["305"], handled=True)
@@ -296,7 +364,7 @@ class SQLiteMigrationTest(unittest.IsolatedAsyncioTestCase):
                 {"NASA": ["200", "99"], "OpenAI": []},
             )
             self.assertIsNotNone(watermark_table)
-            self.assertEqual(version, "10")
+            self.assertEqual(version, "11")
 
     async def test_tag_seen_key_is_active_subscription_for_orphan_cleanup(self):
         with TemporaryDirectory() as temp_dir:
@@ -358,7 +426,7 @@ class SQLiteMigrationTest(unittest.IsolatedAsyncioTestCase):
             await storage.connect()
             try:
                 self.assertIsNotNone(storage.conn)
-                self.assertEqual(storage.get_meta("schema_version"), "10")
+                self.assertEqual(storage.get_meta("schema_version"), "11")
             finally:
                 storage.close()
 
@@ -415,7 +483,7 @@ class SQLiteMigrationTest(unittest.IsolatedAsyncioTestCase):
                 watermarks,
                 {"NASA": ["100"], "OpenAI": []},
             )
-            self.assertEqual(version, "10")
+            self.assertEqual(version, "11")
 
 
 if __name__ == "__main__":

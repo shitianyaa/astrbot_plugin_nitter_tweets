@@ -6,6 +6,11 @@ from copy import copy
 from astrbot.api import logger
 
 try:
+    from ..shared.push_control import before_platform_send
+except ImportError:
+    from shared.push_control import before_platform_send
+
+try:
     import httpx
 except ImportError:  # pragma: no cover - optional dependency in some AstrBot envs
     httpx = None
@@ -415,11 +420,11 @@ class TweetSender(
 
         target = umo
         try:
-            sent = await context.send_message(umo, chain)
+            sent = await self._submit_context_message(context, umo, chain)
         except Exception as exc:
             flood_attempt = await self._adapter_flood_control_attempt(
                 adapter,
-                lambda: context.send_message(umo, chain),
+                lambda: self._submit_context_message(context, umo, chain),
                 label,
                 target,
                 exc,
@@ -436,6 +441,11 @@ class TweetSender(
             return SendAttempt(success=False, retryable=True, error=error)
 
         return SendAttempt(success=True)
+
+    @staticmethod
+    async def _submit_context_message(context, umo, chain):
+        before_platform_send()
+        return await context.send_message(umo, chain)
 
     async def _send_event_chain(
         self,

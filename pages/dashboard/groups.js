@@ -145,6 +145,9 @@ function renderGroupCards() {
 
 function groupCard(g) {
   const d = state.groupDrafts[g.group_id] || snapshotGroup(g);
+  const control = state.overview?.scheduler?.push_control?.groups?.[g.group_id];
+  const pushStatus = control?.paused ? "已暂停" : !d.enabled ? "已停用"
+    : control?.pending?.length ? "待重建基线" : state.overview?.scheduler?.schedule_enabled === false ? "总开关关闭" : "运行中";
   const dirty = isGroupDirty(g.group_id);
   const isTag = g.group_type === "tag";
   const isList = g.group_type === "list";
@@ -179,8 +182,8 @@ function groupCard(g) {
         dirty ? h("span", { class: "badge badge-warn", text: "未保存" }) : null,
       ]),
       h("span", {
-        class: `gc-badge ${d.enabled ? "active" : "disabled"}`,
-        text: d.enabled ? "● 运行中" : "○ 已停用",
+        class: "gc-badge " + (pushStatus === "运行中" ? "active" : "disabled"),
+        text: pushStatus,
       }),
     ]),
     h("div", { class: "gc-meta-grid" }, [
@@ -266,6 +269,22 @@ function groupCard(g) {
         onClick: e => { e.stopPropagation(); openGroupSheet(g.group_id); },
       }),
     ]),
+    control ? h("button", {
+      class: "btn btn-sm", type: "button",
+      text: control.group_paused ? "解除分组暂停" : "暂停分组",
+      onClick: e => { e.stopPropagation(); changePushPause(g.group_id, !control.group_paused, e.currentTarget); },
+    }) : null,
+    control ? h("details", { class: "hint" }, [
+      h("summary", { text: "最近检查与重试" }),
+      h("div", { text: [
+        "历史跳过 " + (control.historical_skipped || 0),
+        "待重试 " + (control.preparation_retries || 0),
+        "重试耗尽 " + (control.preparation_exhausted || 0),
+      ].join(" · ") }),
+      ...(control.pending || []).map(source => h("div", { text: source + " · 待重建基线" })),
+      ...Object.entries(control.last_success || {}).map(([source, stamp]) =>
+        h("div", { text: source + " · " + formatDateTime(stamp) })),
+    ]) : null,
   ]);
 }
 

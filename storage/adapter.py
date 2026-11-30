@@ -113,7 +113,13 @@ class StorageAdapter:
                 )
 
     async def put_scan_baseline(
-        self, group_id: str, username: str, status_ids: list[str]
+        self,
+        group_id: str,
+        username: str,
+        status_ids: list[str],
+        *,
+        recovered_at: int = 0,
+        observed_ids: list[str] | None = None,
     ) -> None:
         """Persist one source's baseline IDs and watermark in one transaction."""
         sqlite = await self._ensure_sqlite_connected()
@@ -122,6 +128,110 @@ class StorageAdapter:
             self._storage_group_id(group_id),
             username,
             status_ids,
+            recovered_at=recovered_at,
+            observed_ids=observed_ids,
+        )
+
+    async def get_push_pauses(self) -> tuple[bool, set[str]]:
+        sqlite = await self._ensure_sqlite_connected()
+        return await asyncio.to_thread(sqlite.get_push_pauses)
+
+    async def set_push_pause(
+        self, group_id: str, paused: bool, reset_groups: list[str]
+    ) -> None:
+        sqlite = await self._ensure_sqlite_connected()
+        await asyncio.to_thread(
+            sqlite.set_push_pause,
+            self._storage_group_id(group_id) if group_id else "",
+            paused,
+            [self._storage_group_id(group) for group in reset_groups],
+        )
+
+    async def sync_push_switch(self, enabled: bool, groups: list[str]) -> None:
+        sqlite = await self._ensure_sqlite_connected()
+        await asyncio.to_thread(
+            sqlite.sync_push_switch,
+            enabled,
+            [self._storage_group_id(group) for group in groups],
+        )
+
+    async def reset_push_baselines(self, groups: list[str]) -> None:
+        sqlite = await self._ensure_sqlite_connected()
+        await asyncio.to_thread(
+            sqlite.reset_push_baselines,
+            [self._storage_group_id(group) for group in groups],
+        )
+
+    async def _schedule_call(self, method, group_id, *args):
+        sqlite = await self._ensure_sqlite_connected()
+        return await asyncio.to_thread(
+            method, sqlite, self._storage_group_id(group_id), *args
+        )
+
+    async def get_schedule_sources(self, group_id):
+        return await self._schedule_call(SQLiteStorage.get_schedule_sources, group_id)
+
+    async def record_source_success(self, group_id, username, checked_at):
+        await self._schedule_call(
+            SQLiteStorage.record_source_success, group_id, username, checked_at
+        )
+
+    async def expire_source_baseline(self, group_id, username):
+        await self._schedule_call(
+            SQLiteStorage.expire_source_baseline, group_id, username
+        )
+
+    async def get_schedule_tweet_states(self, group_id, status_ids):
+        return await self._schedule_call(
+            SQLiteStorage.get_schedule_tweet_states, group_id, status_ids
+        )
+
+    async def mark_schedule_tweets(self, group_id, username, status_ids, state):
+        await self._schedule_call(
+            SQLiteStorage.mark_schedule_tweets, group_id, username, status_ids, state
+        )
+
+    async def get_prepare_retries(self, group_id):
+        return await self._schedule_call(SQLiteStorage.get_prepare_retries, group_id)
+
+    async def record_prepare_retry(
+        self, group_id, username, tweet, instance, targets, error, limit
+    ):
+        return await self._schedule_call(
+            SQLiteStorage.record_prepare_retry,
+            group_id,
+            username,
+            tweet,
+            instance,
+            targets,
+            error,
+            limit,
+        )
+
+    async def get_schedule_deliveries(self, group_id, target, status_ids):
+        return await self._schedule_call(
+            SQLiteStorage.get_schedule_deliveries, group_id, target, status_ids
+        )
+
+    async def begin_schedule_delivery(self, group_id, target, items):
+        await self._schedule_call(
+            SQLiteStorage.begin_schedule_delivery, group_id, target, items
+        )
+
+    async def recover_schedule_deliveries(
+        self, group_id="", target="", status_ids=None
+    ):
+        sqlite = await self._ensure_sqlite_connected()
+        await asyncio.to_thread(
+            sqlite.recover_schedule_deliveries,
+            self._storage_group_id(group_id) if group_id else "",
+            target,
+            status_ids,
+        )
+
+    async def settle_schedule_delivery(self, group_id, target, rows, unsent=()):
+        await self._schedule_call(
+            SQLiteStorage.settle_schedule_delivery, group_id, target, rows, unsent
         )
 
     async def get_seen_ids(self, group_id: str, username: str) -> list[str]:

@@ -1,7 +1,7 @@
 # 推文订阅
 
 <p align="center">
-  <a href="https://github.com/shitianyaa/astrbot_plugin_nitter_tweets/releases"><img alt="Version" src="https://img.shields.io/badge/version-2.2.0-blue?style=for-the-badge" /></a>
+  <a href="https://github.com/shitianyaa/astrbot_plugin_nitter_tweets/releases"><img alt="Version" src="https://img.shields.io/badge/version-2.2.1-blue?style=for-the-badge" /></a>
   <a href="https://github.com/shitianyaa/astrbot_plugin_nitter_tweets/blob/main/LICENSE"><img alt="License" src="https://img.shields.io/badge/license-AGPL--3.0-blue?style=for-the-badge" /></a>
   <a href="https://github.com/Soulter/AstrBot"><img alt="AstrBot" src="https://img.shields.io/badge/AstrBot-plugin-00A86B?style=for-the-badge" /></a>
   <img alt="Python" src="https://img.shields.io/badge/Python-3.12+-3776AB?style=for-the-badge&logo=python&logoColor=white" />
@@ -178,6 +178,8 @@ curl -fsSL https://raw.githubusercontent.com/shitianyaa/nitter-installer/main/ni
 | `/推特热搜` | 普通 | 查看 Twitter/X 实时趋势榜单（别名 `/twitter热搜`、`/推文热搜`、`/推特趋势`） |
 | `/镜像测试 [用户名] [数量] <实例URL>` | 管理员 | 临时测试一个自建 Nitter 实例（RSS 优先，HTML 自动后备） |
 | `/推文状态` | 管理员 | 调度与分组状态 |
+| `/推文暂停 [分组名]` | 管理员 | 暂停指定分组或全部订阅推送 |
+| `/推文恢复 [分组名]` | 管理员 | 解除指定分组或全部指令暂停，首次检查跳过积压 |
 | `/推文检查 [分组名]` | 管理员 | 当前会话须在该启用分组的 `push_targets`；匹配多个启用分组时须指定分组名 |
 | `/推文黑名单 添加 [目标会话] <用户名列表>` | 管理员 | 仅屏蔽目标会话的后台推送，不接收分组名，跨分组共用 |
 | `/推文黑名单 删除 [目标会话] <用户名列表>` | 管理员 | 解除作者在目标会话的后台推送屏蔽 |
@@ -195,6 +197,8 @@ curl -fsSL https://raw.githubusercontent.com/shitianyaa/nitter-installer/main/ni
 `<参数>` 为必填，`[参数]` 为可选，实际输入不带括号。批量导入或删除订阅时，多项用英文逗号分隔。标签带 `#`，关键词直接写。不填数量和排序时使用默认设置；图片和视频按媒体设置发送。黑名单默认用于当前会话的所有订阅分组，管理其他会话时填写该会话的 `/sid` 返回值。
 
 `/推文记录清理` 无需再填写“确认”，管理员发送后立即执行；不填分组名时重置全部分组。它清除已处理推文记录和上次检查位置，保留面板推送历史、订阅和媒体文件。下次检查只记录当前推文，不发送；之后继续推送新内容。
+
+暂停和恢复指令无需确认。暂停立即拦截后续发送，已经提交给平台的请求继续完成。恢复保留分组原有启停配置，下次有效检查先建基线。面板提供相同操作，手动查询、搜索和链接解析照常使用。
 
 List 通过配置文件或 WebUI 添加 ID，暂无导入命令。
 
@@ -277,7 +281,7 @@ List 通过配置文件或 WebUI 添加 ID，暂无导入命令。
 
 数据库随升级自动迁移，回退旧版插件需同时恢复升级前的配置和 `nitter_tweets.db`。旧版本中已发送但尚未同步到其他订阅源的中断副本，升级后可能再推送一次。
 
-`max_tweets_per_check` 沿用旧数值，改为整个分组每轮合计上限。同组重叠订阅的相同推文只占一个名额并发送一次，各订阅源统一按推文 ID 从新到旧选择，超额旧帖跳过。0 表示不限量，范围 0–200。Pages 分组编辑器可以维护该上限。
+`max_tweets_per_check` 沿用旧数值，改为整个分组每轮合计上限。同组重叠订阅的相同推文只占一个名额并发送一次，各订阅源统一按推文 ID 从新到旧选择，超额旧帖跳过。新建分组默认 20，现有分组沿用原值。0 表示不限量，范围 0–200。Pages 分组编辑器可以维护该上限。
 
 Nitter 重试内置为 2 轮、间隔 5 秒，HTML 请求间隔内置为 3 秒，Base64 单文件上限内置为 8 MB。翻译最少 8 字，中文占比阈值为 0.2。旧自定义参数升级后采用这些数值。请求超时、翻页预算、媒体大小和时长仍可配置。
 

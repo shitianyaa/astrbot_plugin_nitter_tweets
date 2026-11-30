@@ -10,6 +10,11 @@ from __future__ import annotations
 from astrbot.api import logger
 
 try:
+    from ..shared.push_control import send_platform_chunk
+except ImportError:
+    from shared.push_control import send_platform_chunk
+
+try:
     from astrbot.api.all import MessageChain
 except ImportError:
     from astrbot.api.event import MessageChain
@@ -128,17 +133,20 @@ class SenderMergedForwardMixin:
         delivered: list[str] = []
         partial_delivery = False
         for indexed_chunk in chunked_batches:
-            outcome = await self._send_merged_forward_chunk_to_umo(
-                context,
-                umo,
-                indexed_chunk[2],
-                group_label if indexed_chunk[0] == 0 else "",
-                batch_summary if indexed_chunk[0] == 0 else "",
-                tweet_start_index=indexed_chunk[1],
-                media_only=media_only,
-                omit_status_url=omit_status_url,
-                hide_original_when_translated=hide_original_when_translated,
-                link_style=link_style,
+            outcome = await send_platform_chunk(
+                self._status_ids_from_batches(indexed_chunk[2]),
+                lambda: self._send_merged_forward_chunk_to_umo(
+                    context,
+                    umo,
+                    indexed_chunk[2],
+                    group_label if indexed_chunk[0] == 0 else "",
+                    batch_summary if indexed_chunk[0] == 0 else "",
+                    tweet_start_index=indexed_chunk[1],
+                    media_only=media_only,
+                    omit_status_url=omit_status_url,
+                    hide_original_when_translated=hide_original_when_translated,
+                    link_style=link_style,
+                ),
             )
             track_omitted_videos(outcome)
             if outcome.error:

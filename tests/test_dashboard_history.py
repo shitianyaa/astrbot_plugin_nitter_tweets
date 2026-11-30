@@ -53,9 +53,11 @@ assert.equal(historySourceLabel(''), '-');
 assert.deepEqual(HISTORY_STATUS_OPTIONS, [
   { value: '', text: '全部状态' }, { value: 'success', text: '已送达' },
   { value: 'partial_failed', text: '部分失败' }, { value: 'failed', text: '发送失败' },
+  { value: 'uncertain', text: '投递待核实' },
 ]);
 for (const [delivery_status, label, color] of [
   ['success', '已送达', 'ready'], ['partial_failed', '部分失败', 'warn'], ['failed', '发送失败', 'error'],
+  ['uncertain', '投递待核实', 'warn'],
 ]) {
   const row = historyRow({ id: 7, username: 'author', source: 'scheduled', delivery_status });
   const status = find(row, n => n.props?.text === label);

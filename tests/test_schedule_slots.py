@@ -81,8 +81,16 @@ def _storage_gate_scheduler():
     scheduler._storage_init_error = ""
     scheduler._check_lock = asyncio.Lock()
     scheduler._schedule_groups = lambda **_kwargs: [group]
-    scheduler._schedule_group = lambda _name: group
-    scheduler.storage = SimpleNamespace(migrate_and_sync=AsyncMock())
+    scheduler._schedule_group = lambda _name, **_kwargs: group
+    scheduler.config = {"schedule_enabled": True}
+    scheduler._plugin_reenabled = False
+    scheduler._init_push_control()
+    scheduler.storage = SimpleNamespace(
+        migrate_and_sync=AsyncMock(),
+        recover_schedule_deliveries=AsyncMock(),
+        get_push_pauses=AsyncMock(return_value=(False, set())),
+        sync_push_switch=AsyncMock(),
+    )
     scheduler._new_check_result = lambda reason, selected, _target=None: (
         ScheduledCheckResult(
             reason=reason,

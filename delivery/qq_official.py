@@ -5,6 +5,11 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 try:
+    from ..shared.push_control import before_platform_send
+except ImportError:
+    from shared.push_control import before_platform_send
+
+try:
     from astrbot.api.all import MessageChain
 except ImportError:
     from astrbot.api.event import MessageChain
@@ -188,6 +193,7 @@ class QQOfficialDeliveryAdapter(DefaultDeliveryAdapter):
                 payload["markdown"] = {"content": text}
             else:
                 payload["content"] = plain_text
+            before_platform_send()
             return await method(**payload)
 
         try:
@@ -227,12 +233,17 @@ class QQOfficialDeliveryAdapter(DefaultDeliveryAdapter):
             [Plain(plain_text or self._plain_chain_text(chain) or "")],
             link_style="plain",
         )
+
+        async def send_plain():
+            before_platform_send()
+            return await context.send_message(umo, plain_chain)
+
         try:
-            sent = await context.send_message(umo, plain_chain)
+            sent = await send_plain()
         except Exception as exc:
             flood_attempt = await self.sender._adapter_flood_control_attempt(
                 self,
-                lambda: context.send_message(umo, plain_chain),
+                send_plain,
                 label,
                 umo,
                 exc,

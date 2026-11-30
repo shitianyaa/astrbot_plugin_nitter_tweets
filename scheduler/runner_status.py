@@ -145,6 +145,33 @@ class SchedulerStatusMixin:
                 )
             ),
         ]
+        snapshot = getattr(self, "push_control_snapshot", None)
+        if callable(snapshot):
+            control = await snapshot()
+            if control["paused"]:
+                lines.append("全局暂停：已生效")
+            group_names = {group.group_id: group.name for group in groups}
+            if active := control["active"]:
+                phase = {
+                    "fetch": "抓取",
+                    "prepare": "准备媒体或翻译",
+                    "send": "发送",
+                    "stopping": "停止收尾",
+                }.get(active["stage"], active["stage"])
+                lines.append(
+                    f"当前任务：{group_names.get(active['group_id'], active['group_id'])} · "
+                    f"{phase} {active['current']}/{active['total']}"
+                )
+            for group_id, state in control["groups"].items():
+                if state["group_paused"] or state["pending"]:
+                    details = []
+                    if state["group_paused"]:
+                        details.append("已暂停")
+                    if state["pending"]:
+                        details.append(f"{len(state['pending'])} 个源待重建基线")
+                    lines.append(
+                        f"{group_names.get(group_id, group_id)}：{'，'.join(details)}"
+                    )
         if default_group is not None:
             lines.append("默认分组详情:")
             self._append_group_status(

@@ -150,6 +150,10 @@ class ScheduledCheckResult:
     max_tweets_per_check: int = 0
     selected_tweet_count: int = 0
     limit_skipped_count: int = 0
+    historical_skipped: int = 0
+    recovery_skipped: int = 0
+    recovered_baselines: int = 0
+    prepare_exhausted: int = 0
     skipped_reason: str = ""
     initialized_users: dict[str, int] = field(default_factory=dict)
     no_new_users: list[str] = field(default_factory=list)
@@ -204,6 +208,7 @@ class ScheduledCheckResult:
             or self.invalid_targets
             or self.delivery_warnings
             or self.media_only_retrying
+            or self.prepare_exhausted
             or self.pushed_target_successes < self.pushed_target_attempts
             or self.skipped_reason
             in {"storage_not_ready", "unknown_group", "no_push_targets"}
@@ -334,8 +339,11 @@ class ScheduledCheckResult:
         )
         media_part = (
             f", media_skipped={self.media_only_skipped}, "
-            f"media_retrying={self.media_only_retrying}"
-            if self.media_only_skipped or self.media_only_retrying
+            f"media_retrying={self.media_only_retrying}, "
+            f"prepare_exhausted={self.prepare_exhausted}"
+            if self.media_only_skipped
+            or self.media_only_retrying
+            or self.prepare_exhausted
             else ""
         )
         reason_display = "手动检查" if self.reason.startswith("manual") else self.reason
@@ -347,6 +355,7 @@ class ScheduledCheckResult:
             f"new_tweets={self.new_tweet_count}, no_new={len(self.no_new_users)}, "
             f"group_limit={self.max_tweets_per_check}, selected={self.selected_tweet_count}, "
             f"limit_skipped={self.limit_skipped_count}, "
+            f"historical_skipped={self.historical_skipped + self.recovery_skipped}, "
             f"empty={len(self.empty_users)}, "
             f"filtered_empty={len(self.filtered_empty_users)}, "
             f"failed={len(self.failed_users)}, "
@@ -517,6 +526,10 @@ class ScheduledCheckResult:
             filter_stats.append(f"仅媒体策略跳过 {self.media_only_skipped} 条")
         if self.media_only_retrying:
             filter_stats.append(f"媒体待重试 {self.media_only_retrying} 条")
+        if self.prepare_exhausted:
+            filter_stats.append(f"媒体准备重试耗尽 {self.prepare_exhausted} 条")
+        if skipped := self.historical_skipped + self.recovery_skipped:
+            filter_stats.append(f"历史推文跳过 {skipped} 条")
         if filter_stats:
             lines.append(f"  过滤统计: {'; '.join(filter_stats)}")
 
@@ -609,6 +622,8 @@ class ScheduledCheckResult:
         return self._failure_label(user)
 
     def _baseline_rebuild_notice(self) -> str:
+        if self.recovered_baselines == len(self.baseline_rebuilt_users):
+            return "；恢复检查已跳过积压，下轮继续增量推送"
         if self.max_tweets_per_check <= 0:
             return "；未配置单轮推送上限，本轮未推送并自动重建基准，旧积压可能被跳过"
         return (
@@ -649,6 +664,11 @@ class ScheduledCheckResult:
                 "check_already_running": "已有一次检查正在运行",
                 "storage_not_ready": "调度存储尚未就绪",
                 "unknown_group": "未找到指定分组",
+                "push_paused": "订阅推送已暂停",
+                "push_disabled": "后台推送总开关已关闭",
+                "push_stopped": "订阅推送已停止",
+                "push_storage_failed": "投递记录写入失败，已停止本轮发送",
+                "group_disabled": "分组已停用",
             }.get(self.skipped_reason, self.skipped_reason)
             lines.append(f"检查跳过: {reason_text}")
             if self.available_groups:

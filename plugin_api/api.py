@@ -73,6 +73,8 @@ class NitterWebAPI(
         routes: list[tuple[str, str, list[str]]] = [
             ("web/overview", "handle_overview", ["GET"]),
             ("web/groups", "handle_groups", ["GET"]),
+            ("web/push/pause", "handle_push_pause", ["POST"]),
+            ("web/push/status", "handle_push_status", ["GET"]),
             ("web/groups/create", "handle_group_create", ["POST"]),
             ("web/groups/update", "handle_group_update", ["POST"]),
             ("web/groups/delete", "handle_group_delete", ["POST"]),
@@ -111,6 +113,28 @@ class NitterWebAPI(
 
     async def handle_groups(self):
         return await self._json_response(self.build_groups)
+
+    async def handle_push_pause(self):
+        async def action():
+            data = await self._request_json()
+            paused = data.get("paused")
+            if not isinstance(paused, bool):
+                return self._error("paused 必须是布尔值")
+            try:
+                scope = await self.scheduler.set_push_paused(
+                    self._data_text(data, "group_id"), paused
+                )
+            except ValueError as exc:
+                return self._error(str(exc))
+            return self._ok(scope=scope, paused=paused)
+
+        return await self._json_response(action)
+
+    async def handle_push_status(self):
+        async def action():
+            return self._ok(push_control=await self.scheduler.push_control_snapshot())
+
+        return await self._json_response(action)
 
     async def handle_history(self):
         async def action():

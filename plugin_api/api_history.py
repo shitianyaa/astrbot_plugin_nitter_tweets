@@ -36,7 +36,7 @@ class WebAPIHistoryMixin:
         group_id = str(group_id or "").strip()
         username = str(username or "").strip().lstrip("@")
         status = str(status or "").strip()
-        if status not in {"success", "partial_failed", "failed"}:
+        if status not in {"success", "partial_failed", "failed", "uncertain"}:
             status = ""
         limit = max(1, min(int(limit or 10), 150))
         offset = max(0, int(offset or 0))
@@ -315,6 +315,9 @@ class WebAPIHistoryMixin:
                     option["historical"] = True
         for key, item in grouped.items():
             latest_states = list(latest_delivery_by_key[key].values())
+            has_uncertain = any(
+                status == "uncertain" for _, _, status, _ in latest_states
+            )
             has_failed = any(
                 status == "failed"
                 for _pushed_at, _record_id, status, _error in latest_states
@@ -331,10 +334,14 @@ class WebAPIHistoryMixin:
                 dict.fromkeys(
                     str(error).strip()
                     for _pushed_at, _record_id, status, error in latest_states
-                    if status in {"failed", "partial_failed"} and str(error).strip()
+                    if status in {"failed", "partial_failed", "uncertain"}
+                    and str(error).strip()
                 )
             )
-            if has_failed and not has_partial and not has_success:
+            if has_uncertain:
+                item["delivery_status"] = "uncertain"
+                item["delivery_error"] = "; ".join(delivery_errors)
+            elif has_failed and not has_partial and not has_success:
                 item["delivery_status"] = "failed"
                 item["delivery_error"] = "; ".join(delivery_errors)
             elif has_failed or has_partial:

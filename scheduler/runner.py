@@ -22,6 +22,7 @@ try:
         safe_block_log,
     )
     from ..shared.group_ids import GLOBAL_GROUP_ID
+    from ..shared import normalize_seen_account_key
     from ..storage import PushHistoryRecord, StorageAdapter
     from .config import (
         PushTargetParseResult,
@@ -40,6 +41,7 @@ try:
         UserFetchResult,
     )
     from .runner_fetch import SchedulerFetchMixin
+    from .runner_control import SchedulerControlMixin
     from .runner_prepare import SchedulerPrepareMixin
     from .runner_seen import SchedulerSeenMixin
     from .runner_send import SchedulerSendMixin
@@ -68,6 +70,7 @@ except ImportError:
         UserFetchResult,  # noqa: F401  拆分前定义于此，保留再导出
     )
     from scheduler.runner_fetch import SchedulerFetchMixin
+    from scheduler.runner_control import SchedulerControlMixin
     from scheduler.runner_prepare import SchedulerPrepareMixin
     from scheduler.runner_seen import SchedulerSeenMixin
     from scheduler.runner_send import SchedulerSendMixin
@@ -75,6 +78,7 @@ except ImportError:
     from shared import (
         TweetItem,
         format_subscription_source,
+        normalize_seen_account_key,
         redact_instance_urls,
         safe_block_log,
     )
@@ -96,6 +100,7 @@ REPLAY_BATCH_MAX_RECORDS = 50
 
 
 class NitterTweetScheduler(
+    SchedulerControlMixin,
     SchedulerFetchMixin,
     SchedulerPrepareMixin,
     SchedulerSendMixin,
@@ -111,6 +116,8 @@ class NitterTweetScheduler(
         media,
         sender,
         translator,
+        *,
+        plugin_reenabled: bool = False,
     ):
         self.owner = owner
         self.context = context
@@ -143,6 +150,8 @@ class NitterTweetScheduler(
         self._storage_init_error = ""
         self._migration_done = False
         self._startup_checks_done = False
+        self._plugin_reenabled = plugin_reenabled
+        self._init_push_control()
 
     def start(self, reason: str = "") -> None:
         if self._task is not None and not self._task.done():
@@ -153,6 +162,7 @@ class NitterTweetScheduler(
             return
         try:
             loop = asyncio.get_running_loop()
+            self._push_stopping = False
             self._task = loop.create_task(self._loop())
             self._replay_batch_stopping = False
             groups = self._schedule_groups(log_invalid_targets=False)
@@ -171,6 +181,10 @@ class NitterTweetScheduler(
             )
 
     async def stop(self) -> None:
+        self._push_stopping = True
+        if check := self._active_push:
+            check.stop.set()
+            await check.finished.wait()
         task = self._task
         try:
             if task is not None:
@@ -219,6 +233,7 @@ class NitterTweetScheduler(
 
         while True:
             try:
+                await self._sync_push_switch()
                 if self.schedule_enabled:
                     if not self._startup_checks_done:
                         await self._run_startup_checks()
@@ -264,6 +279,16 @@ class NitterTweetScheduler(
             try:
                 schedule_groups = self._schedule_groups(log_invalid_targets=False)
                 await self.storage.migrate_and_sync(schedule_groups)
+                await self.storage.recover_schedule_deliveries()
+                if self._plugin_reenabled:
+                    await self.storage.reset_push_baselines(
+                        [group.group_id for group in schedule_groups]
+                    )
+                    self._plugin_reenabled = False
+                (
+                    self._push_paused,
+                    self._paused_groups,
+                ) = await self.storage.get_push_pauses()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -499,16 +524,19 @@ class NitterTweetScheduler(
             else:
                 async with self._check_lock:
                     current_group = self._schedule_group(group.group_id)
-                    if current_group is None or not current_group.enabled:
+                    await self._sync_push_switch()
+                    blocked = self._push_block_reason(group.group_id)
+                    if current_group is None or blocked or self._push_stopping:
                         result = self._new_check_result(reason, group, target_override)
-                        result.skipped_reason = "group_disabled"
+                        result.skipped_reason = blocked or "push_stopped"
                         return result
+                    await self.storage.recover_schedule_deliveries()
                     reset_token = getattr(current_group, "baseline_reset_token", "")
                     if reset_token:
                         await self.storage.apply_baseline_reset(
                             current_group.group_id, reset_token
                         )
-                    result = await self._run_check_unlocked(
+                    result = await self._run_controlled_push(
                         current_group,
                         reason,
                         notify_no_updates,
@@ -1149,16 +1177,21 @@ class NitterTweetScheduler(
             for status_id in handled_map.get(username, [])
         }
         for batch in batches:
+            durable = await self.storage.get_schedule_tweet_states(
+                group.group_id, [tweet.status_id for tweet in batch.tweets]
+            )
             handled_copies = [
                 tweet.status_id
                 for tweet in batch.tweets
                 if tweet.status_id in handled_ids
+                or durable.get(tweet.status_id, "retry") != "retry"
             ]
             await self._store_incremental_seen_ids(
                 group.group_id, batch.username, handled_copies, seen_map, handled=True
             )
+            handled_set = set(handled_copies)
             batch.tweets = [
-                tweet for tweet in batch.tweets if tweet.status_id not in handled_ids
+                tweet for tweet in batch.tweets if tweet.status_id not in handled_set
             ]
         # The first source owns delivery. Other sources commit their copy only
         # after the owner's selected tweet reaches a terminal send outcome.
@@ -1183,6 +1216,10 @@ class NitterTweetScheduler(
                 for tweet in batch.tweets
                 if tweet.status_id not in owners
             ]
+            if dropped:
+                await self.storage.mark_schedule_tweets(
+                    group.group_id, batch.username, dropped, "limit_skipped"
+                )
             await self._store_incremental_seen_ids(
                 group.group_id, batch.username, dropped, seen_map, handled=True
             )
@@ -1239,7 +1276,18 @@ class NitterTweetScheduler(
         self._target_blocked_users_cache = None
         try:
             seen_map = await self._get_seen_map(group.group_id)
+            group_id = group.group_id
+            checked_at = int(time.time())
+            source_states = await self.storage.get_schedule_sources(group_id)
+            stale_threshold = self._source_interruption_threshold(group)
+            for key in users:
+                username = normalize_seen_account_key(key)
+                last_success, _ = source_states.get(username, (0, 0))
+                if last_success and checked_at - last_success > stale_threshold:
+                    await self.storage.expire_source_baseline(group_id, username)
             scan_watermarks = await self._get_scan_watermarks(group.group_id, seen_map)
+            recovering = await self.storage.get_pending_baselines(group_id)
+            retries = await self.storage.get_prepare_retries(group_id)
             fetch_limit = 20
             result.fetch_limit = fetch_limit
             target_interval = group.send_target_interval
@@ -1265,13 +1313,17 @@ class NitterTweetScheduler(
             )
             discovered_batches: list[PendingTweetBatch] = []
             group_plain_text_filtered_total = 0
-            fetch_results = await self._fetch_group_users(
-                group, fetch_limit, skip_plain_text, scan_watermarks
+            fetch_results = await self._interruptible_push_step(
+                lambda: self._fetch_group_users(
+                    group, fetch_limit, skip_plain_text, scan_watermarks
+                )
             )
             watermark_candidates: dict[str, tuple[list[str], set[str]]] = {}
             incomplete_baseline_candidates: dict[str, PendingBaselineRebuild] = {}
             for fetch_result in fetch_results:
+                self._push_checkpoint()
                 username = fetch_result.username
+                source_key = normalize_seen_account_key(username)
                 source_label = format_subscription_source(username, group.group_type)
                 if fetch_result.host_attempts:
                     result.source_attempts[username] = list(fetch_result.host_attempts)
@@ -1307,7 +1359,22 @@ class NitterTweetScheduler(
                     if fetch_result.anchor_status_ids
                     else scanned_status_ids
                 )
+                if source_key in recovering:
+                    await self._recover_source(
+                        group,
+                        fetch_result,
+                        seen_map,
+                        result,
+                        full_scanned_status_ids,
+                        checked_at,
+                    )
+                    continue
+                if fetch_result.scan_complete:
+                    await self.storage.record_source_success(
+                        group_id, source_key, checked_at
+                    )
                 watermark = scan_watermarks.get(username)
+                source_retries = retries.get(source_key, [])
                 # Checked before the incomplete-scan branch below on purpose: a
                 # mirror that parsed nothing at all cannot supply first-page IDs
                 # to rebuild a baseline from, so reporting "empty" and keeping
@@ -1316,6 +1383,7 @@ class NitterTweetScheduler(
                 if (
                     fetch_result.fetch_status == SourceStatus.EMPTY
                     and username in scan_watermarks
+                    and not source_retries
                 ):
                     result.empty_users.append(username)
                     result.source_statuses[username] = SourceStatus.EMPTY
@@ -1460,15 +1528,32 @@ class NitterTweetScheduler(
 
                 if not isinstance(seen_ids, list):
                     seen_ids = []
+                retry_ids = {tweet.status_id for _, tweet in source_retries}
+                tweet_ids = {tweet.status_id for tweet in tweets}
+                tweets = [
+                    *tweets,
+                    *(
+                        tweet
+                        for _, tweet in source_retries
+                        if tweet.status_id not in tweet_ids
+                    ),
+                ]
                 new_tweets, historical_unseen_ids = (
                     self._select_new_tweets_after_scan_watermark(
-                        tweets, seen_ids, watermark
+                        tweets,
+                        seen_ids,
+                        watermark,
+                        history_cutoff=source_states.get(source_key, (0, 0))[1],
+                        retry_ids=retry_ids,
                     )
                 )
                 if historical_unseen_ids:
+                    result.historical_skipped += len(historical_unseen_ids)
                     seen_ids = self._merge_seen_ids(historical_unseen_ids, seen_ids)
                     seen_map[username] = seen_ids
-                    await self._put_seen_map(group.group_id, seen_map)
+                    await self.storage.add_seen_ids(
+                        group_id, username, historical_unseen_ids
+                    )
                     self._log_verbose_info(
                         "[NitterTweets] 定时检查忽略基准前历史推文: "
                         f"group={group.group_id}, source={source_label}, "
@@ -1696,12 +1781,22 @@ class NitterTweetScheduler(
 
             duration_ms = (time.perf_counter() - check_started) * 1000
             self._log_check_result(result, duration_ms=duration_ms)
-            if not group.hide_media_text and self._should_notify_no_updates(
-                result, notify_no_updates, group
+            if (
+                not recovering
+                and not group.hide_media_text
+                and self._should_notify_no_updates(result, notify_no_updates, group)
             ):
                 await self._send_no_update_notice(result, target_interval)
             return result
         finally:
+            self._last_push_stats[group.group_id] = {
+                "historical_skipped": result.historical_skipped
+                + result.recovery_skipped
+                + result.limit_skipped_count,
+                "preparation_retries": result.media_only_retrying,
+                "preparation_exhausted": result.prepare_exhausted,
+                "delivery_attempts": result.pushed_target_attempts,
+            }
             self._target_blocked_users_cache = None
             if run_host_skip_started and hasattr(self.nitter, "end_run_host_skip"):
                 self.nitter.end_run_host_skip()

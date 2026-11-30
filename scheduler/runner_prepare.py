@@ -81,12 +81,16 @@ class SchedulerPrepareMixin:
     ) -> tuple[list[PendingTweetBatch], int]:
         pending_batches: list[PendingTweetBatch] = []
         current_batch: PendingTweetBatch | None = None
+        total = sum(len(batch.tweets) for batch in discovered_batches)
+        current = 0
         try:
             for discovered_batch in discovered_batches:
                 username = discovered_batch.username
                 new_tweets = discovered_batch.tweets
                 prepared_count = 0
                 for tweet_index, tweet in enumerate(new_tweets, 1):
+                    current += 1
+                    self._push_stage("prepare", current, total)
                     current_batch = self._single_tweet_batch(
                         discovered_batch,
                         tweet,
@@ -94,11 +98,16 @@ class SchedulerPrepareMixin:
                         seen_map,
                     )
                     try:
-                        prepared = await self._prepare_immediate_batch(
-                            current_batch, target_umo
+                        prepared = await self._interruptible_push_step(
+                            lambda: self._prepare_immediate_batch(
+                                current_batch, target_umo
+                            )
                         )
                     except Exception as exc:
                         await self._record_prepare_failure(result, current_batch, exc)
+                        await self._track_prepare_retry(
+                            group.group_id, result, current_batch, seen_map, str(exc)
+                        )
                         current_batch = None
                         continue
 
@@ -150,6 +159,30 @@ class SchedulerPrepareMixin:
             await self._cleanup_batch_media_many(batches_to_clean)
             raise
         return pending_batches, immediate_batches_sent
+
+    async def _track_prepare_retry(
+        self, group_id, result, batch, seen_map, error
+    ) -> bool:
+        tweet = batch.tweets[0]
+        async with self._push_control_lock:
+            self._push_checkpoint()
+            attempts = await self.storage.record_prepare_retry(
+                group_id,
+                batch.username,
+                tweet,
+                batch.instance,
+                result.targets,
+                "媒体准备重试耗尽：" + sanitize_diagnostic(error or "没有可用媒体"),
+                3,
+            )
+        if attempts < 3:
+            result.media_only_retrying += 1
+            return False
+        result.prepare_exhausted += 1
+        await self._store_incremental_seen_ids(
+            group_id, batch.username, [tweet.status_id], seen_map, handled=True
+        )
+        return True
 
     async def _prepare_immediate_batch(
         self,
@@ -293,6 +326,9 @@ class SchedulerPrepareMixin:
         if status == MEDIA_STATUS_POLICY_SKIPPED:
             result.media_only_skipped += 1
             if status_id:
+                await self.storage.mark_schedule_tweets(
+                    group_id, batch.username, [status_id], "media_policy_skipped"
+                )
                 await self._store_incremental_seen_ids(
                     group_id,
                     batch.username,
@@ -306,8 +342,15 @@ class SchedulerPrepareMixin:
             )
             return
 
-        result.media_only_retrying += 1
         safe_error = sanitize_diagnostic(error) if error else "no media"
+        if await self._track_prepare_retry(
+            group_id, result, batch, seen_map, safe_error
+        ):
+            safe_block_log(
+                "warning",
+                f"[NitterTweets] 媒体准备重试已耗尽: source={source_label}, status={status_id}",
+            )
+            return
         safe_block_log(
             "warning",
             "[NitterTweets] 仅媒体推文准备失败，保留未读，下轮重试: "

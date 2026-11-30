@@ -10,6 +10,11 @@ from __future__ import annotations
 from astrbot.api import logger
 
 try:
+    from ..shared.push_control import send_platform_chunk
+except ImportError:
+    from shared.push_control import send_platform_chunk
+
+try:
     from astrbot.api.all import MessageChain
 except ImportError:
     from astrbot.api.event import MessageChain
@@ -457,20 +462,23 @@ class SenderForwardMixin:
         delivered: list[str] = []
         partial_delivery = False
         for item in indexed_chunks:
-            outcome = await self._send_forward_chunk_to_umo(
-                context,
-                umo,
-                username,
-                instance,
-                item[2],
-                group_label=group_label if item[0] == 0 else "",
-                header_text=header_text if item[0] == 0 else "",
-                batch_summary=batch_summary if item[0] == 0 else "",
-                tweet_start_index=item[1],
-                media_only=media_only,
-                omit_status_url=omit_status_url,
-                hide_original_when_translated=hide_original_when_translated,
-                link_style=link_style,
+            outcome = await send_platform_chunk(
+                self._status_ids_from_tweets(item[2]),
+                lambda: self._send_forward_chunk_to_umo(
+                    context,
+                    umo,
+                    username,
+                    instance,
+                    item[2],
+                    group_label=group_label if item[0] == 0 else "",
+                    header_text=header_text if item[0] == 0 else "",
+                    batch_summary=batch_summary if item[0] == 0 else "",
+                    tweet_start_index=item[1],
+                    media_only=media_only,
+                    omit_status_url=omit_status_url,
+                    hide_original_when_translated=hide_original_when_translated,
+                    link_style=link_style,
+                ),
             )
             if outcome.error:
                 errors.append(outcome.error)

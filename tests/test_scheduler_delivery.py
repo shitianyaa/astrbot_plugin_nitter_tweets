@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 import types
 import unittest
 from pathlib import Path
@@ -17,6 +18,7 @@ from delivery.outcomes import SendAttempt, SendOutcome
 from media_support.client import SchedulerFetchResult
 from rendering import TweetMessageRenderer
 from scheduler import NitterTweetScheduler
+from shared.push_control import before_platform_send, send_platform_chunk
 from shared import TweetItem, TweetMedia
 from storage import SQLiteStorage, StorageAdapter
 
@@ -746,6 +748,379 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
             text=f"tweet {status_id}",
             link=f"https://x.com/{username}/status/{status_id}",
             published="",
+        )
+
+    async def test_pause_cancels_media_and_survives_scheduler_restart(self):
+        target = "telegram:FriendMessage:1"
+        config = {
+            "schedule_enabled": True,
+            "watch_users": ["NASA"],
+            "push_targets": [target],
+            "send_target_interval": 0,
+            "send_user_interval": 0,
+        }
+        nitter = _MultiUserNitter({"NASA": [self._make_tweet("NASA", "101")]})
+        media = _BlockingMedia("101", expected_attached=1)
+        sender = _Sender()
+        scheduler = self._create_scheduler(
+            config, nitter=nitter, media=media, sender=sender
+        )
+        await scheduler.run_check()
+        nitter.tweets_by_user["NASA"].insert(0, self._make_tweet("NASA", "102"))
+        media.block_status_id = "102"
+        checking = asyncio.create_task(scheduler.run_check())
+        await asyncio.wait_for(media.all_attached.wait(), 3)
+        await asyncio.wait_for(scheduler.set_push_paused("", True), 3)
+        result = await asyncio.wait_for(checking, 3)
+        self.assertEqual(result.skipped_reason, "push_paused")
+        self.assertEqual(media.cleaned_ids, ["102"])
+        self.assertEqual(sender.sent, [])
+        scheduler.storage.close()
+
+        restored = self._create_scheduler(config, nitter=nitter, sender=sender)
+        self.assertEqual((await restored.run_check()).skipped_reason, "push_paused")
+        await restored.set_push_paused("", False)
+        resumed = await restored.run_check()
+        self.assertIn("NASA", resumed.baseline_rebuilt_users)
+        self.assertEqual(sender.sent, [])
+        nitter.tweets_by_user["NASA"].insert(0, self._make_tweet("NASA", "103"))
+        await restored.run_check()
+        self.assertEqual([item[3] for item in sender.sent], [["103"]])
+
+    async def test_global_switch_stops_next_target_and_reenable_skips_backlog(self):
+        first = "telegram:FriendMessage:1"
+        second = "telegram:FriendMessage:2"
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        class BlockingSender(_Sender):
+            async def send_to_umo_with_outcome(self, context, umo, *args, **kwargs):
+                if umo == first and not entered.is_set():
+                    entered.set()
+                    await release.wait()
+                return await super().send_to_umo_with_outcome(
+                    context, umo, *args, **kwargs
+                )
+
+        config = {
+            "schedule_enabled": True,
+            "watch_users": ["NASA"],
+            "push_targets": [first, second],
+            "send_target_interval": 0,
+            "send_user_interval": 0,
+        }
+        nitter = _MultiUserNitter({"NASA": [self._make_tweet("NASA", "101")]})
+        sender = BlockingSender()
+        scheduler = self._create_scheduler(config, nitter=nitter, sender=sender)
+        await scheduler.run_check()
+        nitter.tweets_by_user["NASA"].insert(0, self._make_tweet("NASA", "102"))
+        checking = asyncio.create_task(scheduler.run_check())
+        await asyncio.wait_for(entered.wait(), 3)
+        config["schedule_enabled"] = False
+        await scheduler._sync_push_switch()
+        release.set()
+        await asyncio.wait_for(checking, 3)
+        self.assertEqual(
+            [(item[0], item[3]) for item in sender.sent], [(first, ["102"])]
+        )
+        rows = await scheduler.storage.get_push_history(group_id="global")
+        self.assertEqual(
+            [(row.target_umo, row.delivery_status) for row in rows],
+            [(first, "success")],
+        )
+        config["schedule_enabled"] = True
+        await scheduler.run_check()
+        self.assertEqual(len(sender.sent), 1)
+
+    async def test_cancel_during_merge_preserves_completed_chunk_and_unsent_suffix(
+        self,
+    ):
+        target = "aiocqhttp:GroupMessage:1"
+        next_chunk = asyncio.Event()
+
+        class ChunkedSender(_Sender):
+            def __init__(self):
+                super().__init__(merge_targets={target})
+                self.submitted = []
+
+            async def send_merged_to_umo(self, context, umo, batches, **kwargs):
+                ids = [tweet.status_id for _, _, tweets in batches for tweet in tweets]
+                for sid in ids:
+                    if len(self.submitted) == 1 and not next_chunk.is_set():
+                        next_chunk.set()
+                        await asyncio.Event().wait()
+
+                    async def submit():
+                        before_platform_send()
+                        self.submitted.append(sid)
+                        return SendOutcome(success=True)
+
+                    await send_platform_chunk((sid,), submit)
+                return SendOutcome(success=True, mode="full_forward")
+
+        config = {
+            "schedule_enabled": True,
+            "watch_users": ["NASA"],
+            "push_targets": [target],
+            "merge_tweet_threshold": 1,
+        }
+        nitter = _MultiUserNitter({"NASA": [self._make_tweet("NASA", "101")]})
+        sender = ChunkedSender()
+        scheduler = self._create_scheduler(config, nitter=nitter, sender=sender)
+        await scheduler.run_check()
+        nitter.tweets_by_user["NASA"][:0] = [
+            self._make_tweet("NASA", sid) for sid in ("103", "102")
+        ]
+        checking = asyncio.create_task(scheduler.run_check())
+        await asyncio.wait_for(next_chunk.wait(), 3)
+        checking.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await checking
+        history = await scheduler.storage.get_push_history("global")
+        self.assertEqual(
+            [(row.status_id, row.delivery_status) for row in history],
+            [
+                (sender.submitted[0], "success"),
+            ],
+        )
+        self.assertEqual(len(sender.submitted), 1)
+        await scheduler.run_check()
+        self.assertCountEqual(sender.submitted, ["102", "103"])
+
+    async def test_pause_during_merge_stops_next_chunk_and_next_target(self):
+        targets = ["aiocqhttp:GroupMessage:1", "aiocqhttp:GroupMessage:2"]
+        submitted = []
+        first_request = asyncio.Event()
+        release = asyncio.Event()
+
+        class ChunkedSender(_Sender):
+            async def send_merged_to_umo(self, context, umo, batches, **kwargs):
+                for _, _, tweets in batches:
+                    for tweet in tweets:
+
+                        async def submit():
+                            before_platform_send()
+                            submitted.append((umo, tweet.status_id))
+                            first_request.set()
+                            await release.wait()
+                            return SendOutcome(success=True)
+
+                        await send_platform_chunk((tweet.status_id,), submit)
+                return SendOutcome(success=True, mode="full_forward")
+
+        nitter = _MultiUserNitter({"NASA": [self._make_tweet("NASA", "101")]})
+        scheduler = self._create_scheduler(
+            {
+                "schedule_enabled": True,
+                "watch_users": ["NASA"],
+                "push_targets": targets,
+                "merge_tweet_threshold": 1,
+            },
+            nitter=nitter,
+            sender=ChunkedSender(merge_targets=set(targets)),
+        )
+        await scheduler.run_check()
+        nitter.tweets_by_user["NASA"][:0] = [
+            self._make_tweet("NASA", sid) for sid in ("103", "102")
+        ]
+        checking = asyncio.create_task(scheduler.run_check())
+        await asyncio.wait_for(first_request.wait(), 3)
+        await asyncio.wait_for(scheduler.set_push_paused("", True), 3)
+        self.assertFalse(checking.done())
+        release.set()
+        self.assertEqual(
+            (await asyncio.wait_for(checking, 3)).skipped_reason, "push_paused"
+        )
+        self.assertEqual(len(submitted), 1)
+        history = await scheduler.storage.get_push_history("global")
+        self.assertEqual(
+            [(row.target_umo, row.status_id, row.delivery_status) for row in history],
+            [
+                (*submitted[0], "success"),
+            ],
+        )
+        await scheduler.set_push_paused("", False)
+        await scheduler.run_check()
+        self.assertEqual(len(submitted), 1)
+
+    async def test_receipt_write_failure_is_reconciled_before_dispatch_to_next_target(
+        self,
+    ):
+        first = "telegram:FriendMessage:1"
+        second = "telegram:FriendMessage:2"
+        config = {
+            "schedule_enabled": True,
+            "watch_users": ["NASA"],
+            "push_targets": [first, second],
+        }
+        nitter = _MultiUserNitter({"NASA": [self._make_tweet("NASA", "101")]})
+        sender = _Sender()
+        scheduler = self._create_scheduler(config, nitter=nitter, sender=sender)
+        await scheduler.run_check()
+        nitter.tweets_by_user["NASA"].insert(0, self._make_tweet("NASA", "102"))
+        with patch.object(
+            scheduler.storage,
+            "settle_schedule_delivery",
+            side_effect=OSError("disk full"),
+        ):
+            stopped = await scheduler.run_check()
+        self.assertEqual(stopped.skipped_reason, "push_storage_failed")
+        self.assertEqual(
+            [(item[0], item[3]) for item in sender.sent], [(first, ["102"])]
+        )
+        self.assertEqual(await scheduler.storage.get_push_history("global"), [])
+        await scheduler.run_check()
+        self.assertEqual(
+            [(item[0], item[3]) for item in sender.sent],
+            [(first, ["102"]), (second, ["102"])],
+        )
+        history = await scheduler.storage.get_push_history("global")
+        self.assertCountEqual(
+            [(row.target_umo, row.delivery_status) for row in history],
+            [
+                (first, "uncertain"),
+                (second, "success"),
+            ],
+        )
+
+    async def test_long_source_interruption_rebuilds_before_media(self):
+        config = {
+            "schedule_enabled": True,
+            "watch_users": ["NASA"],
+            "push_targets": ["telegram:FriendMessage:1"],
+        }
+        nitter = _MultiUserNitter({"NASA": [self._make_tweet("NASA", "101")]})
+        scheduler = self._create_scheduler(config, nitter=nitter)
+        await scheduler.run_check()
+        await scheduler.storage.record_source_success(
+            "global", "NASA", int(time.time()) - 72 * 3600
+        )
+        nitter.tweets_by_user["NASA"].insert(0, self._make_tweet("NASA", "102"))
+        scheduler.storage.close()
+        restored = self._create_scheduler(config, nitter=nitter)
+        result = await restored.run_check()
+        self.assertIn("NASA", result.baseline_rebuilt_users)
+        self.assertEqual(restored.media.attached, 0)
+        self.assertEqual(restored.sender.sent, [])
+
+    async def test_short_reload_keeps_incremental_progress_and_reenable_resets_it(self):
+        config = {
+            "schedule_enabled": True,
+            "watch_users": ["NASA"],
+            "push_targets": ["telegram:FriendMessage:1"],
+        }
+        nitter = _MultiUserNitter({"NASA": [self._make_tweet("NASA", "101")]})
+        first = self._create_scheduler(config, nitter=nitter)
+        await first.run_check()
+        first.storage.close()
+        nitter.tweets_by_user["NASA"].insert(0, self._make_tweet("NASA", "102"))
+        reloaded = self._create_scheduler(config, nitter=nitter)
+        await reloaded.run_check()
+        self.assertEqual([item[3] for item in reloaded.sender.sent], [["102"]])
+        reloaded.storage.close()
+        nitter.tweets_by_user["NASA"].insert(0, self._make_tweet("NASA", "103"))
+        enabled = self._create_scheduler(config, nitter=nitter)
+        enabled._plugin_reenabled = True
+        rebuilt = await enabled.run_check()
+        self.assertIn("NASA", rebuilt.baseline_rebuilt_users)
+        self.assertEqual(enabled.sender.sent, [])
+
+    async def test_recovery_keeps_non_anchor_reposts_from_the_full_observed_page(self):
+        backlog = [self._make_tweet("NASA", str(sid)) for sid in range(131, 100, -1)]
+        for tweet in backlog:
+            tweet.is_retweet = True
+        old_outside_watermark = backlog[-1]
+
+        def scan(tweets):
+            return {
+                "tweets": tweets,
+                "scanned_status_ids": [tweet.status_id for tweet in tweets],
+            }
+
+        scheduler = self._create_scheduler(
+            {
+                "schedule_enabled": True,
+                "watch_users": ["NASA"],
+                "push_targets": ["telegram:FriendMessage:1"],
+                "filter_reposts_enabled": False,
+            },
+            nitter=_SchedulerNitter(
+                {
+                    "NASA": [
+                        scan([self._make_tweet("NASA", "100")]),
+                        scan(backlog),
+                        scan([self._make_tweet("NASA", "132"), *backlog]),
+                    ]
+                }
+            ),
+        )
+        await scheduler.run_check()
+        await scheduler.set_push_paused("", True)
+        await scheduler.set_push_paused("", False)
+        result = await scheduler.run_check()
+        self.assertEqual(result.recovery_skipped, len(backlog))
+        self.assertIn(
+            old_outside_watermark.status_id,
+            await scheduler.storage.get_seen_ids("global", "NASA"),
+        )
+        await scheduler.run_check()
+        self.assertEqual([item[3] for item in scheduler.sender.sent], [["132"]])
+
+    async def test_durable_seen_prevents_evicted_status_from_resending(self):
+        nitter = _MultiUserNitter({"NASA": [self._make_tweet("NASA", "100")]})
+        scheduler = self._create_scheduler(
+            {
+                "schedule_enabled": True,
+                "watch_users": ["NASA"],
+                "push_targets": ["telegram:FriendMessage:1"],
+            },
+            nitter=nitter,
+        )
+        await scheduler.run_check()
+        await scheduler.storage.add_seen_ids("global", "NASA", ["1"], handled=True)
+        await scheduler.storage.add_seen_ids(
+            "global", "NASA", [str(i) for i in range(200, 600)], handled=True
+        )
+        self.assertNotIn("1", await scheduler.storage.get_seen_ids("global", "NASA"))
+        nitter.tweets_by_user["NASA"] = [
+            self._make_tweet("NASA", "1"),
+            self._make_tweet("NASA", "600"),
+            self._make_tweet("NASA", "100"),
+        ]
+        await scheduler.run_check()
+        self.assertEqual([item[3] for item in scheduler.sender.sent], [["600"]])
+
+    async def test_preparation_retries_survive_restart_and_missing_feed_item(self):
+        config = {
+            "schedule_enabled": True,
+            "send_image_attachments": True,
+            "tweet_groups": [
+                {
+                    "group_id": "default",
+                    "name": "默认分组",
+                    "watch_users": ["NASA"],
+                    "push_targets": ["telegram:FriendMessage:1"],
+                    "media_only_enabled": True,
+                }
+            ],
+        }
+        nitter = _MultiUserNitter({"NASA": [self._make_tweet("NASA", "101")]})
+        media = _StatusMedia({"102": ("transient_failure", None)})
+        scheduler = self._create_scheduler(config, nitter=nitter, media=media)
+        await scheduler.run_check()
+        nitter.tweets_by_user["NASA"].insert(0, self._make_tweet("NASA", "102"))
+        self.assertEqual((await scheduler.run_check()).media_only_retrying, 1)
+        nitter.tweets_by_user["NASA"].pop(0)
+        scheduler.storage.close()
+        restored = self._create_scheduler(config, nitter=nitter, media=media)
+        self.assertEqual((await restored.run_check()).media_only_retrying, 1)
+        self.assertEqual((await restored.run_check()).prepare_exhausted, 1)
+        await restored.run_check()
+        self.assertEqual(media.attached, 3)
+        history = await restored.storage.get_push_history(group_id="global")
+        self.assertEqual(
+            [(row.status_id, row.delivery_status) for row in history],
+            [("102", "failed")],
         )
 
     async def test_reset_progress_reinitializes_without_replaying_history(self):
@@ -3113,14 +3488,15 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
             ("OpenAI", {"scanned_status_ids": [], "latest_status_id": ""}),
         ):
             with self.subTest(username=username, initial_scan=initial_scan):
+                status_id = "101" if username == "NASA" else "201"
                 nitter = _SchedulerNitter(
                     {
                         username: [
                             initial_scan,
                             {
-                                "tweets": [self._make_tweet(username, "101")],
-                                "scanned_status_ids": ["101"],
-                                "latest_status_id": "101",
+                                "tweets": [self._make_tweet(username, status_id)],
+                                "scanned_status_ids": [status_id],
+                                "latest_status_id": status_id,
                             },
                         ]
                     }
@@ -3147,7 +3523,7 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
 
                 self.assertEqual(first.new_tweet_count, 0)
                 self.assertEqual(second.new_tweet_count, 1)
-                self.assertEqual(sender.sent[-1][3], ["101"])
+                self.assertEqual(sender.sent[-1][3], [status_id])
 
     async def test_empty_scan_after_initialization_preserves_watermark(self):
         nitter = _SchedulerNitter(

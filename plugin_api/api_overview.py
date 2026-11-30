@@ -95,6 +95,9 @@ class WebAPIOverviewMixin:
             ),
             "last_check_at": getattr(self.scheduler, "last_check_at", None),
         }
+        control = getattr(self.scheduler, "push_control_snapshot", None)
+        if callable(control):
+            scheduler_state["push_control"] = await control()
         features = {
             "images": resolve_send_image_attachments(self.config),
             "videos": resolve_send_video_attachments(self.config),

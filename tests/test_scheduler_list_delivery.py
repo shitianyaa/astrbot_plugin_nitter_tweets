@@ -645,8 +645,8 @@ class ListSchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
             "put_scan_baseline",
             side_effect=RuntimeError("write failed"),
         ):
-            with self.assertRaisesRegex(RuntimeError, "write failed"):
-                await scheduler.run_check(group_name="lists1")
+            failed = await scheduler.run_check(group_name="lists1")
+        self.assertIn("list:12345", failed.baseline_rebuild_failed_users)
         self.assertEqual(
             await scheduler.storage.get_pending_baselines("lists1"), {"list:12345"}
         )

@@ -108,7 +108,7 @@
         "description": "启用后台检查",
         "type": "bool",
         "default": false,
-        "hint": "后台推送总开关。关闭后，间隔检查、每日检查和启动检查都不执行。"
+        "hint": "关闭后停止后续订阅推送。重新开启后，各订阅源先记录当前基线，跳过积压。"
       },
       "check_interval_minutes": {
         "description": "检查间隔（分钟）",
@@ -196,8 +196,8 @@
               "max_tweets_per_check": {
                 "description": "分组每轮最多推送条数",
                 "type": "int",
-                "default": 0,
-                "hint": "0 表示不限量，范围 0–200。组内统一选择最新 N 条，超额旧帖跳过。"
+                "default": 20,
+                "hint": "新建分组默认 20。0 表示不限量，范围 0–200。组内统一选择最新 N 条，超额旧帖跳过。"
               },
               "media_only_enabled": {
                 "description": "推送内容形式",
@@ -325,8 +325,8 @@
               "max_tweets_per_check": {
                 "description": "分组每轮最多推送条数",
                 "type": "int",
-                "default": 0,
-                "hint": "0 表示不限量，范围 0–200。组内统一选择最新 N 条，超额旧帖跳过。"
+                "default": 20,
+                "hint": "新建分组默认 20。0 表示不限量，范围 0–200。组内统一选择最新 N 条，超额旧帖跳过。"
               },
               "media_only_enabled": {
                 "description": "推送内容形式",
@@ -453,8 +453,8 @@
               "max_tweets_per_check": {
                 "description": "分组每轮最多推送条数",
                 "type": "int",
-                "default": 0,
-                "hint": "0 表示不限量，范围 0–200。组内统一选择最新 N 条，超额旧帖跳过。"
+                "default": 20,
+                "hint": "新建分组默认 20。0 表示不限量，范围 0–200。组内统一选择最新 N 条，超额旧帖跳过。"
               },
               "media_only_enabled": {
                 "description": "推送内容形式",
@@ -831,7 +831,7 @@
     "description": "启用后台检查",
     "type": "bool",
     "default": false,
-    "hint": "后台推送总开关。关闭后，间隔检查、每日检查和启动检查都不执行。",
+    "hint": "关闭后停止后续订阅推送。重新开启后，各订阅源先记录当前基线，跳过积压。",
     "invisible": true
   },
   "notify_no_updates": {

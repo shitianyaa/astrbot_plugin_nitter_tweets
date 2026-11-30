@@ -12,6 +12,47 @@ async function reloadOverviewData() {
   markData("overview");
 }
 
+async function changePushPause(groupId, paused, button) {
+  button.disabled = true;
+  pushControlRevision++;
+  try {
+    const result = await apiPost("web/push/pause", { group_id: groupId, paused });
+    showAlert((paused ? "已暂停 " : "已解除暂停 ") + result.scope);
+    await reloadOverviewData();
+    markData("groups");
+  } catch (err) {
+    showAlert(err.message || "推送状态更新失败", "error");
+  } finally {
+    pushControlRevision++;
+    button.disabled = false;
+  }
+}
+
+let pushControlRevision = 0;
+let pushControlPolling = false;
+
+async function pollPushControl() {
+  if (pushControlPolling || document.hidden || state.loading || state.actionBusy
+      || !["overview", "groups"].includes(state.view)
+      || !state.overview?.scheduler?.push_control) return;
+  if (document.activeElement?.closest("#overviewView, #groupsView")) return;
+  if (state.view === "groups" && state.groups.some(g => isGroupDirty(g.group_id))) return;
+  const revision = pushControlRevision;
+  pushControlPolling = true;
+  try {
+    const response = await apiGet("web/push/status");
+    if (revision !== pushControlRevision || !state.overview?.scheduler) return;
+    const scheduler = state.overview.scheduler;
+    if (JSON.stringify(scheduler.push_control) === JSON.stringify(response.push_control)) return;
+    scheduler.push_control = response.push_control;
+    markData("overview", "groups");
+  } catch {
+    // Keep the last visible status until the next successful poll.
+  } finally {
+    pushControlPolling = false;
+  }
+}
+
 /* 分组 + 黑名单 + 概览一起拉（目标黑名单随 targets 区块展示，概览驱动健康徽标
    与顶部 pill）；count/attention 变化联动总览与历史下拉 */
 async function reloadGroupState() {

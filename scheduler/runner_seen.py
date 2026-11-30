@@ -6,12 +6,18 @@ seen 的**写入时机**仍由 `runner.py` 的编排决定，这里只提供存�
 
 from __future__ import annotations
 
+import datetime as dt
+
 try:
     from ..shared import TweetItem
     from ..shared.group_ids import GLOBAL_GROUP_ID
+    from ..shared.utils import CN_TZ, format_tweet_published
 except ImportError:
     from shared import TweetItem
     from shared.group_ids import GLOBAL_GROUP_ID
+    from shared.utils import CN_TZ, format_tweet_published
+
+from .models import SourceStatus
 
 
 class SchedulerSeenMixin:
@@ -81,7 +87,12 @@ class SchedulerSeenMixin:
     ) -> None:
         setter = getattr(self.storage, "set_scan_watermark", None)
         if callable(setter):
-            await setter(group_id, username, status_ids)
+            if getattr(self, "_active_push", None) is None:
+                await setter(group_id, username, status_ids)
+            else:
+                async with self._push_control_lock:
+                    self._push_checkpoint()
+                    await setter(group_id, username, status_ids)
 
     async def _put_seen_map(
         self, group_id: str, seen_map: dict[str, list[str]]
@@ -105,20 +116,67 @@ class SchedulerSeenMixin:
         username: str,
         seen_map: dict[str, list[str]],
         baseline_ids: list[str],
+        *,
+        recovered_at: int = 0,
+        observed_ids: list[str] | None = None,
     ) -> int:
         current_seen = seen_map.get(username)
         if not isinstance(current_seen, list):
             current_seen = []
-        updated_seen_ids = self._merge_seen_ids(baseline_ids, current_seen)
+        observed = list(dict.fromkeys([*baseline_ids, *(observed_ids or [])]))
+        updated_seen_ids = self._merge_seen_ids(observed, current_seen)
         writer = getattr(self.storage, "put_scan_baseline", None)
         if callable(writer):
-            await writer(group_id, username, baseline_ids)
+            if getattr(self, "_active_push", None) is None:
+                await writer(group_id, username, baseline_ids)
+            else:
+                async with self._push_control_lock:
+                    self._push_checkpoint()
+                    if recovered_at:
+                        await writer(
+                            group_id,
+                            username,
+                            baseline_ids,
+                            recovered_at=recovered_at,
+                            observed_ids=observed_ids,
+                        )
+                    else:
+                        await writer(group_id, username, baseline_ids)
         else:
             # Legacy writers must still persist seen before the watermark.
             await self._put_seen_map(group_id, {**seen_map, username: updated_seen_ids})
             await self._set_scan_watermark(group_id, username, baseline_ids)
         seen_map[username] = updated_seen_ids
         return len(baseline_ids)
+
+    async def _recover_source(
+        self, group, fetched, seen_map, result, anchor_ids, checked_at
+    ):
+        username = fetched.username
+        if not fetched.scan_complete:
+            result.source_statuses[username] = SourceStatus.BASELINE_REBUILD_FAILED
+            result.baseline_rebuild_failed_users[username] = "恢复扫描未完成，下轮重试"
+            return
+        baseline = self._normalize_scan_baseline_ids(anchor_ids)
+        try:
+            count = await self._rebuild_scan_baseline(
+                group.group_id,
+                username,
+                seen_map,
+                baseline,
+                recovered_at=checked_at,
+                observed_ids=fetched.scanned_status_ids,
+            )
+        except Exception:
+            result.source_statuses[username] = SourceStatus.BASELINE_REBUILD_FAILED
+            result.baseline_rebuild_failed_users[username] = (
+                "恢复基线写入失败，下轮重试"
+            )
+            return
+        result.baseline_rebuilt_users[username] = count
+        result.recovered_baselines += 1
+        result.recovery_skipped += len(set(fetched.scanned_status_ids))
+        result.source_statuses[username] = SourceStatus.BASELINE_REBUILT
 
     def _merge_seen_ids(self, new_ids: list[str], old_ids: list[str]) -> list[str]:
         return self.storage.merge_seen_ids(new_ids, old_ids)
@@ -129,18 +187,59 @@ class SchedulerSeenMixin:
         tweets: list[TweetItem],
         seen_ids: list[str],
         watermark_ids: list[str] | None,
+        *,
+        history_cutoff: int = 0,
+        retry_ids: set[str] | None = None,
     ) -> tuple[list[TweetItem], list[str]]:
-        del watermark_ids
         seen_set = {str(item) for item in seen_ids}
+        anchors = set(watermark_ids or [])
+        anchor_times = [
+            stamp for sid in anchors if (stamp := cls._snowflake_timestamp(sid))
+        ]
+        # A normal out-of-order result may be slightly older than the anchor.
+        # Require both timestamps to predate the entire anchor window by a day.
+        recent_floor = min(anchor_times, default=0) - 86400
         new_tweets: list[TweetItem] = []
+        historical: list[str] = []
 
         for tweet in tweets:
             status_id = str(tweet.status_id or "")
-            if not status_id or status_id in seen_set:
+            if not status_id or status_id in seen_set or status_id in anchors:
                 continue
+            if status_id not in (retry_ids or ()):
+                published = cls._tweet_timestamp(tweet.published)
+                snowflake = cls._snowflake_timestamp(status_id)
+                if (
+                    published
+                    and snowflake
+                    and (
+                        max(published, snowflake) < recent_floor
+                        or (
+                            history_cutoff
+                            and max(published, snowflake) < history_cutoff
+                        )
+                    )
+                    and not tweet.is_retweet
+                ):
+                    historical.append(status_id)
+                    continue
             new_tweets.append(tweet)
 
-        return new_tweets, []
+        return new_tweets, historical
+
+    @staticmethod
+    def _tweet_timestamp(value: str) -> float:
+        try:
+            stamp = dt.datetime.fromisoformat(format_tweet_published(value))
+            return (stamp if stamp.tzinfo else stamp.replace(tzinfo=CN_TZ)).timestamp()
+        except (ValueError, OverflowError, OSError):
+            return 0
+
+    @staticmethod
+    def _snowflake_timestamp(status_id: str) -> int:
+        if not status_id.isdecimal() or not 17 <= len(status_id) <= 19:
+            return 0
+        return ((int(status_id) >> 22) + 1288834974657) // 1000
 
     @classmethod
     def _max_numeric_status_id(cls, seen_ids: list[str]) -> int | None:

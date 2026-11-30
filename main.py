@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from urllib.parse import urlsplit
+from weakref import ref
 
 from astrbot.api import logger
 from astrbot.api.all import AstrBotConfig, Context, Star
@@ -63,7 +64,7 @@ except ImportError:
     "astrbot_plugin_nitter_tweets",
     "shitianyaa",
     "Fetch public tweets via FxTwitter or trusted self-hosted Nitter and send them to chats.",
-    "2.2.0",
+    "2.2.1",
     "https://github.com/shitianyaa/astrbot_plugin_nitter_tweets",
 )
 class NitterTweetsPlugin(
@@ -96,6 +97,19 @@ class NitterTweetsPlugin(
         self._cleanup_legacy_media_cache_once()
         self.sender = TweetSender(config)
         self.translator = TweetTranslator(context, config)
+        # AstrBot 4.26 unbinds the old registration before creating a new
+        # instance. Keep a weak reference on the shared context across reloads.
+        previous_registration = getattr(context, "_nitter_tweets_registration", None)
+        previous = (
+            previous_registration() if isinstance(previous_registration, ref) else None
+        )
+        self.context._nitter_tweets_registration = None
+        get_registration = getattr(context, "get_registered_star", None)
+        registration = (
+            get_registration("astrbot_plugin_nitter_tweets")
+            if callable(get_registration)
+            else None
+        )
         self.scheduler = NitterTweetScheduler(
             self,
             context,
@@ -104,6 +118,10 @@ class NitterTweetsPlugin(
             self.media,
             self.sender,
             self.translator,
+            plugin_reenabled=any(
+                getattr(item, "activated", None) is False
+                for item in (previous, registration)
+            ),
         )
         self.web_api = NitterWebAPI(self)
         self.web_api.register(context)
@@ -200,6 +218,9 @@ class NitterTweetsPlugin(
         self.scheduler.start(reason="on_astrbot_loaded")
 
     async def terminate(self):
+        registration = self.context.get_registered_star("astrbot_plugin_nitter_tweets")
+        if registration is not None:
+            self.context._nitter_tweets_registration = ref(registration)
         await self.scheduler.stop()
 
     @filter.regex(STATUS_LINK_REGEX)
@@ -272,6 +293,18 @@ class NitterTweetsPlugin(
     async def cmd_tweets_status(self, event: AstrMessageEvent):
         """查看 Nitter 推文调度状态、订阅源、推送目标和分组配置。"""
         return await self._cmd_tweets_status_impl(event)
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.command("推文暂停")
+    async def cmd_tweets_pause(self, event: AstrMessageEvent, args=GreedyStr):
+        """暂停订阅推送。用法：/推文暂停 [分组名]"""
+        return await self._cmd_tweets_pause_impl(event, args, paused=True)
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.command("推文恢复")
+    async def cmd_tweets_resume(self, event: AstrMessageEvent, args=GreedyStr):
+        """恢复订阅推送并重建基线。用法：/推文恢复 [分组名]"""
+        return await self._cmd_tweets_pause_impl(event, args, paused=False)
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("推文检查")
