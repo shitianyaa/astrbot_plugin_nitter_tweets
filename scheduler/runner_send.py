@@ -132,10 +132,9 @@ class SchedulerSendMixin:
                 # Keep confirmed split receipts when an enclosing fallback is uncertain.
                 confirmed = row[3] and row[1] in {"success", "partial_failed"}
                 uncertain = row[3] and row[1] == "uncertain"
-                if (
-                    previous is None
-                    or (confirmed and not previous[3])
-                    or ((confirmed or uncertain) and previous[1] == "failed")
+                if previous is None or (
+                    (confirmed or uncertain)
+                    and (not previous[3] or previous[1] == "failed")
                 ):
                     completed[row[0]] = row
 
@@ -1076,7 +1075,8 @@ class SchedulerSendMixin:
     @staticmethod
     def _delivery_uncertain(outcome) -> bool:
         if (
-            str(getattr(outcome, "delivery_status", "") or "").strip().lower()
+            getattr(outcome, "uncertain", False)
+            or str(getattr(outcome, "delivery_status", "") or "").strip().lower()
             == "uncertain"
             or getattr(outcome, "mode", "") == "uncertain_delivery"
         ):

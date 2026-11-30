@@ -998,54 +998,48 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         await scheduler.run_check()
         self.assertEqual(len(submitted), 1)
 
-    async def test_merge_keeps_confirmed_chunk_when_later_platform_outcome_is_uncertain(
+    async def test_merge_keeps_confirmed_chunk_and_records_uncertain_plain_fallback(
         self,
     ):
         target = "aiocqhttp:GroupMessage:1"
-
-        class ChunkedSender(_Sender):
-            async def send_merged_to_umo(self, context, umo, batches, **kwargs):
-                tweets = [tweet for _, _, items in batches for tweet in items]
-
-                async def accepted():
-                    before_platform_send()
-                    return SendOutcome(success=True)
-
-                async def rejected():
-                    before_platform_send()
-                    return SendOutcome(success=False, error="分片发送被拒收")
-
-                async def send_with_fallback():
-                    await send_platform_chunk((tweets[0].status_id,), accepted)
-                    await send_platform_chunk((tweets[1].status_id,), rejected)
-                    before_platform_send()
-                    return SendOutcome(success=False, delivery_status="uncertain")
-
-                return await send_platform_chunk(
-                    tuple(tweet.status_id for tweet in tweets), send_with_fallback
-                )
-
-        nitter = _MultiUserNitter({"NASA": [self._make_tweet("NASA", "101")]})
-        scheduler = self._create_scheduler(
-            {
-                "schedule_enabled": True,
-                "watch_users": ["NASA"],
-                "push_targets": [target],
-                "merge_tweet_threshold": 1,
-            },
-            nitter=nitter,
-            sender=ChunkedSender(merge_targets={target}),
+        config = {
+            "schedule_enabled": True,
+            "watch_users": ["NASA"],
+            "push_targets": [target],
+            "merge_tweet_threshold": 1,
+            "forward_reject_plain_fallback_enabled": True,
+        }
+        sender = TweetSender(config)
+        sender.FORWARD_SPLIT_MIN_TWEETS = 1
+        send_message = AsyncMock(
+            side_effect=[
+                RuntimeError("ActionFailed: retcode=1200 res_id failed"),
+                True,
+                RuntimeError("ActionFailed: retcode=1200 res_id failed"),
+                RuntimeError("plain send rejected"),
+                TimeoutError("plain fallback timed out"),
+            ]
         )
+        nitter = _MultiUserNitter({"NASA": [self._make_tweet("NASA", "101")]})
+        scheduler = self._create_scheduler(config, nitter=nitter, sender=sender)
+        scheduler.context = types.SimpleNamespace(send_message=send_message)
         await scheduler.run_check()
         nitter.tweets_by_user["NASA"][:0] = [
             self._make_tweet("NASA", sid) for sid in ("103", "102")
         ]
         await scheduler.run_check()
+        self.assertEqual(send_message.await_count, 5)
+        fallback_chain = send_message.await_args.args[1]
+        self.assertIsInstance(fallback_chain.chain[0], Plain)
+        self.assertIn("tweet 102", fallback_chain.chain[0].text)
+        self.assertNotIn("tweet 103", fallback_chain.chain[0].text)
         rows = await scheduler.storage.get_push_history("global")
         self.assertCountEqual(
             [(row.status_id, row.delivery_status) for row in rows],
             [("103", "success"), ("102", "uncertain")],
         )
+        await scheduler.run_check()
+        self.assertEqual(send_message.await_count, 5)
 
     async def test_receipt_write_failure_is_reconciled_before_dispatch_to_next_target(
         self,

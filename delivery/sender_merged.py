@@ -518,26 +518,28 @@ class SenderMergedForwardMixin:
                 delivered_status_ids=self._dedupe_status_ids(delivered),
             )
 
-        fallback = await self._send_context_message(
-            context,
-            umo,
-            MessageChain(
-                [
-                    Plain(
-                        self.renderer.format_merged_plain(
-                            remaining_batches,
-                            start_index=remaining_start_index,
-                            group_label=remaining_group_label,
-                            batch_summary=remaining_summary,
-                            media_only=media_only,
-                            omit_status_url=omit_status_url,
-                            hide_original_when_translated=hide_original_when_translated,
-                            link_style=link_style,
-                        )
+        remaining_ids = self._status_ids_from_batches(remaining_batches)
+        fallback_chain = MessageChain(
+            [
+                Plain(
+                    self.renderer.format_merged_plain(
+                        remaining_batches,
+                        start_index=remaining_start_index,
+                        group_label=remaining_group_label,
+                        batch_summary=remaining_summary,
+                        media_only=media_only,
+                        omit_status_url=omit_status_url,
+                        hide_original_when_translated=hide_original_when_translated,
+                        link_style=link_style,
                     )
-                ]
+                )
+            ]
+        )
+        fallback = await send_platform_chunk(
+            remaining_ids,
+            lambda: self._send_context_message(
+                context, umo, fallback_chain, "merged scheduled tweet fallback"
             ),
-            "merged scheduled tweet fallback",
         )
         if fallback.success or fallback.uncertain:
             if media_only:
@@ -558,7 +560,7 @@ class SenderMergedForwardMixin:
                     delivered_status_ids=self._dedupe_status_ids(delivered),
                 )
             if fallback.success:
-                delivered.extend(self._status_ids_from_batches(remaining_batches))
+                delivered.extend(remaining_ids)
             return MergedSendOutcome(
                 success=True,
                 mode="uncertain_delivery" if fallback.uncertain else "plain_fallback",
