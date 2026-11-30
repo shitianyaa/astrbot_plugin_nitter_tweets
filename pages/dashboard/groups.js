@@ -149,9 +149,15 @@ function renderGroupCards() {
 
 function groupCard(g, expandedChecks) {
   const d = state.groupDrafts[g.group_id] || snapshotGroup(g);
-  const control = state.overview?.scheduler?.push_control?.groups?.[g.group_id];
-  const pushStatus = control?.paused ? "已暂停" : !d.enabled ? "已停用"
-    : control?.pending?.length ? "待重建基线" : state.overview?.scheduler?.schedule_enabled === false ? "总开关关闭" : "运行中";
+  const scheduler = state.overview?.scheduler;
+  const control = scheduler?.push_control?.groups?.[g.group_id];
+  let pushStatus = "运行中";
+  if (control?.paused) pushStatus = "已暂停";
+  else if (!d.enabled) pushStatus = "已停用";
+  else if (control?.pending?.length) pushStatus = "待重建基线";
+  else if (!control) pushStatus = "推送状态暂不可用";
+  else if (!scheduler.running) pushStatus = "调度器未启动";
+  else if (!scheduler.schedule_enabled) pushStatus = "总开关关闭";
   const dirty = isGroupDirty(g.group_id);
   const isTag = g.group_type === "tag";
   const isList = g.group_type === "list";

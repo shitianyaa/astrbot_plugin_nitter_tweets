@@ -129,10 +129,13 @@ class SchedulerSendMixin:
         def record_completed(chunk_ids, outcome):
             for row in self._scheduled_delivery_rows(chunk_ids, outcome):
                 previous = completed.get(row[0])
-                # An enclosing split result can be less precise than a confirmed part.
+                # Keep confirmed split receipts when an enclosing fallback is uncertain.
                 confirmed = row[3] and row[1] in {"success", "partial_failed"}
-                if previous is None or (
-                    confirmed and (not previous[3] or previous[1] == "failed")
+                uncertain = row[3] and row[1] == "uncertain"
+                if (
+                    previous is None
+                    or (confirmed and not previous[3])
+                    or ((confirmed or uncertain) and previous[1] == "failed")
                 ):
                     completed[row[0]] = row
 

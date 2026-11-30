@@ -1011,13 +1011,19 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
                     before_platform_send()
                     return SendOutcome(success=True)
 
-                async def uncertain():
+                async def rejected():
+                    before_platform_send()
+                    return SendOutcome(success=False, error="分片发送被拒收")
+
+                async def send_with_fallback():
+                    await send_platform_chunk((tweets[0].status_id,), accepted)
+                    await send_platform_chunk((tweets[1].status_id,), rejected)
                     before_platform_send()
                     return SendOutcome(success=False, delivery_status="uncertain")
 
-                await send_platform_chunk((tweets[0].status_id,), accepted)
-                await send_platform_chunk((tweets[1].status_id,), uncertain)
-                return SendOutcome(success=False, delivery_status="uncertain")
+                return await send_platform_chunk(
+                    tuple(tweet.status_id for tweet in tweets), send_with_fallback
+                )
 
         nitter = _MultiUserNitter({"NASA": [self._make_tweet("NASA", "101")]})
         scheduler = self._create_scheduler(
