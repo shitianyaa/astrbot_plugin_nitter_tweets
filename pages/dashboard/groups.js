@@ -617,7 +617,7 @@ function renderEntityChips(container, group, draft) {
   const nodes = (draft[field] || []).map(item => {
     const val = entityValue(item);
     return h("span", { class: "chip" }, [
-      iconEl(icon, 12), val,
+      iconEl(icon, 12), h("span", { text: val }),
       h("button", { class: "btn-icon chip-remove", title: "移除", "aria-label": `移除 ${val}`, html: svgIcon("close", 12), onClick: () => {
         if (state.actionBusy) return;
         confirmGroupMutation(group.group_id, {
@@ -638,7 +638,7 @@ function renderEntityChips(container, group, draft) {
   if (!isTag && !isList) {
     (draft.invalid_watch_users || []).forEach(val => {
       nodes.push(h("span", { class: "chip chip-invalid", title: val }, [
-        iconEl(icon, 12), val,
+        iconEl(icon, 12), h("span", { text: val }),
         h("span", { class: "badge badge-danger", text: "无效" }),
         h("button", { class: "btn-icon chip-remove", title: "移除", "aria-label": `移除 ${val}`, html: svgIcon("close", 12), onClick: () => {
           if (state.actionBusy) return;

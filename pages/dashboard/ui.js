@@ -22,7 +22,11 @@ function createSelect({ id = "", value = "", options = [] } = {}) {
   root.append(trigger, list);
 
   const labelOf = v => (opts.find(o => o.value === v) || { text: v }).text;
-  function syncTrigger() { labelEl.textContent = labelOf(current); }
+  function syncTrigger() {
+    const text = labelOf(current);
+    labelEl.textContent = text;
+    trigger.title = text;
+  }
   function renderList() {
     list.replaceChildren(...opts.map(o => h("button", {
       type: "button",
