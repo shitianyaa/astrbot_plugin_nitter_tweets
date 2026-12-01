@@ -46,9 +46,9 @@ try:
         configured_merge_tweet_threshold,
         parse_config_bool,
     )
-    from ..delivery import MergedSendOutcome, TweetSender
+    from ..delivery import MergedSendOutcome, SendOutcome, TweetSender
     from ..rendering import TweetMessageRenderer
-    from ..shared import format_subscription_source, safe_block_log
+    from ..shared import TweetItem, format_subscription_source, safe_block_log
     from ..shared.group_ids import DEFAULT_GROUP_NAME, is_default_group
     from .config import ScheduleGroup
     from .formatting import _format_limited_values as scheduler_format_limited_values
@@ -65,7 +65,7 @@ except ImportError:
         configured_merge_tweet_threshold,
         parse_config_bool,
     )
-    from delivery import MergedSendOutcome, TweetSender
+    from delivery import MergedSendOutcome, SendOutcome, TweetSender
     from rendering import TweetMessageRenderer
     from scheduler.config import ScheduleGroup
     from scheduler.formatting import (
@@ -77,7 +77,7 @@ except ImportError:
         ScheduledCheckResult,
         ScheduledPushResult,
     )
-    from shared import format_subscription_source, safe_block_log
+    from shared import TweetItem, format_subscription_source, safe_block_log
     from shared.group_ids import DEFAULT_GROUP_NAME, is_default_group
 
 
@@ -123,10 +123,12 @@ class SchedulerSendMixin:
                 "error", f"[NitterTweets] 保存待发送记录失败: {scope}, error={exc}"
             )
             raise PushStopped("push_storage_failed") from exc
-        check.submitted_ids.clear()
+        check.pending_submission_ids.clear()
         completed = {}
 
         def record_completed(chunk_ids, outcome):
+            # A later checkpoint can submit the same tweet again.
+            check.pending_submission_ids.difference_update(chunk_ids)
             for row in self._scheduled_delivery_rows(chunk_ids, outcome):
                 previous = completed.get(row[0])
                 # Keep confirmed split receipts when an enclosing fallback is uncertain.
@@ -174,10 +176,13 @@ class SchedulerSendMixin:
         rows = []
         unsent = []
         for sid in ids:
-            if sid in completed:
-                rows.append(completed[sid])
-            elif sid in self._active_push.submitted_ids:
+            row = completed.get(sid)
+            if row and row[3] and row[1] != "failed":
+                rows.append(row)
+            elif sid in self._active_push.pending_submission_ids:
                 rows.append((sid, "uncertain", "发送中断，平台投递结果待核实", True))
+            elif row is not None:
+                rows.append(row)
             elif error is not None:
                 rows.append((sid, "failed", str(error), True))
             else:
@@ -563,6 +568,8 @@ class SchedulerSendMixin:
         self,
         umo: str,
         batches: list[PendingTweetBatch],
+        *,
+        group_id: str,
         group_label: str,
         omit_status_url: bool,
         hide_original_when_translated: bool,
@@ -575,8 +582,17 @@ class SchedulerSendMixin:
         merge_applies = self.sender.supports_merged_forward_for_umo(
             self.context, umo
         ) and self._should_merge_batches(batches, self._merge_tweet_threshold())
-        if merge_applies:
-            return await self.sender.send_merged_to_umo(
+        if not merge_applies:
+            return await self._send_replay_tweets_individually(
+                umo,
+                batches,
+                group_id=group_id,
+                group_label=group_label,
+                omit_status_url=omit_status_url,
+                hide_original_when_translated=hide_original_when_translated,
+            )
+        try:
+            outcome = await self.sender.send_merged_to_umo(
                 self.context,
                 umo,
                 self._tweet_batches(batches),
@@ -584,41 +600,75 @@ class SchedulerSendMixin:
                 omit_status_url=omit_status_url,
                 hide_original_when_translated=hide_original_when_translated,
             )
-        return await self._send_replay_tweets_individually(
-            umo,
-            batches,
-            group_label,
-            omit_status_url,
-            hide_original_when_translated,
+        except Exception as exc:
+            outcome = MergedSendOutcome(
+                success=False,
+                mode="failed",
+                error=str(exc) or "send failed",
+                delivery_status="failed",
+            )
+        history_ids = self._delivery_history_status_ids(
+            outcome, (tweet for batch in batches for tweet in batch.tweets)
         )
+        status = self._delivery_history_status(outcome)
+        error = self._delivery_history_error(outcome)
+        for batch in batches:
+            await self._record_batch_push_history(
+                group_id,
+                batch,
+                umo,
+                "replay",
+                status,
+                error,
+                status_ids=history_ids,
+            )
+        return outcome
 
     async def _send_replay_tweets_individually(
         self,
         umo: str,
         batches: list[PendingTweetBatch],
+        *,
+        group_id: str,
         group_label: str,
         omit_status_url: bool,
         hide_original_when_translated: bool,
     ) -> MergedSendOutcome:
-        """逐条直发：每条推文独立发送，聚合成单目标 outcome 供历史录制。"""
         delivered: list[str] = []
         errors: list[str] = []
         warnings: list[str] = []
         delivered_count = 0
         total = sum(len(batch.tweets) for batch in batches)
         sent_count = 0
-        for username, instance, tweets in self._tweet_batches(batches):
-            for tweet in tweets:
-                outcome = await self.sender.send_to_umo_with_outcome(
-                    self.context,
+        for batch in batches:
+            for tweet in batch.tweets:
+                try:
+                    outcome = await self.sender.send_to_umo_with_outcome(
+                        self.context,
+                        umo,
+                        batch.username,
+                        batch.instance,
+                        [tweet],
+                        group_label=group_label if sent_count == 0 else "",
+                        tweet_start_index=sent_count + 1,
+                        omit_status_url=omit_status_url,
+                        hide_original_when_translated=hide_original_when_translated,
+                    )
+                except Exception as exc:
+                    outcome = SendOutcome(
+                        success=False,
+                        error=str(exc) or "send failed",
+                        delivery_status="failed",
+                    )
+                error = self._delivery_history_error(outcome)
+                await self._record_tweet_push_history(
+                    group_id,
+                    batch,
+                    tweet,
                     umo,
-                    username,
-                    instance,
-                    [tweet],
-                    group_label=group_label if sent_count == 0 else "",
-                    tweet_start_index=sent_count + 1,
-                    omit_status_url=omit_status_url,
-                    hide_original_when_translated=hide_original_when_translated,
+                    "replay",
+                    self._delivery_history_status(outcome),
+                    error,
                 )
                 sent_count += 1
                 if self._delivery_is_complete(outcome):
@@ -627,7 +677,6 @@ class SchedulerSendMixin:
                     if status_id:
                         delivered.append(status_id)
                 else:
-                    error = self._delivery_history_error(outcome)
                     if error:
                         errors.append(error)
                     warning = str(getattr(outcome, "warning", "") or "")
@@ -739,31 +788,52 @@ class SchedulerSendMixin:
             return
         selected_status_ids = None if status_ids is None else set(status_ids)
         for tweet in batch.tweets:
-            if not getattr(tweet, "status_id", ""):
-                continue
+            status_id = getattr(tweet, "status_id", "")
             if (
                 selected_status_ids is not None
-                and str(tweet.status_id) not in selected_status_ids
+                and str(status_id) not in selected_status_ids
             ):
                 continue
-            try:
-                await self.storage.record_push_history(
-                    group_id,
-                    batch.username,
-                    tweet,
-                    target_umo,
-                    source,
-                    batch.instance,
-                    delivery_status,
-                    delivery_error,
-                )
-            except Exception as exc:
-                safe_block_log(
-                    "warning",
-                    "[NitterTweets] 记录推送历史失败: "
-                    f"group={group_id}, source={format_subscription_source(batch.username)}, "
-                    f"status={tweet.status_id}, target={target_umo}, error={exc}",
-                )
+            await self._record_tweet_push_history(
+                group_id,
+                batch,
+                tweet,
+                target_umo,
+                source,
+                delivery_status,
+                delivery_error,
+            )
+
+    async def _record_tweet_push_history(
+        self,
+        group_id: str,
+        batch: PendingTweetBatch,
+        tweet: TweetItem,
+        target_umo: str,
+        source: str,
+        delivery_status: str,
+        delivery_error: str,
+    ) -> None:
+        if not getattr(tweet, "status_id", ""):
+            return
+        try:
+            await self.storage.record_push_history(
+                group_id,
+                batch.username,
+                tweet,
+                target_umo,
+                source,
+                batch.instance,
+                delivery_status,
+                delivery_error,
+            )
+        except Exception as exc:
+            safe_block_log(
+                "warning",
+                "[NitterTweets] 记录推送历史失败: "
+                f"group={group_id}, source={format_subscription_source(batch.username)}, "
+                f"status={tweet.status_id}, target={target_umo}, error={exc}",
+            )
 
     async def _record_failed_batch_push_history(
         self,

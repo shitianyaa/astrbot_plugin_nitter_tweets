@@ -40,7 +40,7 @@ class ActivePushCheck:
     current: int = 0
     total: int = 0
     submitted: int = 0
-    submitted_ids: set[str] = field(default_factory=set)
+    pending_submission_ids: set[str] = field(default_factory=set)
 
 
 class SchedulerControlMixin:
@@ -114,6 +114,7 @@ class SchedulerControlMixin:
         reset_groups = []
         async with self._push_control_lock:
             if paused:
+                await self.storage.set_push_pause(group_id, True, [])
                 if group_id:
                     self._paused_groups.add(group_id)
                 else:
@@ -121,7 +122,6 @@ class SchedulerControlMixin:
                 check = self._active_push
                 if check and (not group_id or check.group_id == group_id):
                     check.stop.set()
-                await self.storage.set_push_pause(group_id, True, [])
             else:
                 if (
                     group_id
@@ -191,7 +191,7 @@ class SchedulerControlMixin:
             raise PushStopped(blocked or "push_stopped")
         if submission:
             check.submitted += 1
-            check.submitted_ids.update(platform_tweet_ids.get())
+            check.pending_submission_ids.update(platform_tweet_ids.get())
 
     async def _interruptible_push_step(self, action):
         check = self._active_push

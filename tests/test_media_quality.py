@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
 import pytest
 
+from config.compat import media_only_unavailable_reason
 from media_support.html_backend.parser import prefer_pbs_quality
 from media_support.service import MediaService
 from media_support.status_resolve import _apply_image_quality
 from media_support.xdown import XdownMediaCandidate
+from rendering import TweetMessageRenderer
+from scheduler.models import PendingTweetBatch
+from scheduler.runner_prepare import SchedulerPrepareMixin
 from shared import TweetItem
 from shared.utils import TweetMedia
 
@@ -103,6 +110,106 @@ def test_non_pbs_image_untouched():
     tweet = _tweet(TweetMedia(kind="image", url=url))
     _apply_image_quality(tweet, "low")
     assert tweet.media[0].url == url
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("media_only", [False, True])
+@pytest.mark.parametrize("cap, expected", [(None, 20), (0, 20), (4, 4), (12, 12)])
+async def test_subscription_media_limit_applies_in_both_content_modes(
+    tmp_path, monkeypatch, media_only, cap, expected
+):
+    config = {"media": {"send_image_attachments": True}}
+    if cap is not None:
+        config["media"]["max_media_per_tweet"] = cap
+    monkeypatch.setattr("media_support.service._plugin_data_dir", lambda: tmp_path)
+    service = MediaService(config)
+    download = AsyncMock(return_value=tmp_path / "image.jpg")
+    monkeypatch.setattr(service, "_download_media_path", download)
+    tweet = _tweet(
+        *(
+            TweetMedia("image", f"https://pbs.twimg.com/media/{i}.jpg")
+            for i in range(20)
+        )
+    )
+    batch = PendingTweetBatch(
+        username="nasa",
+        instance="https://nitter.test",
+        tweets=[tweet],
+        fetched_ids=[tweet.status_id],
+        seen_ids=[],
+        media_only=media_only,
+    )
+    host = SchedulerPrepareMixin()
+    host.media = service
+    host.translator = SimpleNamespace(attach_translations=AsyncMock())
+
+    result = await host._prepare_immediate_batch(batch, "telegram:FriendMessage:1")
+
+    assert result.media_status == "ready"
+    assert len(tweet.media) == expected
+    assert download.await_count == expected
+    components = TweetMessageRenderer().build_direct_image_items([tweet])
+    assert len(components) == expected
+    assert media_only_unavailable_reason(config) == ""
+
+
+@pytest.mark.asyncio
+async def test_media_limit_does_not_apply_to_queries_or_replay(tmp_path, monkeypatch):
+    monkeypatch.setattr("media_support.service._plugin_data_dir", lambda: tmp_path)
+    service = MediaService({"max_media_per_tweet": 4})
+    monkeypatch.setattr(
+        service, "_download_media_path", AsyncMock(return_value=tmp_path / "image.jpg")
+    )
+    for with_results in (False, True):
+        tweet = _tweet(
+            *(
+                TweetMedia("image", f"https://pbs.twimg.com/media/{i}.jpg")
+                for i in range(20)
+            )
+        )
+        if with_results:
+            await service.attach_media_with_results([tweet])
+        else:
+            await service.attach_media([tweet])
+        assert len(tweet.media) == 20
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cap", [0, 4])
+@pytest.mark.parametrize(
+    "image_enabled, video_enabled", [(True, False), (False, True), (False, False)]
+)
+async def test_subscription_media_switches_take_precedence(
+    tmp_path, monkeypatch, cap, image_enabled, video_enabled
+):
+    config = {
+        "max_media_per_tweet": cap,
+        "send_image_attachments": image_enabled,
+        "send_video_attachments": video_enabled,
+    }
+    monkeypatch.setattr("media_support.service._plugin_data_dir", lambda: tmp_path)
+    service = MediaService(config)
+    media = [
+        TweetMedia("video", f"https://video.twimg.com/{i}.mp4", duration_seconds=10)
+        for i in range(5)
+    ] + [TweetMedia("image", f"https://pbs.twimg.com/media/{i}.jpg") for i in range(5)]
+    monkeypatch.setattr(service, "_normalize_media_candidates", lambda *_: media)
+    download = AsyncMock(return_value=tmp_path / "media.bin")
+    monkeypatch.setattr(service, "_download_media_path", download)
+    tweet = _tweet(*media)
+
+    (report,) = await service.attach_media_with_results([tweet], apply_media_limit=True)
+
+    expected = (min(5, cap) if cap else 5) if image_enabled or video_enabled else 0
+    assert report.prepared_count == download.await_count == expected
+    assert all(
+        (call.args[0].is_image and image_enabled)
+        or (call.args[0].is_video and video_enabled)
+        for call in download.await_args_list
+    )
+    assert media_only_unavailable_reason(config) == (
+        "" if image_enabled or video_enabled else "global_media_disabled"
+    )
 
 
 TWEET = TweetItem(text="", link="https://x.com/u/status/1", published="")

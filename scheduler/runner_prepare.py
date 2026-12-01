@@ -227,19 +227,21 @@ class SchedulerPrepareMixin:
                 self.media, "attach_media_with_results", None
             )
             if callable(media_results_method):
-                reports = await media_results_method(batch.tweets)
+                reports = await media_results_method(
+                    batch.tweets, apply_media_limit=True
+                )
                 report = reports[0] if reports else None
                 media_status = str(getattr(report, "status", MEDIA_STATUS_NO_CANDIDATE))
                 media_error = str(getattr(report, "error", "") or "")
             else:
-                await self.media.attach_media(batch.tweets)
+                await self.media.attach_media(batch.tweets, apply_media_limit=True)
                 media_status = (
                     MEDIA_STATUS_READY
                     if self._has_prepared_media(batch.tweets)
                     else MEDIA_STATUS_NO_CANDIDATE
                 )
         else:
-            await self.media.attach_media(batch.tweets)
+            await self.media.attach_media(batch.tweets, apply_media_limit=True)
         return PreparedBatchResult(
             batch=batch,
             translation_report=translation_report,

@@ -348,11 +348,7 @@ def media_only_unavailable_reason(
     video_enabled = resolve_send_video_attachments(config)
     if not (image_enabled or video_enabled):
         return "global_media_disabled"
-    try:
-        max_media = int(config_get(config, "max_media_per_tweet", 4))
-    except (TypeError, ValueError):
-        max_media = 0
-    return "media_limit_zero" if max_media <= 0 else ""
+    return ""
 
 
 def sanitize_removed_feature_config(config) -> bool:

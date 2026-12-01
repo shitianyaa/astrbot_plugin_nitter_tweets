@@ -437,8 +437,10 @@ class TweetMessageRenderer:
         status_url = (tweet.x_url or tweet.link or "").strip()
         if link_style == "qq_official_md":
             author = f"**{TweetMessageRenderer.qq_official_markdown_text(author)}**"
-        elif link_style == "telegram_md" and not omit_status_url and status_url:
-            author = TweetMessageRenderer.telegram_tweet_header(author, status_url)
+        elif link_style == "telegram_md":
+            author = TweetMessageRenderer.telegram_tweet_header(
+                author, "" if omit_status_url else status_url
+            )
         components = [] if self.hide_media_text else [Plain(author)]
         for media in tweet.media:
             if not media.path:
@@ -1104,9 +1106,9 @@ class TweetMessageRenderer:
             author_line = (
                 f"**{TweetMessageRenderer.qq_official_markdown_text(author_label)}**"
             )
-        elif link_style == "telegram_md" and not omit_status_url and status_url:
+        elif link_style == "telegram_md":
             author_line = TweetMessageRenderer.telegram_tweet_header(
-                author_label, status_url
+                author_label, "" if omit_status_url else status_url
             )
         else:
             author_line = author_label
@@ -1363,11 +1365,13 @@ class TweetMessageRenderer:
     @staticmethod
     def telegram_tweet_header(author_label: str, status_url: str) -> str:
         author_name = str(author_label or "").strip().lstrip("@") or "unknown"
-        safe_author_name = TweetMessageRenderer.telegram_markdown_text(author_name)
+        author = f"@{TweetMessageRenderer.telegram_markdown_text(author_name)}"
+        if not status_url:
+            return author
         status_link = TweetMessageRenderer.telegram_markdown_link(
             "🔗 查看推文", status_url
         )
-        return f"@{safe_author_name} · {status_link}"
+        return f"{author} · {status_link}"
 
     @_hybrid_summary_method
     def format_video_attachment_text(

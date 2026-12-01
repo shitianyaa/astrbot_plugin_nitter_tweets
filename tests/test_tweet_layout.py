@@ -65,6 +65,21 @@ def test_telegram_header_escapes_author_markdown():
     )
 
 
+@pytest.mark.parametrize("with_status_url", [False, True])
+def test_telegram_author_is_escaped_without_a_status_entry(with_status_url):
+    status_url = "https://x.com/real_user_name/status/1" if with_status_url else ""
+    tweet = _tw(
+        username="real_user_name", link=status_url, x_url=status_url, published=""
+    )
+    kwargs = {"omit_status_url": with_status_url, "link_style": "telegram_md"}
+
+    text = R.format_tweet(0, "ignored", tweet, **kwargs)
+    components = R().build_media_only_components("ignored", tweet, **kwargs)
+
+    assert text.splitlines()[0] == r"@real\_user\_name"
+    assert components[0].text == r"@real\_user\_name"
+
+
 def test_plain_header_is_at_author():
     out = R.format_tweet(0, "nasa", _tw(), omit_status_url=True, link_style="plain")
     assert out.startswith("@nasa")

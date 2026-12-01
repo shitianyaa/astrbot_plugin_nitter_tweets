@@ -31,6 +31,14 @@ ROOT = Path(__file__).resolve().parents[1]
 SCHEMA_PATH = ROOT / "_conf_schema.json"
 
 
+def test_media_limit_default_is_declared_in_media_group():
+    schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+    field = schema["media"]["items"]["max_media_per_tweet"]
+    assert field["default"] == 0
+    assert "订阅推送" in field["hint"]
+    assert "不限" in field["hint"]
+
+
 def test_media_content_modes_preserve_legacy_values_and_survive_repeat_migration():
     modes = compat.MEDIA_ONLY_MODES
     for old, expected in (
@@ -134,6 +142,63 @@ def test_every_migration_marker_is_declared_invisible():
 
     wrong_type = sorted(key for key in keys if schema[key].get("type") != "bool")
     assert not wrong_type, f"migration markers must be bool: {wrong_type}"
+
+
+def test_schema_declares_only_config_groups_and_internal_markers():
+    schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+    groups = {"basic", "schedule", "push", "media", "ai_translation"}
+    assert set(schema) == groups | _migration_keys()
+
+
+def test_grouped_config_survives_host_reload_after_flat_schema_retirement(tmp_path):
+    from astrbot.core.config.astrbot_config import AstrBotConfig
+    from config import migrate_default_group_config
+
+    schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+    grouped = {
+        "basic": {"instances": ["https://nitter.test"], "default_limit": 9},
+        "schedule": {"schedule_enabled": True, "check_interval_minutes": 37},
+        "push": {
+            "tweet_groups": [
+                {
+                    "__template_key": "blogger",
+                    "group_id": "personal",
+                    "group_type": "blogger",
+                    "name": "Photography",
+                    "enabled": True,
+                    "watch_users": ["NASA"],
+                    "push_targets": ["telegram:FriendMessage:1"],
+                }
+            ],
+            "target_blocked_users": [
+                {"target": "telegram:FriendMessage:1", "users": ["OpenAI"]}
+            ],
+        },
+        "media": {"send_image_attachments": False, "max_media_per_tweet": 4},
+        "ai_translation": {"show_original_when_translated": False},
+    }
+    stored = {
+        **grouped,
+        **dict.fromkeys(_migration_keys(), True),
+        "default_limit": 2,
+        "max_media_per_tweet": 0,
+        "watch_users": ["OldAccount"],
+        "tweet_groups": [],
+    }
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(stored), encoding="utf-8")
+
+    for _ in range(2):
+        config = AstrBotConfig(str(path), schema=schema)
+        migrate_legacy_grouped_config(config)
+        migrate_default_group_config(config)
+        config.save_config()
+        saved = json.loads(path.read_text(encoding="utf-8-sig"))
+        assert set(saved) == set(schema)
+        assert all(saved[key] is True for key in _migration_keys())
+        for group, values in grouped.items():
+            for key, expected in values.items():
+                assert saved[group][key] == expected
 
 
 # 允许不入映射的 schema 分组键。tweet_groups 由「分组订阅管理」专用路径读写，

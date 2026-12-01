@@ -198,7 +198,7 @@ class _Media:
         self.attached = 0
         self.cleaned = 0
 
-    async def attach_media(self, tweets):
+    async def attach_media(self, tweets, *, apply_media_limit=False):
         self.attached += len(tweets)
 
     def cleanup_after_send(self, tweets):
@@ -210,13 +210,13 @@ class _RecordingMedia(_Media):
         super().__init__()
         self.events = events
 
-    async def attach_media(self, tweets):
+    async def attach_media(self, tweets, *, apply_media_limit=False):
         self.events.append("media:" + ",".join(tweet.status_id for tweet in tweets))
         for tweet in tweets:
             for media in tweet.media:
                 if media.path is None:
                     media.path = Path(f"{tweet.status_id}.jpg")
-        await super().attach_media(tweets)
+        await super().attach_media(tweets, apply_media_limit=apply_media_limit)
 
     def cleanup_after_send(self, tweets):
         self.events.append("cleanup:" + ",".join(tweet.status_id for tweet in tweets))
@@ -229,7 +229,7 @@ class _StatusMedia(_Media):
         self.statuses = {str(key): value for key, value in statuses.items()}
         self.events = events if events is not None else []
 
-    async def attach_media_with_results(self, tweets):
+    async def attach_media_with_results(self, tweets, *, apply_media_limit=False):
         reports = []
         for tweet in tweets:
             status, path = self.statuses.get(str(tweet.status_id), ("ready", None))
@@ -261,10 +261,10 @@ class _BlockingMedia(_Media):
         self.all_attached = asyncio.Event()
         self.release = asyncio.Event()
 
-    async def attach_media(self, tweets):
+    async def attach_media(self, tweets, *, apply_media_limit=False):
         status_ids = [str(tweet.status_id) for tweet in tweets]
         self.attached_ids.extend(status_ids)
-        await super().attach_media(tweets)
+        await super().attach_media(tweets, apply_media_limit=apply_media_limit)
         if len(self.attached_ids) >= self.expected_attached:
             self.all_attached.set()
         if self.block_status_id in status_ids:
@@ -788,6 +788,47 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         await restored.run_check()
         self.assertEqual([item[3] for item in sender.sent], [["103"]])
 
+    async def test_pause_write_failure_leaves_active_check_running(self):
+        target = "telegram:FriendMessage:1"
+        nitter = _MultiUserNitter({"NASA": [self._make_tweet("NASA", "101")]})
+        media = _BlockingMedia("102", expected_attached=1)
+        sender = _Sender()
+        scheduler = self._create_scheduler(
+            {
+                "schedule_enabled": True,
+                "watch_users": ["NASA"],
+                "push_targets": [target],
+            },
+            nitter=nitter,
+            media=media,
+            sender=sender,
+        )
+        await scheduler.run_check()
+        nitter.tweets_by_user["NASA"].insert(0, self._make_tweet("NASA", "102"))
+        checking = asyncio.create_task(scheduler.run_check())
+        try:
+            await asyncio.wait_for(media.all_attached.wait(), 3)
+            with patch.object(
+                scheduler.storage, "set_push_pause", side_effect=OSError("disk full")
+            ):
+                for scope in ("", "default"):
+                    with (
+                        self.subTest(scope=scope),
+                        self.assertRaisesRegex(OSError, "disk full"),
+                    ):
+                        await scheduler.set_push_paused(scope, True)
+            snapshot = await scheduler.push_control_snapshot()
+            self.assertFalse(snapshot["paused"])
+            self.assertFalse(snapshot["groups"]["default"]["paused"])
+            self.assertEqual(snapshot["active"]["stage"], "prepare")
+            self.assertEqual(await scheduler.storage.get_push_pauses(), (False, set()))
+        finally:
+            media.release.set()
+            result = await asyncio.wait_for(checking, 3)
+
+        self.assertFalse(result.skipped_reason)
+        self.assertEqual([item[3] for item in sender.sent], [["102"]])
+
     async def test_global_switch_stops_next_target_and_reenable_skips_backlog(self):
         first = "telegram:FriendMessage:1"
         second = "telegram:FriendMessage:2"
@@ -1041,6 +1082,58 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         await scheduler.run_check()
         self.assertEqual(send_message.await_count, 5)
 
+    async def test_cancel_during_resubmission_keeps_other_split_receipts(self):
+        target = "aiocqhttp:GroupMessage:1"
+        fallback_submitted = asyncio.Event()
+
+        class InterruptedFallbackSender(_Sender):
+            async def send_merged_to_umo(self, context, umo, batches, **kwargs):
+                async def success():
+                    before_platform_send()
+                    return SendOutcome(success=True)
+
+                async def failure():
+                    before_platform_send()
+                    return SendOutcome(success=False, delivery_status="failed")
+
+                async def fallback():
+                    before_platform_send()
+                    fallback_submitted.set()
+                    await asyncio.Event().wait()
+
+                await send_platform_chunk(("104",), success)
+                await send_platform_chunk(("103", "102"), failure)
+                await send_platform_chunk(("102",), fallback)
+
+        nitter = _MultiUserNitter({"NASA": [self._make_tweet("NASA", "101")]})
+        scheduler = self._create_scheduler(
+            {
+                "schedule_enabled": True,
+                "watch_users": ["NASA"],
+                "push_targets": [target],
+                "merge_tweet_threshold": 1,
+            },
+            nitter=nitter,
+            sender=InterruptedFallbackSender(merge_targets={target}),
+        )
+        await scheduler.run_check()
+        nitter.tweets_by_user["NASA"][:0] = [
+            self._make_tweet("NASA", sid) for sid in ("104", "103", "102")
+        ]
+        checking = asyncio.create_task(scheduler.run_check())
+        try:
+            await asyncio.wait_for(fallback_submitted.wait(), 3)
+        finally:
+            checking.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await checking
+
+        rows = await scheduler.storage.get_push_history("global")
+        self.assertCountEqual(
+            [(row.status_id, row.delivery_status) for row in rows],
+            [("104", "success"), ("103", "failed"), ("102", "uncertain")],
+        )
+
     async def test_receipt_write_failure_is_reconciled_before_dispatch_to_next_target(
         self,
     ):
@@ -1257,8 +1350,8 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         tweet.media_candidates = [candidate]
         original_prepare = media.attach_media_with_results
 
-        async def fail_preparation(tweets):
-            await original_prepare(tweets)
+        async def fail_preparation(tweets, *, apply_media_limit=False):
+            await original_prepare(tweets, apply_media_limit=apply_media_limit)
             tweets[0].media.clear()
             tweets[0].media_candidates.clear()
             raise OSError("temporary media timeout")
@@ -1288,12 +1381,12 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         scheduler.storage.close()
         restored = self._create_scheduler(config, nitter=nitter, media=media)
 
-        async def check_retry_inputs(tweets):
+        async def check_retry_inputs(tweets, *, apply_media_limit=False):
             self.assertEqual(
                 [(m.url, m.path) for m in tweets[0].media], [(media_url, None)]
             )
             self.assertEqual(tweets[0].media_candidates, [candidate])
-            return await original_prepare(tweets)
+            return await original_prepare(tweets, apply_media_limit=apply_media_limit)
 
         with patch.object(
             media, "attach_media_with_results", side_effect=check_retry_inputs
@@ -2356,6 +2449,78 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         ]
         self.assertEqual(sorted(row.status_id for row in replay_rows), ["956", "957"])
         self.assertTrue(all(row.delivery_status == "success" for row in replay_rows))
+
+    async def test_replay_batch_direct_path_records_each_tweet_outcome(self):
+        target = "telegram:FriendMessage:1"
+        sender = _Sender()
+        outcomes = {
+            "956": SendOutcome(success=True),
+            "957": SendOutcome(
+                success=False,
+                delivery_status="uncertain",
+                warning=TweetSender.UNCERTAIN_DELIVERY_WARNING,
+            ),
+            "958": SendOutcome(success=False, error="rejected"),
+            "960": SendOutcome(success=True),
+        }
+        history_before_exception = []
+
+        async def send_tweet(context, umo, username, instance, tweets, **kwargs):
+            status_id = tweets[0].status_id
+            if status_id == "959":
+                rows = await scheduler.storage.get_push_history("global", "NASA")
+                history_before_exception.extend(
+                    (row.status_id, row.delivery_status)
+                    for row in rows
+                    if row.source == "replay"
+                )
+                raise RuntimeError("rendering failed")
+            return outcomes[status_id]
+
+        sender.send_to_umo_with_outcome = send_tweet
+        scheduler = self._create_scheduler(
+            {
+                "schedule_enabled": True,
+                "watch_users": ["NASA"],
+                "push_targets": [target],
+            },
+            sender=sender,
+        )
+        await scheduler.storage.migrate_and_sync(
+            scheduler._schedule_groups(log_invalid_targets=False)
+        )
+        for sid in sorted((*outcomes, "959")):
+            await scheduler.storage.record_push_history(
+                "global",
+                "NASA",
+                self._make_tweet("NASA", sid),
+                target,
+                "scheduled",
+                "https://nitter.test",
+            )
+        original_rows = await scheduler.storage.get_push_history("global", "NASA")
+        result = await scheduler.replay_push_history_batch(
+            [row.id for row in original_rows]
+        )
+        self.assertTrue(result["success"])
+        await scheduler._replay_batch_task
+
+        self.assertEqual(history_before_exception, [("960", "success")])
+        rows = await scheduler.storage.get_push_history("global", "NASA")
+        self.assertCountEqual(
+            [
+                (row.status_id, row.delivery_status, row.delivery_error)
+                for row in rows
+                if row.source == "replay"
+            ],
+            [
+                ("956", "success", ""),
+                ("957", "uncertain", TweetSender.UNCERTAIN_DELIVERY_WARNING),
+                ("958", "failed", "rejected"),
+                ("959", "failed", "rendering failed"),
+                ("960", "success", ""),
+            ],
+        )
 
     async def test_replay_batch_skips_records_inflight_from_single_replay(self):
         class _BlockingDirectSender(_Sender):

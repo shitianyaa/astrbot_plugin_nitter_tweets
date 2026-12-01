@@ -1045,25 +1045,12 @@ class NitterTweetScheduler(
                     outcome = await self._send_replay_to_umo(
                         target,
                         batches,
+                        group_id=group.group_id,
                         group_label=group_label,
                         omit_status_url=omit_status_url,
                         hide_original_when_translated=hide_original_when_translated,
                     )
-                    history_status_ids = self._delivery_history_status_ids(
-                        outcome, all_tweets
-                    )
-                    delivery_status = self._delivery_history_status(outcome)
                     delivery_error = self._delivery_history_error(outcome)
-                    for batch in batches:
-                        await self._record_batch_push_history(
-                            group.group_id,
-                            batch,
-                            target,
-                            "replay",
-                            delivery_status=delivery_status,
-                            delivery_error=delivery_error,
-                            status_ids=history_status_ids,
-                        )
                     if self._delivery_is_complete(outcome):
                         success_targets += 1
                     else:
@@ -1078,15 +1065,6 @@ class NitterTweetScheduler(
                         "[NitterTweets] 批量重推失败: "
                         f"group={group.group_id}, target={target}, error={exc}"
                     )
-                    for batch in batches:
-                        await self._record_failed_batch_push_history(
-                            group.group_id,
-                            batch,
-                            target,
-                            "replay",
-                            batch.tweets,
-                            exc,
-                        )
                 if target_index < len(targets) - 1 and group.send_target_interval > 0:
                     await asyncio.sleep(group.send_target_interval)
         finally:

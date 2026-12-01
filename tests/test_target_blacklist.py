@@ -195,7 +195,7 @@ class TargetBlacklistTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             schema["push"]["items"]["target_blocked_users"]["type"], "list"
         )
-        self.assertEqual(schema["target_blocked_users"]["type"], "list")
+        self.assertNotIn("target_blocked_users", schema)
         self.assertEqual(schema["_target_blocked_users_list_migrated"]["type"], "bool")
         self.assertTrue(schema["_target_blocked_users_list_migrated"]["invisible"])
 
