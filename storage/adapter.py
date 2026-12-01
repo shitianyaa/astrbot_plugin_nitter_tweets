@@ -164,9 +164,15 @@ class StorageAdapter:
 
     async def _schedule_call(self, method, group_id, *args):
         sqlite = await self._ensure_sqlite_connected()
-        return await asyncio.to_thread(
-            method, sqlite, self._storage_group_id(group_id), *args
+        work = asyncio.create_task(
+            asyncio.to_thread(method, sqlite, self._storage_group_id(group_id), *args)
         )
+        try:
+            return await asyncio.shield(work)
+        except asyncio.CancelledError:
+            # Reconcile only after the transaction has committed or rolled back.
+            await work
+            raise
 
     async def get_schedule_sources(self, group_id):
         return await self._schedule_call(SQLiteStorage.get_schedule_sources, group_id)
@@ -218,9 +224,9 @@ class StorageAdapter:
             SQLiteStorage.get_schedule_deliveries, group_id, target, status_ids
         )
 
-    async def begin_schedule_delivery(self, group_id, target, items):
+    async def begin_schedule_delivery(self, group_id, target, items, submitted=True):
         await self._schedule_call(
-            SQLiteStorage.begin_schedule_delivery, group_id, target, items
+            SQLiteStorage.begin_schedule_delivery, group_id, target, items, submitted
         )
 
     async def recover_schedule_deliveries(

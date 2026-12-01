@@ -141,18 +141,3 @@ def test_scheduler_state_last_check_at_defaults_to_none():
 
     payload = asyncio.run(_make_overview_api(_BareScheduler()).build_overview())
     assert payload["scheduler"]["last_check_at"] is None
-
-
-def test_config_summary_includes_global_repost_filter():
-    from plugin_api.api import NitterWebAPI
-
-    # NitterWebAPI 的 config 是只读 property（读插件配置），
-    # 这里只验证方法本身，用未绑定的函数调用绕过实例构造。
-    def check(config):
-        stub = type("Stub", (), {"config": config})()
-        return NitterWebAPI._global_filter_reposts_enabled(stub)
-
-    assert check({"filter_reposts_enabled": True}) is True
-    assert check({"filter_reposts_enabled": False}) is False
-    # 缺省按开启处理，与调度侧默认一致
-    assert check({}) is True

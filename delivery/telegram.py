@@ -33,7 +33,7 @@ class _TelegramClientWithoutLinkPreview:
         else:  # pragma: no cover - only old python-telegram-bot versions
             payload["disable_web_page_preview"] = True
         try:
-            before_platform_send()
+            await before_platform_send()
             return await self._client.send_message(*args, **payload)
         except TypeError as exc:
             # Keep compatibility with clients exposing the legacy keyword only.
@@ -44,7 +44,7 @@ class _TelegramClientWithoutLinkPreview:
                 raise
             payload.pop("link_preview_options", None)
             payload["disable_web_page_preview"] = True
-            before_platform_send()
+            await before_platform_send()
             return await self._client.send_message(*args, **payload)
 
     def __getattr__(self, name: str):
@@ -53,7 +53,7 @@ class _TelegramClientWithoutLinkPreview:
             return method
 
         async def guarded(*args, **kwargs):
-            before_platform_send()
+            await before_platform_send()
             return await method(*args, **kwargs)
 
         return guarded

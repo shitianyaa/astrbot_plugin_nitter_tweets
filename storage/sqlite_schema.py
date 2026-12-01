@@ -18,7 +18,7 @@ except ImportError:
     from shared.group_ids import DEFAULT_GROUP_ID, LEGACY_GLOBAL_GROUP_ID
 
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 SCAN_ANCHOR_LIMIT = 20
 
 PUSH_HISTORY_V6_COLUMN_ADD_STATEMENTS: dict[str, str] = {
@@ -30,7 +30,7 @@ PUSH_HISTORY_V6_COLUMN_ADD_STATEMENTS: dict[str, str] = {
         "ALTER TABLE push_history ADD COLUMN delivery_error TEXT NOT NULL DEFAULT ''"
     ),
 }
-SQLITE_TABLE_NAMES = {"push_history"}
+SQLITE_TABLE_NAMES = {"push_history", "schedule_delivery"}
 
 
 class SQLiteSchemaMixin:
@@ -201,6 +201,11 @@ class SQLiteSchemaMixin:
                     WHERE source = 'scheduled' AND target_umo <> ''
                     ORDER BY pushed_at DESC, id DESC
                 """)
+        if stored_version < 12 and self._table_exists(cursor, "schedule_delivery"):
+            if "history_id" not in self._table_columns(cursor, "schedule_delivery"):
+                cursor.execute(
+                    "ALTER TABLE schedule_delivery ADD COLUMN history_id INTEGER NOT NULL DEFAULT 0"
+                )
         cursor.execute(
             """
             INSERT INTO meta (key, value, updated_at)

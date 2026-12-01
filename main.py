@@ -25,6 +25,7 @@ try:
         config_get,
         fetch_proxy_url,
         migrate_default_group_config,
+        migrate_group_content_policy,
         migrate_legacy_grouped_config,
         parse_config_bool,
     )
@@ -49,6 +50,7 @@ except ImportError:
         config_get,
         fetch_proxy_url,
         migrate_default_group_config,
+        migrate_group_content_policy,
         migrate_legacy_grouped_config,
         parse_config_bool,
     )
@@ -80,6 +82,7 @@ class NitterTweetsPlugin(
         self.config = config
         migrate_legacy_grouped_config(self.config)
         migrate_default_group_config(self.config)
+        migrate_group_content_policy(self.config)
         self.nitter = NitterService(config, session_dir=self._html_session_dir())
         self.fxtwitter = FxTwitterClient(proxy_url=fetch_proxy_url(config, "api"))
         for key, values in self.nitter.ignored_legacy_instances.items():

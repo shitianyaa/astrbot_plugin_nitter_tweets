@@ -17,6 +17,7 @@ try:
         PushStopped,
         before_platform_send,
         platform_chunk_completed,
+        platform_submitting,
         platform_tweet_ids,
         wait_before_platform_retry,
     )
@@ -25,6 +26,7 @@ except ImportError:
         PushStopped,
         before_platform_send,
         platform_chunk_completed,
+        platform_submitting,
         platform_tweet_ids,
         wait_before_platform_retry,
     )
@@ -117,7 +119,9 @@ class SchedulerSendMixin:
         )
         scope = f"group={group_id}, source={sources}"
         try:
-            await self.storage.begin_schedule_delivery(group_id, target, items)
+            await self.storage.begin_schedule_delivery(
+                group_id, target, items, submitted=False
+            )
         except Exception as exc:
             safe_block_log(
                 "error", f"[NitterTweets] 保存待发送记录失败: {scope}, error={exc}"
@@ -125,23 +129,34 @@ class SchedulerSendMixin:
             raise PushStopped("push_storage_failed") from exc
         check.pending_submission_ids.clear()
         completed = {}
+        items_by_id = {item[2].status_id: item for item in items}
 
-        def record_completed(chunk_ids, outcome):
+        async def record_submitting(chunk_ids):
+            try:
+                await self.storage.begin_schedule_delivery(
+                    group_id, target, [items_by_id[sid] for sid in chunk_ids]
+                )
+            except Exception as exc:
+                safe_block_log(
+                    "error", f"[NitterTweets] 保存待发送记录失败: {scope}, error={exc}"
+                )
+                raise PushStopped("push_storage_failed") from exc
+
+        async def record_completed(chunk_ids, outcome):
+            self._track_chunk_delivery_rows(completed, chunk_ids, outcome)
+            await self._settle_scheduled_target(
+                group_id,
+                target,
+                [completed[sid] for sid in chunk_ids if sid in completed],
+                scope=scope,
+                count_outcomes=False,
+            )
             # A later checkpoint can submit the same tweet again.
             check.pending_submission_ids.difference_update(chunk_ids)
-            for row in self._scheduled_delivery_rows(chunk_ids, outcome):
-                previous = completed.get(row[0])
-                # Keep confirmed split receipts when an enclosing fallback is uncertain.
-                confirmed = row[3] and row[1] in {"success", "partial_failed"}
-                uncertain = row[3] and row[1] == "uncertain"
-                if previous is None or (
-                    (confirmed or uncertain)
-                    and (not previous[3] or previous[1] == "failed")
-                ):
-                    completed[row[0]] = row
 
         ids_token = platform_tweet_ids.set(tuple(ids))
         completed_token = platform_chunk_completed.set(record_completed)
+        submitting_token = platform_submitting.set(record_submitting)
         try:
             self._push_checkpoint()
             outcome = await send()
@@ -156,19 +171,44 @@ class SchedulerSendMixin:
             )
             raise
         finally:
+            platform_submitting.reset(submitting_token)
             platform_chunk_completed.reset(completed_token)
             platform_tweet_ids.reset(ids_token)
-        rows = self._scheduled_delivery_rows(ids, outcome)
+        rows = self._delivery_rows(ids, outcome)
         await self._settle_scheduled_target(
             group_id, target, [completed.get(row[0], row) for row in rows], scope=scope
         )
         return outcome
 
-    def _scheduled_delivery_rows(self, ids, outcome):
+    def _delivery_rows(self, ids, outcome):
+        attempted = getattr(outcome, "attempted_status_ids", None)
+        if attempted is not None:
+            attempted = set(attempted)
+            ids = [sid for sid in ids if sid in attempted]
         history_ids = set(self._delivery_history_ids(outcome, ids))
         status = self._delivery_history_status(outcome)
         error = self._delivery_history_error(outcome)
+        if getattr(outcome, "rejected", False) and not outcome.success:
+            return [
+                (sid, status if sid in history_ids else "failed", error, True)
+                for sid in ids
+            ]
         return [(sid, status, error, sid in history_ids) for sid in ids]
+
+    def _track_chunk_delivery_rows(self, completed, ids, outcome) -> None:
+        # A replay aggregate can include tweets with different receipts.
+        aggregate = getattr(outcome, "attempted_status_ids", None) is not None
+        for row in self._delivery_rows(ids, outcome):
+            status_id, status, _, record_history = row
+            previous = completed.get(status_id)
+            # A later retry can resolve a failure. Keep a confirmed split receipt
+            # when an enclosing chunk only reports the aggregate outcome.
+            if previous is None or (
+                record_history
+                and status in {"success", "partial_failed", "uncertain"}
+                and (not previous[3] or (previous[1] == "failed" and not aggregate))
+            ):
+                completed[status_id] = row
 
     async def _settle_interrupted_target(
         self, group_id, target, ids, completed, scope, *, error=None
@@ -190,7 +230,7 @@ class SchedulerSendMixin:
         await self._settle_scheduled_target(group_id, target, rows, unsent, scope=scope)
 
     async def _settle_scheduled_target(
-        self, group_id, target, rows, unsent=(), *, scope
+        self, group_id, target, rows, unsent=(), *, scope, count_outcomes=True
     ):
         try:
             await self.storage.settle_schedule_delivery(group_id, target, rows, unsent)
@@ -200,9 +240,10 @@ class SchedulerSendMixin:
             )
             raise PushStopped("push_storage_failed") from exc
         result = self._active_push.result
-        result.delivery_outcomes.update(
-            state for _, state, _, written in rows if written
-        )
+        if count_outcomes:
+            result.delivery_outcomes.update(
+                state for _, state, _, written in rows if written
+            )
         result.cleared_delivery_intents += len(unsent)
 
     @property
@@ -263,7 +304,7 @@ class SchedulerSendMixin:
         for target_index, umo in enumerate(result.targets):
             try:
                 chain = MessageChain([Plain(text)])
-                before_platform_send()
+                await before_platform_send()
                 sent = await self.context.send_message(umo, chain)
                 if sent is not False:
                     success += 1
@@ -591,6 +632,22 @@ class SchedulerSendMixin:
                 omit_status_url=omit_status_url,
                 hide_original_when_translated=hide_original_when_translated,
             )
+        completed = {}
+        submitted = set()
+
+        async def record_submitting(chunk_ids):
+            submitted.update(chunk_ids)
+
+        tweet_ids = self._status_ids_for_history(
+            tweet for batch in batches for tweet in batch.tweets
+        )
+        ids_token = platform_tweet_ids.set(tweet_ids)
+        submitting_token = platform_submitting.set(record_submitting)
+        completed_token = platform_chunk_completed.set(
+            lambda chunk_ids, outcome: self._track_chunk_delivery_rows(
+                completed, chunk_ids, outcome
+            )
+        )
         try:
             outcome = await self.sender.send_merged_to_umo(
                 self.context,
@@ -599,6 +656,7 @@ class SchedulerSendMixin:
                 group_label=group_label,
                 omit_status_url=omit_status_url,
                 hide_original_when_translated=hide_original_when_translated,
+                replay=True,
             )
         except Exception as exc:
             outcome = MergedSendOutcome(
@@ -606,22 +664,21 @@ class SchedulerSendMixin:
                 mode="failed",
                 error=str(exc) or "send failed",
                 delivery_status="failed",
+                attempted_status_ids=tuple(submitted | completed.keys()),
             )
-        history_ids = self._delivery_history_status_ids(
-            outcome, (tweet for batch in batches for tweet in batch.tweets)
-        )
-        status = self._delivery_history_status(outcome)
-        error = self._delivery_history_error(outcome)
+        finally:
+            platform_chunk_completed.reset(completed_token)
+            platform_submitting.reset(submitting_token)
+            platform_tweet_ids.reset(ids_token)
+        rows = {row[0]: row for row in self._delivery_rows(tweet_ids, outcome)}
+        rows.update({status_id: row for status_id, row in completed.items() if row[3]})
         for batch in batches:
-            await self._record_batch_push_history(
-                group_id,
-                batch,
-                umo,
-                "replay",
-                status,
-                error,
-                status_ids=history_ids,
-            )
+            for tweet in batch.tweets:
+                row = rows.get(str(tweet.status_id or ""))
+                if row and row[3]:
+                    await self._record_tweet_push_history(
+                        group_id, batch, tweet, umo, "replay", row[1], row[2]
+                    )
         return outcome
 
     async def _send_replay_tweets_individually(

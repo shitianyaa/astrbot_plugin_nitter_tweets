@@ -228,7 +228,7 @@ class SchedulerControlMixin:
         check = ActivePushCheck(group.group_id, reason, result)
         started = perf_counter()
         self._active_push = check
-        token = platform_checkpoint.set(lambda: self._push_checkpoint(submission=True))
+        token = platform_checkpoint.set(self._push_checkpoint)
         wait_token = platform_wait.set(self._push_delay)
         try:
             return await self._run_check_unlocked(

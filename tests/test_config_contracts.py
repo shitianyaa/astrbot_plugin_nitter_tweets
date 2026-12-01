@@ -312,7 +312,7 @@ def test_schema_exposes_only_instances():
         assert key not in basic
     assert "storage_backend" not in basic
     assert basic["filter_reposts_enabled"]["default"] is True
-    assert basic["filter_reposts_enabled"]["description"] == "全局转推过滤"
+    assert basic["filter_reposts_enabled"]["description"] == "手动查询过滤转推"
 
 
 def test_removed_user_agent_config_is_persisted_by_startup_migration():
@@ -441,6 +441,100 @@ def test_parse_schedule_group_tag_ignores_users():
     assert group.users == []
     assert [q.query for q in group.queries] == ["#foo", "bar"]
     assert all(key.startswith("q:") for key in group.account_keys)
+
+
+def test_subscription_content_policy_upgrade_is_one_time(tmp_path):
+    from astrbot.core.config.astrbot_config import AstrBotConfig
+    from config import (
+        migrate_group_content_policy,
+        resolve_hide_original_when_translated,
+    )
+
+    path = tmp_path / "config.json"
+    path.write_text(
+        json.dumps(
+            {
+                "basic": {"filter_reposts_enabled": False},
+                "ai_translation": {"show_original_when_translated": False},
+                "push": {
+                    "tweet_groups": [
+                        {
+                            "__template_key": "blogger",
+                            "group_id": "g",
+                            "watch_users": ["NASA"],
+                            "filter_reposts_enabled": True,
+                            "hide_original_when_translated": False,
+                        }
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+    config = AstrBotConfig(str(path), schema=schema)
+    assert migrate_group_content_policy(config)
+    group = config["push"]["tweet_groups"][0]
+    assert group["filter_reposts_enabled"] is False
+    assert group["hide_original_when_translated"] is True
+    assert resolve_hide_original_when_translated(config) is True
+    group["filter_reposts_enabled"] = True
+    group["hide_original_when_translated"] = False
+    config.save_config()
+
+    config = AstrBotConfig(str(path), schema=schema)
+    assert not migrate_group_content_policy(config)
+    group = SchedulerConfigReader(config, None).schedule_groups()[0]
+    assert group.filter_reposts_enabled is True
+    assert group.hide_original_when_translated is False
+    assert resolve_hide_original_when_translated(config) is True
+
+
+def test_retired_global_subscriptions_do_not_create_or_update_groups():
+    from config import migrate_default_group_config
+
+    config = _DummyConfig(
+        {
+            "watch_users": ["old"],
+            "push_targets": ["telegram:FriendMessage:1"],
+            "push": {
+                "watch_users": ["old2"],
+                "push_targets": ["telegram:FriendMessage:2"],
+            },
+        }
+    )
+    migrate_legacy_grouped_config(config)
+    migrate_default_group_config(config)
+    assert SchedulerConfigReader(config, None).schedule_groups() == []
+    assert not {"watch_users", "push_targets"} & config.keys()
+    assert not {"watch_users", "push_targets"} & config["push"].keys()
+
+
+def test_group_send_intervals_only_use_global_config():
+    schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+    push = schema["push"]["items"]
+    assert push["send_target_interval"]["default"] == 1.5
+    assert push["send_user_interval"]["default"] == 2.0
+    for template in push["tweet_groups"]["templates"].values():
+        assert (
+            not {"send_target_interval", "send_user_interval"}
+            & template["items"].keys()
+        )
+
+    config = _DummyConfig(
+        {"push": {"send_target_interval": 0.5, "send_user_interval": 8.0}}
+    )
+    reader = SchedulerConfigReader(config, context=None)
+    raw_group = {
+        "group_id": "g",
+        "watch_users": ["NASA"],
+        "send_target_interval": 1.5,
+        "send_user_interval": 2.0,
+    }
+    group = reader.parse_schedule_group(raw_group, index=1, log_invalid_targets=False)
+    assert group is not None
+    assert group.send_target_interval == 0.5
+    assert group.send_user_interval == 8.0
 
 
 def test_group_repost_filter_defaults_true_and_accepts_explicit_false():
@@ -660,6 +754,8 @@ def test_removed_tuning_and_group_overrides_are_cleaned_idempotently(tmp_path):
                             "check_on_startup": True,
                             "notify_no_updates": True,
                             "check_interval_minutes": 1,
+                            "send_target_interval": 5,
+                            "send_user_interval": 6,
                             "max_tweets_per_check": 7,
                             "_baseline_reset_token": "persisted-request",
                         }
@@ -684,7 +780,13 @@ def test_removed_tuning_and_group_overrides_are_cleaned_idempotently(tmp_path):
     assert group["max_tweets_per_check"] == 7
     assert group["_baseline_reset_token"] == "persisted-request"
     assert (
-        not {"check_on_startup", "notify_no_updates", "check_interval_minutes"}
+        not {
+            "check_on_startup",
+            "notify_no_updates",
+            "check_interval_minutes",
+            "send_target_interval",
+            "send_user_interval",
+        }
         & group.keys()
     )
     before = json.loads(json.dumps(config))

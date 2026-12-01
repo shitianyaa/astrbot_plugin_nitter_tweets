@@ -38,6 +38,7 @@ class SQLiteScheduleMixin:
                 state TEXT NOT NULL,
                 username TEXT NOT NULL DEFAULT '', instance TEXT NOT NULL DEFAULT '',
                 tweet_data TEXT NOT NULL DEFAULT '',
+                history_id INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (group_id, status_id, target)
             )
         """)
@@ -249,17 +250,29 @@ class SQLiteScheduleMixin:
 
     def settle_schedule_delivery(self, group_id, target, rows, unsent=()) -> None:
         """Commit target results and their replay history in the same transaction."""
+        self._settle_schedule_rows(group_id, target, rows)
+        if unsent:
+            self._clear_schedule_intents(group_id, target, unsent)
+
+    def _settle_schedule_rows(self, group_id, target, rows) -> None:
         assert self.conn is not None
         for sid, state, error, record_history in rows:
             intent = self.conn.execute(
                 "SELECT * FROM schedule_delivery WHERE group_id = ? AND status_id = ? "
-                "AND target = ? AND state = 'sending'",
+                "AND target = ?",
                 (group_id, sid, target),
             ).fetchone()
             if intent is None:
                 continue
-            if record_history:
-                self._record_push_history_unlocked(
+            history_id = intent["history_id"]
+            if record_history and history_id:
+                self.conn.execute(
+                    "UPDATE push_history SET delivery_status = ?, delivery_error = ? "
+                    "WHERE id = ?",
+                    (state, error, history_id),
+                )
+            elif record_history and intent["tweet_data"]:
+                history_id = self._record_push_history_unlocked(
                     group_id,
                     intent["username"],
                     self._deserialize_tweet(intent["tweet_data"]),
@@ -270,26 +283,30 @@ class SQLiteScheduleMixin:
                     delivery_error=error,
                 )
             self.conn.execute(
-                "UPDATE schedule_delivery SET state = ?, tweet_data = '' "
+                "UPDATE schedule_delivery SET state = ?, tweet_data = '', history_id = ? "
                 "WHERE group_id = ? AND status_id = ? AND target = ?",
-                (state, group_id, sid, target),
+                (state, history_id, group_id, sid, target),
             )
-        if unsent:
-            self._clear_schedule_intents(group_id, target, unsent)
 
-    def begin_schedule_delivery(self, group_id: str, target: str, items: list) -> None:
+    def begin_schedule_delivery(
+        self, group_id: str, target: str, items: list, submitted: bool = True
+    ) -> None:
         assert self.conn is not None
         self.conn.executemany(
             """
             INSERT INTO schedule_delivery
                 (group_id, status_id, target, state, username, instance, tweet_data)
-            VALUES (?, ?, ?, 'sending', ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(group_id, status_id, target) DO UPDATE SET
+                state = excluded.state, username = excluded.username,
+                instance = excluded.instance, tweet_data = excluded.tweet_data
             """,
             [
                 (
                     group_id,
                     tweet.status_id,
                     target,
+                    "sending" if submitted else "prepared",
                     username,
                     instance,
                     self._serialize_tweet(tweet),
@@ -304,6 +321,7 @@ class SQLiteScheduleMixin:
         """Expose unresolved submissions as uncertain history and count them by group."""
         assert self.conn is not None
         if status_ids is None:
+            self.conn.execute("DELETE FROM schedule_delivery WHERE state = 'prepared'")
             rows = self.conn.execute(
                 "SELECT * FROM schedule_delivery WHERE state = 'sending'"
             ).fetchall()
@@ -318,20 +336,10 @@ class SQLiteScheduleMixin:
                 if row is not None:
                     rows.append(row)
         for row in rows:
-            self._record_push_history_unlocked(
+            self._settle_schedule_rows(
                 row["group_id"],
-                row["username"],
-                self._deserialize_tweet(row["tweet_data"]),
                 row["target"],
-                "scheduled",
-                row["instance"],
-                delivery_status="uncertain",
-                delivery_error="发送中断，平台投递结果待核实",
-            )
-            self.conn.execute(
-                "UPDATE schedule_delivery SET state = 'uncertain', tweet_data = '' "
-                "WHERE group_id = ? AND status_id = ? AND target = ?",
-                (row["group_id"], row["status_id"], row["target"]),
+                [(row["status_id"], "uncertain", "发送中断，平台投递结果待核实", True)],
             )
 
         return dict(Counter(row["group_id"] for row in rows))
@@ -342,7 +350,8 @@ class SQLiteScheduleMixin:
         assert self.conn is not None
         self.conn.executemany(
             "DELETE FROM schedule_delivery "
-            "WHERE group_id = ? AND status_id = ? AND target = ? AND state = 'sending'",
+            "WHERE group_id = ? AND status_id = ? AND target = ? "
+            "AND state IN ('prepared', 'sending')",
             [(group_id, sid, target) for sid in status_ids],
         )
 

@@ -120,7 +120,6 @@ function renderOverview() {
     ? targets.map(t => replayTargetShortLabel(t)).join("\n")
     : "暂无生效的推送目标";
   const primaryInstance = inst.length ? redactInstanceLabel(inst[0]) : "未配置";
-  const filterOn = cfg.filter_reposts_enabled !== false;
   const hero = h("section", { class: "hero-card" }, [
     h("div", { class: "hero-main" }, [
       h("div", { class: "hero-title-row" }, [
@@ -156,10 +155,6 @@ function renderOverview() {
         h("div", { class: "meta-item" }, [
           h("span", { class: "meta-label", text: "主力解析节点" }),
           h("span", { class: "meta-value", text: primaryInstance, title: "路径片段已在界面脱敏" }),
-        ]),
-        h("div", { class: "meta-item" }, [
-          h("span", { class: "meta-label", text: "全局转推过滤" }),
-          h("span", { class: "meta-value", text: filterOn ? "已开启（跳过纯转推）" : "已关闭" }),
         ]),
       ]),
     ]),

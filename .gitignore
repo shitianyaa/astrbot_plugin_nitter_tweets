@@ -24,6 +24,9 @@ docs/dev/*-prep.md
 docs/dev/html-search-fallback-plan.md
 docs/dev/module-split-plan.md
 docs/dev/phase1-release-prep.md
+# Current task plans and progress (local only)
+.planning/
+# Historical task records (keep existing files)
 Progress/
 
 # Ad-hoc debug scripts and captured output (keep on disk; the real suite lives
@@ -42,5 +45,5 @@ Progress/
 # 经验教训库（本地维护，不入库）
 /Lesson/
 
-# 开发计划（本地维护，不入库；正式进度记录仍在 Progress/）
+# 历史开发计划（本地保留；新任务统一使用 .planning/）
 /PLAN/

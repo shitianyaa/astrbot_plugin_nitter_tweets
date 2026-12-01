@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+import threading
 import types
 import unittest
 from pathlib import Path
@@ -19,7 +20,11 @@ from media_support.client import SchedulerFetchResult
 from media_support.xdown import XdownMediaCandidate
 from rendering import TweetMessageRenderer
 from scheduler import NitterTweetScheduler
-from shared.push_control import before_platform_send, send_platform_chunk
+from shared.push_control import (
+    before_platform_send,
+    platform_tweet_ids,
+    send_platform_chunk,
+)
 from shared import TweetItem, TweetMedia, log_buffer
 from storage import SQLiteStorage, StorageAdapter
 
@@ -751,12 +756,245 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
             published="",
         )
 
+    async def test_restart_preserves_receipts_and_only_recovers_submitted_chunks(self):
+        class ProcessExit(BaseException):
+            pass
+
+        target = "aiocqhttp:GroupMessage:1"
+        config = {
+            "schedule_enabled": True,
+            "tweet_groups": [
+                {
+                    "group_id": "default",
+                    "watch_users": ["NASA"],
+                    "push_targets": [target],
+                }
+            ],
+            "merge_tweet_threshold": 1,
+            "send_batch_summary_enabled": False,
+        }
+        sender = TweetSender(config)
+        sender.FORWARD_TWEET_CHUNK_SIZE = 1
+        nitter = _MultiUserNitter({"NASA": [self._make_tweet("NASA", "101")]})
+        scheduler = self._create_scheduler(config, nitter=nitter, sender=sender)
+        submitted = []
+
+        async def submit(*args):
+            submitted.append(platform_tweet_ids.get()[0])
+            if len(submitted) == 2:
+                raise ProcessExit()
+            return True
+
+        scheduler.context = types.SimpleNamespace(
+            send_message=AsyncMock(side_effect=submit)
+        )
+        await scheduler.run_check()
+        new_ids = ("104", "103", "102")
+        nitter.tweets_by_user["NASA"][:0] = [
+            self._make_tweet("NASA", sid) for sid in new_ids
+        ]
+        with self.assertRaises(ProcessExit):
+            await scheduler.run_check()
+        first, pending = submitted
+        untouched = next(sid for sid in new_ids if sid not in submitted)
+        sqlite = scheduler.storage.sqlite
+        self.assertIsNotNone(sqlite)
+        self.assertCountEqual(
+            [
+                tuple(row)
+                for row in sqlite.conn.execute(
+                    "SELECT status_id, state FROM schedule_delivery"
+                )
+            ],
+            [(first, "success"), (pending, "sending"), (untouched, "prepared")],
+        )
+        scheduler.storage.close()
+        restored = self._create_scheduler(config, nitter=nitter, sender=sender)
+        restored.context = types.SimpleNamespace(
+            send_message=AsyncMock(return_value=True)
+        )
+        self.assertTrue(await restored._ensure_storage_ready())
+        rows = await restored.storage.get_push_history("default")
+        self.assertCountEqual(
+            [(row.status_id, row.delivery_status) for row in rows],
+            [(first, "success"), (pending, "uncertain")],
+        )
+        await restored.run_check()
+        self.assertEqual(restored.context.send_message.await_count, 1)
+        rows = await restored.storage.get_push_history("default")
+        self.assertCountEqual(
+            [(row.status_id, row.delivery_status) for row in rows],
+            [(first, "success"), (pending, "uncertain"), (untouched, "success")],
+        )
+
+    async def test_plain_fallback_keeps_partial_failure_in_scheduled_and_replay_history(
+        self,
+    ):
+        target = "aiocqhttp:GroupMessage:1"
+        config = {
+            "schedule_enabled": True,
+            "tweet_groups": [
+                {
+                    "group_id": "default",
+                    "watch_users": ["NASA"],
+                    "push_targets": [target],
+                }
+            ],
+            "merge_tweet_threshold": 1,
+            "forward_reject_plain_fallback_enabled": True,
+            "send_batch_summary_enabled": False,
+        }
+        sender = TweetSender(config)
+        nitter = _MultiUserNitter({"NASA": [self._make_tweet("NASA", "101")]})
+        scheduler = self._create_scheduler(config, nitter=nitter, sender=sender)
+        scheduler.context = types.SimpleNamespace(send_message=AsyncMock())
+        await scheduler.run_check()
+        nitter.tweets_by_user["NASA"].insert(0, self._make_tweet("NASA", "102"))
+        rejection = RuntimeError("ActionFailed: retcode=1200 res_id failed")
+        scheduler.context.send_message.side_effect = [rejection, True, rejection, True]
+        await scheduler.run_check()
+        rows = await scheduler.storage.get_push_history("default")
+        self.assertEqual(len(rows), 1)
+        result = await scheduler.replay_push_history_batch([rows[0].id])
+        self.assertTrue(result["success"])
+        await scheduler._replay_batch_task
+        rows = await scheduler.storage.get_push_history("default")
+        self.assertCountEqual(
+            [(row.source, row.delivery_status, row.delivery_error) for row in rows],
+            [
+                (source, "partial_failed", str(rejection))
+                for source in ("scheduled", "replay")
+            ],
+        )
+
+    async def test_cancel_during_submission_record_does_not_call_platform(self):
+        target = "aiocqhttp:GroupMessage:1"
+        config = {
+            "schedule_enabled": True,
+            "tweet_groups": [
+                {
+                    "group_id": "default",
+                    "watch_users": ["NASA"],
+                    "push_targets": [target],
+                }
+            ],
+            "merge_tweet_threshold": 1,
+            "send_batch_summary_enabled": False,
+        }
+        nitter = _MultiUserNitter({"NASA": [self._make_tweet("NASA", "101")]})
+        scheduler = self._create_scheduler(
+            config, nitter=nitter, sender=TweetSender(config)
+        )
+        scheduler.context = types.SimpleNamespace(
+            send_message=AsyncMock(return_value=True)
+        )
+        await scheduler.run_check()
+        nitter.tweets_by_user["NASA"].insert(0, self._make_tweet("NASA", "102"))
+        entered = asyncio.Event()
+        release = threading.Event()
+        loop = asyncio.get_running_loop()
+        begin = SQLiteStorage.begin_schedule_delivery
+
+        def delayed_begin(sqlite, group_id, target, items, submitted=True):
+            if submitted:
+                loop.call_soon_threadsafe(entered.set)
+                if not release.wait(3):
+                    raise TimeoutError("submission record remained blocked")
+            begin(sqlite, group_id, target, items, submitted)
+
+        with patch.object(SQLiteStorage, "begin_schedule_delivery", delayed_begin):
+            task = asyncio.create_task(scheduler.run_check())
+            try:
+                await asyncio.wait_for(entered.wait(), 3)
+                task.cancel()
+            finally:
+                release.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+        scheduler.context.send_message.assert_not_awaited()
+        self.assertEqual(await scheduler.storage.get_push_history("default"), [])
+        self.assertEqual(
+            await scheduler.storage.get_schedule_deliveries("default", target, ["102"]),
+            set(),
+        )
+        await scheduler.run_check()
+        scheduler.context.send_message.assert_awaited_once()
+
+    async def test_replay_exception_records_only_submitted_or_completed_chunks(self):
+        from scheduler.models import PendingTweetBatch
+
+        target = "aiocqhttp:GroupMessage:1"
+        config = {"merge_tweet_threshold": 1}
+        for stage in ("render", "submission"):
+            with self.subTest(stage=stage):
+                sender = TweetSender(config)
+                sender.FORWARD_TWEET_CHUNK_SIZE = 1
+                sender._delivery_adapter_for_umo = Mock(
+                    return_value=types.SimpleNamespace(supports_merged_forward=True)
+                )
+                sender.renderer = Mock(wraps=sender.renderer)
+                sender.renderer.build_merged_nodes_for_uin.side_effect = [
+                    Mock(),
+                    RuntimeError("render failed") if stage == "render" else Mock(),
+                ]
+                calls = []
+
+                async def send_context_message(*args):
+                    await before_platform_send()
+                    calls.append(platform_tweet_ids.get())
+                    if len(calls) == 2:
+                        raise RuntimeError("submission failed")
+                    return SendAttempt(success=True)
+
+                sender._send_context_message = AsyncMock(
+                    side_effect=send_context_message
+                )
+                scheduler = self._create_scheduler(config, sender=sender)
+                tweets = [
+                    self._make_tweet("NASA", sid) for sid in ("101", "102", "103")
+                ]
+                outcome = await scheduler._send_replay_to_umo(
+                    target,
+                    [
+                        PendingTweetBatch(
+                            username="NASA",
+                            instance="",
+                            tweets=tweets,
+                            fetched_ids=[],
+                            seen_ids=[],
+                        )
+                    ],
+                    group_id=stage,
+                    group_label="",
+                    omit_status_url=True,
+                    hide_original_when_translated=False,
+                )
+                expected = [("101", "success")]
+                if stage == "submission":
+                    expected.append(("102", "failed"))
+                self.assertFalse(outcome.success)
+                self.assertCountEqual(
+                    outcome.attempted_status_ids, [sid for sid, _ in expected]
+                )
+                self.assertEqual(
+                    sender._send_context_message.await_count, len(expected)
+                )
+                rows = await scheduler.storage.get_push_history(stage)
+                self.assertCountEqual(
+                    [(row.status_id, row.delivery_status) for row in rows], expected
+                )
+
     async def test_pause_cancels_media_and_survives_scheduler_restart(self):
         target = "telegram:FriendMessage:1"
         config = {
             "schedule_enabled": True,
-            "watch_users": ["NASA"],
-            "push_targets": [target],
+            "tweet_groups": [
+                {
+                    "group_id": "default",
+                    "watch_users": ["NASA"],
+                    "push_targets": [target],
+                }
+            ],
             "send_target_interval": 0,
             "send_user_interval": 0,
         }
@@ -796,8 +1034,13 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         scheduler = self._create_scheduler(
             {
                 "schedule_enabled": True,
-                "watch_users": ["NASA"],
-                "push_targets": [target],
+                "tweet_groups": [
+                    {
+                        "group_id": "default",
+                        "watch_users": ["NASA"],
+                        "push_targets": [target],
+                    }
+                ],
             },
             nitter=nitter,
             media=media,
@@ -846,8 +1089,13 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
 
         config = {
             "schedule_enabled": True,
-            "watch_users": ["NASA"],
-            "push_targets": [first, second],
+            "tweet_groups": [
+                {
+                    "group_id": "default",
+                    "watch_users": ["NASA"],
+                    "push_targets": [first, second],
+                }
+            ],
             "send_target_interval": 0,
             "send_user_interval": 0,
         }
@@ -884,8 +1132,13 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
     async def test_global_switch_recovers_after_failed_off_sync(self):
         config = {
             "schedule_enabled": True,
-            "watch_users": ["NASA"],
-            "push_targets": ["telegram:FriendMessage:1"],
+            "tweet_groups": [
+                {
+                    "group_id": "default",
+                    "watch_users": ["NASA"],
+                    "push_targets": ["telegram:FriendMessage:1"],
+                }
+            ],
         }
         nitter = _MultiUserNitter({"NASA": [self._make_tweet("NASA", "101")]})
         scheduler = self._create_scheduler(config, nitter=nitter)
@@ -921,7 +1174,7 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
                 if not self.submitted:
 
                     async def partial():
-                        before_platform_send()
+                        await before_platform_send()
                         self.submitted.extend(ids[:2])
                         return SendOutcome(
                             success=False,
@@ -937,7 +1190,7 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
                         await asyncio.Event().wait()
 
                     async def submit():
-                        before_platform_send()
+                        await before_platform_send()
                         self.submitted.append(sid)
                         return SendOutcome(success=True)
 
@@ -946,8 +1199,13 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
 
         config = {
             "schedule_enabled": True,
-            "watch_users": ["NASA"],
-            "push_targets": [target],
+            "tweet_groups": [
+                {
+                    "group_id": "default",
+                    "watch_users": ["NASA"],
+                    "push_targets": [target],
+                }
+            ],
             "merge_tweet_threshold": 1,
         }
         nitter = _MultiUserNitter({"NASA": [self._make_tweet("NASA", "101")]})
@@ -985,7 +1243,7 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
                     for tweet in tweets:
 
                         async def submit():
-                            before_platform_send()
+                            await before_platform_send()
                             submitted.append((umo, tweet.status_id))
                             first_request.set()
                             await release.wait()
@@ -998,8 +1256,13 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         scheduler = self._create_scheduler(
             {
                 "schedule_enabled": True,
-                "watch_users": ["NASA"],
-                "push_targets": targets,
+                "tweet_groups": [
+                    {
+                        "group_id": "default",
+                        "watch_users": ["NASA"],
+                        "push_targets": targets,
+                    }
+                ],
                 "merge_tweet_threshold": 1,
             },
             nitter=nitter,
@@ -1045,8 +1308,13 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         target = "aiocqhttp:GroupMessage:1"
         config = {
             "schedule_enabled": True,
-            "watch_users": ["NASA"],
-            "push_targets": [target],
+            "tweet_groups": [
+                {
+                    "group_id": "default",
+                    "watch_users": ["NASA"],
+                    "push_targets": [target],
+                }
+            ],
             "merge_tweet_threshold": 1,
             "forward_reject_plain_fallback_enabled": True,
         }
@@ -1089,15 +1357,15 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         class InterruptedFallbackSender(_Sender):
             async def send_merged_to_umo(self, context, umo, batches, **kwargs):
                 async def success():
-                    before_platform_send()
+                    await before_platform_send()
                     return SendOutcome(success=True)
 
                 async def failure():
-                    before_platform_send()
+                    await before_platform_send()
                     return SendOutcome(success=False, delivery_status="failed")
 
                 async def fallback():
-                    before_platform_send()
+                    await before_platform_send()
                     fallback_submitted.set()
                     await asyncio.Event().wait()
 
@@ -1109,8 +1377,13 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         scheduler = self._create_scheduler(
             {
                 "schedule_enabled": True,
-                "watch_users": ["NASA"],
-                "push_targets": [target],
+                "tweet_groups": [
+                    {
+                        "group_id": "default",
+                        "watch_users": ["NASA"],
+                        "push_targets": [target],
+                    }
+                ],
                 "merge_tweet_threshold": 1,
             },
             nitter=nitter,
@@ -1137,15 +1410,25 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
     async def test_receipt_write_failure_is_reconciled_before_dispatch_to_next_target(
         self,
     ):
+        class BoundarySender(_Sender):
+            async def send_to_umo_with_outcome(self, *args, **kwargs):
+                await before_platform_send()
+                return await super().send_to_umo_with_outcome(*args, **kwargs)
+
         first = "telegram:FriendMessage:1"
         second = "telegram:FriendMessage:2"
         config = {
             "schedule_enabled": True,
-            "watch_users": ["NASA"],
-            "push_targets": [first, second],
+            "tweet_groups": [
+                {
+                    "group_id": "default",
+                    "watch_users": ["NASA"],
+                    "push_targets": [first, second],
+                }
+            ],
         }
         nitter = _MultiUserNitter({"NASA": [self._make_tweet("NASA", "101")]})
-        sender = _Sender()
+        sender = BoundarySender()
         scheduler = self._create_scheduler(config, nitter=nitter, sender=sender)
         await scheduler.run_check()
         nitter.tweets_by_user["NASA"].insert(0, self._make_tweet("NASA", "102"))
@@ -1190,8 +1473,13 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
     async def test_long_source_interruption_rebuilds_before_media(self):
         config = {
             "schedule_enabled": True,
-            "watch_users": ["NASA"],
-            "push_targets": ["telegram:FriendMessage:1"],
+            "tweet_groups": [
+                {
+                    "group_id": "default",
+                    "watch_users": ["NASA"],
+                    "push_targets": ["telegram:FriendMessage:1"],
+                }
+            ],
         }
         nitter = _MultiUserNitter({"NASA": [self._make_tweet("NASA", "101")]})
         scheduler = self._create_scheduler(config, nitter=nitter)
@@ -1221,8 +1509,13 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
     async def test_short_reload_keeps_incremental_progress_and_reenable_resets_it(self):
         config = {
             "schedule_enabled": True,
-            "watch_users": ["NASA"],
-            "push_targets": ["telegram:FriendMessage:1"],
+            "tweet_groups": [
+                {
+                    "group_id": "default",
+                    "watch_users": ["NASA"],
+                    "push_targets": ["telegram:FriendMessage:1"],
+                }
+            ],
         }
         nitter = _MultiUserNitter({"NASA": [self._make_tweet("NASA", "101")]})
         first = self._create_scheduler(config, nitter=nitter)
@@ -1255,9 +1548,14 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         scheduler = self._create_scheduler(
             {
                 "schedule_enabled": True,
-                "watch_users": ["NASA"],
-                "push_targets": ["telegram:FriendMessage:1"],
-                "filter_reposts_enabled": False,
+                "tweet_groups": [
+                    {
+                        "group_id": "default",
+                        "watch_users": ["NASA"],
+                        "push_targets": ["telegram:FriendMessage:1"],
+                        "filter_reposts_enabled": False,
+                    }
+                ],
             },
             nitter=_SchedulerNitter(
                 {
@@ -1305,8 +1603,13 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         scheduler = self._create_scheduler(
             {
                 "schedule_enabled": True,
-                "watch_users": ["NASA"],
-                "push_targets": ["telegram:FriendMessage:1"],
+                "tweet_groups": [
+                    {
+                        "group_id": "default",
+                        "watch_users": ["NASA"],
+                        "push_targets": ["telegram:FriendMessage:1"],
+                    }
+                ],
             },
             nitter=nitter,
         )
@@ -1719,7 +2022,12 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         scheduler = self._create_scheduler(
             {
                 "schedule_enabled": True,
-                "watch_users": ["NASA"],
+                "tweet_groups": [
+                    {
+                        "group_id": "default",
+                        "watch_users": ["NASA"],
+                    }
+                ],
             },
             nitter=nitter,
         )
@@ -1736,6 +2044,64 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(result.scanned_status_ids, ["102", "101"])
         self.assertEqual(result.anchor_status_ids, [])
+
+    async def test_subscription_and_replay_use_group_original_display(self):
+        target = "telegram:FriendMessage:1"
+        sender = _Sender()
+        sender.send_to_umo_with_outcome = AsyncMock(
+            wraps=sender.send_to_umo_with_outcome
+        )
+        nitter = _MultiUserNitter({"NASA": [self._make_tweet("NASA", "901")]})
+        config = {
+            "_group_content_policy_migrated": True,
+            "schedule_enabled": True,
+            "ai_translation": {"show_original_when_translated": False},
+            "tweet_groups": [
+                {
+                    "group_id": "default",
+                    "watch_users": ["NASA"],
+                    "push_targets": [target],
+                    "hide_original_when_translated": False,
+                }
+            ],
+            "send_target_interval": 0,
+        }
+        scheduler = self._create_scheduler(config, nitter=nitter, sender=sender)
+        await scheduler.storage.migrate_and_sync(
+            scheduler._schedule_groups(log_invalid_targets=False)
+        )
+        await scheduler.storage.add_seen_ids("global", "NASA", ["900"])
+        await scheduler.run_check(reason="test_group_original_display")
+        assert (
+            sender.send_to_umo_with_outcome.await_args.kwargs[
+                "hide_original_when_translated"
+            ]
+            is False
+        )
+        rows = await scheduler.storage.get_push_history("global", "NASA")
+        record_id = rows[0].id
+        result = await scheduler.replay_push_history(record_id, [target])
+        self.assertTrue(result["success"])
+        assert (
+            sender.send_to_umo_with_outcome.await_args.kwargs[
+                "hide_original_when_translated"
+            ]
+            is False
+        )
+
+        config["ai_translation"]["show_original_when_translated"] = True
+        from config import config_get
+
+        config_get(config, "tweet_groups")[0]["hide_original_when_translated"] = True
+        result = await scheduler.replay_push_history_batch([record_id])
+        self.assertTrue(result["success"])
+        await scheduler._replay_batch_task
+        assert (
+            sender.send_to_umo_with_outcome.await_args.kwargs[
+                "hide_original_when_translated"
+            ]
+            is True
+        )
 
     async def test_replay_push_history_uses_real_scheduler_and_records_delivery(self):
         events = []
@@ -1797,8 +2163,13 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         scheduler = self._create_scheduler(
             {
                 "schedule_enabled": True,
-                "watch_users": ["NASA"],
-                "push_targets": ["telegram:FriendMessage:1"],
+                "tweet_groups": [
+                    {
+                        "group_id": "default",
+                        "watch_users": ["NASA"],
+                        "push_targets": ["telegram:FriendMessage:1"],
+                    }
+                ],
                 "send_target_interval": 0,
             },
             sender=sender,
@@ -1830,8 +2201,13 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         scheduler = self._create_scheduler(
             {
                 "schedule_enabled": True,
-                "watch_users": ["NASA"],
-                "push_targets": [target],
+                "tweet_groups": [
+                    {
+                        "group_id": "default",
+                        "watch_users": ["NASA"],
+                        "push_targets": [target],
+                    }
+                ],
                 "send_target_interval": 0,
             },
             sender=_PartialDeliverySender(),
@@ -2060,8 +2436,13 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         scheduler = self._create_scheduler(
             {
                 "schedule_enabled": True,
-                "watch_users": ["NASA"],
-                "push_targets": [target],
+                "tweet_groups": [
+                    {
+                        "group_id": "default",
+                        "watch_users": ["NASA"],
+                        "push_targets": [target],
+                    }
+                ],
                 "send_target_interval": 0,
             },
             sender=_Sender(),
@@ -2122,8 +2503,13 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         scheduler = self._create_scheduler(
             {
                 "schedule_enabled": True,
-                "watch_users": ["NASA"],
-                "push_targets": [target],
+                "tweet_groups": [
+                    {
+                        "group_id": "default",
+                        "watch_users": ["NASA"],
+                        "push_targets": [target],
+                    }
+                ],
                 "send_target_interval": 0,
             },
             sender=_PartialMergedSender(merge_targets={target}),
@@ -2164,13 +2550,207 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([row.status_id for row in replay_rows], ["931"])
         self.assertEqual(replay_rows[0].delivery_status, "partial_failed")
 
-    async def test_replay_batch_send_crash_writes_failed_history_without_seen(self):
+    async def test_replay_batch_records_merged_chunk_outcomes(self):
+        target = "aiocqhttp:GroupMessage:1"
+        config = {
+            "schedule_enabled": True,
+            "tweet_groups": [
+                {
+                    "group_id": "default",
+                    "watch_users": ["NASA"],
+                    "push_targets": [target],
+                }
+            ],
+            "merge_tweet_threshold": 1,
+        }
+        sender = TweetSender(config)
+        sender.FORWARD_TWEET_CHUNK_SIZE = 1
+        sender.forward_reject_plain_fallback_enabled = False
+        sender._delivery_adapter_for_umo = Mock(
+            return_value=types.SimpleNamespace(supports_merged_forward=True)
+        )
+        scheduler = self._create_scheduler(config, sender=sender)
+        await scheduler.storage.migrate_and_sync(
+            scheduler._schedule_groups(log_invalid_targets=False)
+        )
+        sqlite = scheduler.storage.sqlite
+        assert sqlite is not None
+
+        scenarios = (
+            (
+                SendAttempt(
+                    success=False,
+                    retryable=True,
+                    rejected=True,
+                    error="ActionFailed: retcode=1200 res_id failed",
+                ),
+                "failed",
+                True,
+            ),
+            (
+                SendAttempt(success=False, error="platform disconnected"),
+                "failed",
+                False,
+            ),
+            (SendAttempt(success=False, error="target unavailable"), "failed", False),
+            (
+                SendAttempt(success=False, uncertain=True, error="send timed out"),
+                "uncertain",
+                False,
+            ),
+        )
+        for index, (failure, status, continue_sending) in enumerate(scenarios):
+            with self.subTest(error=failure.error):
+                sender._send_context_message = AsyncMock(
+                    side_effect=[
+                        SendAttempt(success=True),
+                        failure,
+                        SendAttempt(success=True),
+                    ]
+                )
+                status_ids = [str(933 + index * 3 + offset) for offset in range(3)]
+                record_ids = [
+                    sqlite.record_push_history(
+                        "default",
+                        "NASA",
+                        self._make_tweet("NASA", sid),
+                        target,
+                        "scheduled",
+                        "https://nitter.test",
+                        pushed_at=1_700_000_000 + int(sid),
+                    )
+                    for sid in status_ids
+                ]
+                result = await scheduler.replay_push_history_batch(record_ids)
+                self.assertTrue(result["success"])
+                await scheduler._replay_batch_task
+
+                self.assertEqual(
+                    sender._send_context_message.await_count,
+                    3 if continue_sending else 2,
+                )
+                rows = await scheduler.storage.get_push_history("default", "NASA")
+                expected = [
+                    (status_ids[0], "success", ""),
+                    (status_ids[1], status, failure.error),
+                ]
+                if continue_sending:
+                    expected.append((status_ids[2], "success", ""))
+                self.assertCountEqual(
+                    [
+                        (row.status_id, row.delivery_status, row.delivery_error)
+                        for row in rows
+                        if row.source == "replay" and row.status_id in status_ids
+                    ],
+                    expected,
+                )
+
+    async def test_replay_batch_records_each_split_receipt_after_rejection(self):
+        target = "aiocqhttp:GroupMessage:1"
+        config = {
+            "schedule_enabled": True,
+            "tweet_groups": [
+                {
+                    "group_id": "default",
+                    "watch_users": ["NASA"],
+                    "push_targets": [target],
+                }
+            ],
+            "merge_tweet_threshold": 1,
+        }
+        sender = TweetSender(config)
+        sender.FORWARD_TWEET_CHUNK_SIZE = 2
+        sender._delivery_adapter_for_umo = Mock(
+            return_value=types.SimpleNamespace(supports_merged_forward=True)
+        )
+        scheduler = self._create_scheduler(config, sender=sender)
+        await scheduler.storage.migrate_and_sync(
+            scheduler._schedule_groups(log_invalid_targets=False)
+        )
+        sqlite = scheduler.storage.sqlite
+        assert sqlite is not None
+
+        rejected = SendAttempt(
+            success=False,
+            retryable=True,
+            rejected=True,
+            error="ActionFailed: retcode=1200 res_id failed",
+        )
+        accepted = SendAttempt(success=True)
+        uncertain = SendAttempt(success=False, uncertain=True, error="send timed out")
+        forward = "merged scheduled tweets"
+        fallback = "merged scheduled tweet fallback"
+        scenarios = (
+            (False, accepted, [forward] * 4, ["failed", "success", "success"]),
+            (
+                True,
+                accepted,
+                [forward, forward, fallback, forward, forward],
+                ["failed", "success", "success"],
+            ),
+            (False, uncertain, [forward] * 3, ["failed", "uncertain"]),
+        )
+        for index, (fallback_enabled, right_receipt, labels, statuses) in enumerate(
+            scenarios
+        ):
+            with self.subTest(
+                fallback=fallback_enabled, uncertain=right_receipt.uncertain
+            ):
+                sender.forward_reject_plain_fallback_enabled = fallback_enabled
+                receipts = [rejected, rejected]
+                if fallback_enabled:
+                    receipts.append(rejected)
+                sender._send_context_message = AsyncMock(
+                    side_effect=[*receipts, right_receipt, accepted]
+                )
+                status_ids = [str(960 + index * 3 + offset) for offset in range(3)]
+                record_ids = [
+                    sqlite.record_push_history(
+                        "default",
+                        "NASA",
+                        self._make_tweet("NASA", sid),
+                        target,
+                        "scheduled",
+                        "https://nitter.test",
+                        pushed_at=1_700_000_000 + int(sid),
+                    )
+                    for sid in status_ids
+                ]
+                result = await scheduler.replay_push_history_batch(record_ids)
+                self.assertTrue(result["success"])
+                await scheduler._replay_batch_task
+
+                self.assertEqual(
+                    [
+                        call.args[3]
+                        for call in sender._send_context_message.await_args_list
+                    ],
+                    labels,
+                )
+                rows = await scheduler.storage.get_push_history("default", "NASA")
+                self.assertCountEqual(
+                    [
+                        (row.status_id, row.delivery_status)
+                        for row in rows
+                        if row.source == "replay" and row.status_id in status_ids
+                    ],
+                    list(zip(status_ids, statuses)),
+                )
+
+    async def test_replay_batch_preparation_crash_leaves_history_and_seen_unchanged(
+        self,
+    ):
         target = "telegram:FriendMessage:1"
         scheduler = self._create_scheduler(
             {
                 "schedule_enabled": True,
-                "watch_users": ["NASA"],
-                "push_targets": [target],
+                "tweet_groups": [
+                    {
+                        "group_id": "default",
+                        "watch_users": ["NASA"],
+                        "push_targets": [target],
+                    }
+                ],
                 "send_target_interval": 0,
             },
             sender=_RaisingMergedSender(merge_targets={target}),
@@ -2209,13 +2789,7 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
             for row in await scheduler.storage.get_push_history("global", "NASA")
             if row.source == "replay"
         ]
-        self.assertEqual(sorted(row.status_id for row in failed_rows), ["941", "942"])
-        self.assertTrue(
-            all(
-                row.delivery_status == "failed" and row.delivery_error
-                for row in failed_rows
-            )
-        )
+        self.assertEqual(failed_rows, [])
         self.assertEqual(
             await scheduler.storage.get_seen_ids("global", "NASA"), seen_before
         )
@@ -2226,8 +2800,13 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         scheduler = self._create_scheduler(
             {
                 "schedule_enabled": True,
-                "watch_users": ["NASA"],
-                "push_targets": [target],
+                "tweet_groups": [
+                    {
+                        "group_id": "default",
+                        "watch_users": ["NASA"],
+                        "push_targets": [target],
+                    }
+                ],
                 "send_target_interval": 0,
             },
             sender=sender,
@@ -2263,8 +2842,13 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         scheduler = self._create_scheduler(
             {
                 "schedule_enabled": True,
-                "watch_users": ["NASA"],
-                "push_targets": [tg1],
+                "tweet_groups": [
+                    {
+                        "group_id": "default",
+                        "watch_users": ["NASA"],
+                        "push_targets": [tg1],
+                    }
+                ],
                 "merge_tweet_threshold": 1,
                 "send_target_interval": 0,
             },
@@ -2308,8 +2892,13 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         scheduler = self._create_scheduler(
             {
                 "schedule_enabled": True,
-                "watch_users": ["NASA"],
-                "push_targets": [target],
+                "tweet_groups": [
+                    {
+                        "group_id": "default",
+                        "watch_users": ["NASA"],
+                        "push_targets": [target],
+                    }
+                ],
                 "send_target_interval": 0,
             },
             sender=sender,
@@ -2341,8 +2930,13 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         scheduler = self._create_scheduler(
             {
                 "schedule_enabled": True,
-                "watch_users": ["NASA"],
-                "push_targets": [target],
+                "tweet_groups": [
+                    {
+                        "group_id": "default",
+                        "watch_users": ["NASA"],
+                        "push_targets": [target],
+                    }
+                ],
                 "merge_tweet_threshold": 1,
                 "send_target_interval": 0,
             },
@@ -2393,8 +2987,13 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         scheduler = self._create_scheduler(
             {
                 "schedule_enabled": True,
-                "watch_users": ["NASA"],
-                "push_targets": [target],
+                "tweet_groups": [
+                    {
+                        "group_id": "default",
+                        "watch_users": ["NASA"],
+                        "push_targets": [target],
+                    }
+                ],
                 "send_target_interval": 0,
             },
             sender=sender,
@@ -2481,22 +3080,32 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         scheduler = self._create_scheduler(
             {
                 "schedule_enabled": True,
-                "watch_users": ["NASA"],
-                "push_targets": [target],
+                "tweet_groups": [
+                    {
+                        "group_id": "default",
+                        "watch_users": ["NASA"],
+                        "push_targets": [target],
+                    }
+                ],
             },
             sender=sender,
         )
         await scheduler.storage.migrate_and_sync(
             scheduler._schedule_groups(log_invalid_targets=False)
         )
-        for sid in sorted((*outcomes, "959")):
-            await scheduler.storage.record_push_history(
-                "global",
+        sqlite = scheduler.storage.sqlite
+        assert sqlite is not None
+        for pushed_at, sid in enumerate(
+            ("960", "959", "958", "957", "956"), start=1_700_000_000
+        ):
+            sqlite.record_push_history(
+                "default",
                 "NASA",
                 self._make_tweet("NASA", sid),
                 target,
                 "scheduled",
                 "https://nitter.test",
+                pushed_at=pushed_at,
             )
         original_rows = await scheduler.storage.get_push_history("global", "NASA")
         result = await scheduler.replay_push_history_batch(
@@ -2537,8 +3146,13 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         scheduler = self._create_scheduler(
             {
                 "schedule_enabled": True,
-                "watch_users": ["NASA"],
-                "push_targets": [target],
+                "tweet_groups": [
+                    {
+                        "group_id": "default",
+                        "watch_users": ["NASA"],
+                        "push_targets": [target],
+                    }
+                ],
                 "send_target_interval": 0,
             },
             sender=sender,
@@ -2587,8 +3201,13 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         scheduler = self._create_scheduler(
             {
                 "schedule_enabled": True,
-                "watch_users": ["NASA"],
-                "push_targets": [target],
+                "tweet_groups": [
+                    {
+                        "group_id": "default",
+                        "watch_users": ["NASA"],
+                        "push_targets": [target],
+                    }
+                ],
                 "merge_tweet_threshold": 1,
                 "send_target_interval": 0,
             },
@@ -2631,8 +3250,13 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         scheduler = self._create_scheduler(
             {
                 "schedule_enabled": True,
-                "watch_users": ["NASA"],
-                "push_targets": ["telegram:FriendMessage:1"],
+                "tweet_groups": [
+                    {
+                        "group_id": "default",
+                        "watch_users": ["NASA"],
+                        "push_targets": ["telegram:FriendMessage:1"],
+                    }
+                ],
                 "scheduled_fetch_limit": 2,
             },
             nitter=nitter,
@@ -2666,8 +3290,13 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         scheduler = self._create_scheduler(
             {
                 "schedule_enabled": True,
-                "watch_users": ["NASA"],
-                "push_targets": ["telegram:FriendMessage:1"],
+                "tweet_groups": [
+                    {
+                        "group_id": "default",
+                        "watch_users": ["NASA"],
+                        "push_targets": ["telegram:FriendMessage:1"],
+                    }
+                ],
                 "scheduled_fetch_limit": 3,
             },
             nitter=nitter,
@@ -2724,8 +3353,13 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         scheduler = self._create_scheduler(
             {
                 "schedule_enabled": True,
-                "watch_users": ["NASA"],
-                "push_targets": ["telegram:FriendMessage:1"],
+                "tweet_groups": [
+                    {
+                        "group_id": "default",
+                        "watch_users": ["NASA"],
+                        "push_targets": ["telegram:FriendMessage:1"],
+                    }
+                ],
                 "send_target_interval": 0,
                 "send_user_interval": 0,
             },
@@ -2762,8 +3396,13 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         scheduler = self._create_scheduler(
             {
                 "schedule_enabled": True,
-                "watch_users": ["NASA"],
-                "push_targets": ["telegram:FriendMessage:1"],
+                "tweet_groups": [
+                    {
+                        "group_id": "default",
+                        "watch_users": ["NASA"],
+                        "push_targets": ["telegram:FriendMessage:1"],
+                    }
+                ],
                 "scheduled_fetch_limit": 1,
             },
             nitter=nitter,
@@ -2798,8 +3437,13 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         scheduler = self._create_scheduler(
             {
                 "schedule_enabled": True,
-                "watch_users": ["NASA"],
-                "push_targets": ["telegram:FriendMessage:1"],
+                "tweet_groups": [
+                    {
+                        "group_id": "default",
+                        "watch_users": ["NASA"],
+                        "push_targets": ["telegram:FriendMessage:1"],
+                    }
+                ],
                 "scheduled_fetch_limit": 1,
             },
             nitter=nitter,
@@ -2825,8 +3469,13 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         scheduler = self._create_scheduler(
             {
                 "schedule_enabled": True,
-                "watch_users": ["NASA"],
-                "push_targets": [target],
+                "tweet_groups": [
+                    {
+                        "group_id": "default",
+                        "watch_users": ["NASA"],
+                        "push_targets": [target],
+                    }
+                ],
             },
             nitter=_MultiUserNitter({"NASA": []}),
             sender=sender,
@@ -2979,8 +3628,13 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         scheduler = self._create_scheduler(
             {
                 "schedule_enabled": True,
-                "watch_users": ["NASA"],
-                "push_targets": [target],
+                "tweet_groups": [
+                    {
+                        "group_id": "default",
+                        "watch_users": ["NASA"],
+                        "push_targets": [target],
+                    }
+                ],
                 "scheduled_fetch_limit": 1,
             },
             nitter=_MultiUserNitter({"NASA": [self._make_tweet("NASA", "204")]}),
@@ -3007,8 +3661,13 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         scheduler = self._create_scheduler(
             {
                 "schedule_enabled": True,
-                "watch_users": ["NASA"],
-                "push_targets": [target],
+                "tweet_groups": [
+                    {
+                        "group_id": "default",
+                        "watch_users": ["NASA"],
+                        "push_targets": [target],
+                    }
+                ],
                 "scheduled_fetch_limit": 1,
                 "merge_tweet_threshold": 1,
             },
@@ -3041,8 +3700,13 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         scheduler = self._create_scheduler(
             {
                 "schedule_enabled": True,
-                "watch_users": ["NASA"],
-                "push_targets": [target],
+                "tweet_groups": [
+                    {
+                        "group_id": "default",
+                        "watch_users": ["NASA"],
+                        "push_targets": [target],
+                    }
+                ],
                 "scheduled_fetch_limit": 1,
             },
             nitter=nitter,
@@ -3078,8 +3742,13 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         scheduler = self._create_scheduler(
             {
                 "schedule_enabled": True,
-                "watch_users": ["NASA"],
-                "push_targets": [target],
+                "tweet_groups": [
+                    {
+                        "group_id": "default",
+                        "watch_users": ["NASA"],
+                        "push_targets": [target],
+                    }
+                ],
                 "scheduled_fetch_limit": 1,
             },
             nitter=nitter,
@@ -3115,8 +3784,13 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         scheduler = self._create_scheduler(
             {
                 "schedule_enabled": True,
-                "watch_users": ["NASA"],
-                "push_targets": [target],
+                "tweet_groups": [
+                    {
+                        "group_id": "default",
+                        "watch_users": ["NASA"],
+                        "push_targets": [target],
+                    }
+                ],
                 "scheduled_fetch_limit": 1,
             },
             nitter=nitter,
@@ -3167,8 +3841,13 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         scheduler = self._create_scheduler(
             {
                 "schedule_enabled": True,
-                "watch_users": ["NASA", "NASAHubble"],
-                "push_targets": [target],
+                "tweet_groups": [
+                    {
+                        "group_id": "default",
+                        "watch_users": ["NASA", "NASAHubble"],
+                        "push_targets": [target],
+                    }
+                ],
                 "scheduled_fetch_limit": 1,
                 "merge_tweet_threshold": 2,
                 "send_target_interval": 0,
@@ -3205,8 +3884,13 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         scheduler = self._create_scheduler(
             {
                 "schedule_enabled": True,
-                "watch_users": ["NASA"],
-                "push_targets": [target],
+                "tweet_groups": [
+                    {
+                        "group_id": "default",
+                        "watch_users": ["NASA"],
+                        "push_targets": [target],
+                    }
+                ],
                 "scheduled_fetch_limit": 1,
                 "merge_tweet_threshold": 1,
                 "send_target_interval": 0,
@@ -3238,8 +3922,13 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         scheduler = self._create_scheduler(
             {
                 "schedule_enabled": True,
-                "watch_users": ["NASA"],
-                "push_targets": [target],
+                "tweet_groups": [
+                    {
+                        "group_id": "default",
+                        "watch_users": ["NASA"],
+                        "push_targets": [target],
+                    }
+                ],
                 "scheduled_fetch_limit": 1,
                 "merge_tweet_threshold": 1,
                 "send_target_interval": 0,
@@ -3757,8 +4446,13 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         scheduler = self._create_scheduler(
             {
                 "schedule_enabled": True,
-                "watch_users": ["NASA"],
-                "push_targets": ["telegram:FriendMessage:1"],
+                "tweet_groups": [
+                    {
+                        "group_id": "default",
+                        "watch_users": ["NASA"],
+                        "push_targets": ["telegram:FriendMessage:1"],
+                    }
+                ],
                 "scheduled_fetch_limit": 5,
                 "send_target_interval": 0,
                 "send_user_interval": 0,
@@ -3804,8 +4498,13 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         scheduler = self._create_scheduler(
             {
                 "schedule_enabled": True,
-                "watch_users": ["NASA"],
-                "push_targets": ["telegram:FriendMessage:1"],
+                "tweet_groups": [
+                    {
+                        "group_id": "default",
+                        "watch_users": ["NASA"],
+                        "push_targets": ["telegram:FriendMessage:1"],
+                    }
+                ],
                 "scheduled_fetch_limit": 5,
                 "send_target_interval": 0,
                 "send_user_interval": 0,
@@ -3862,8 +4561,13 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
                 scheduler = self._create_scheduler(
                     {
                         "schedule_enabled": True,
-                        "watch_users": [username],
-                        "push_targets": ["telegram:FriendMessage:1"],
+                        "tweet_groups": [
+                            {
+                                "group_id": "default",
+                                "watch_users": [username],
+                                "push_targets": ["telegram:FriendMessage:1"],
+                            }
+                        ],
                         "scheduled_fetch_limit": 5,
                         "send_target_interval": 0,
                         "send_user_interval": 0,
@@ -3909,8 +4613,13 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         scheduler = self._create_scheduler(
             {
                 "schedule_enabled": True,
-                "watch_users": ["NASA"],
-                "push_targets": ["telegram:FriendMessage:1"],
+                "tweet_groups": [
+                    {
+                        "group_id": "default",
+                        "watch_users": ["NASA"],
+                        "push_targets": ["telegram:FriendMessage:1"],
+                    }
+                ],
                 "scheduled_fetch_limit": 5,
                 "send_target_interval": 0,
                 "send_user_interval": 0,
@@ -3950,8 +4659,13 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         scheduler = self._create_scheduler(
             {
                 "schedule_enabled": True,
-                "watch_users": ["NASA"],
-                "push_targets": ["telegram:FriendMessage:1"],
+                "tweet_groups": [
+                    {
+                        "group_id": "default",
+                        "watch_users": ["NASA"],
+                        "push_targets": ["telegram:FriendMessage:1"],
+                    }
+                ],
                 "scheduled_fetch_limit": 5,
                 "send_target_interval": 0,
                 "send_user_interval": 0,
@@ -4022,9 +4736,14 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
             {
                 "basic": {"fetch_backend": "nitter"},
                 "schedule_enabled": True,
-                "filter_plain_text_enabled": media_filter,
-                "watch_users": ["NASA", "NASAHubble"],
-                "push_targets": ["telegram:FriendMessage:1"],
+                "tweet_groups": [
+                    {
+                        "group_id": "default",
+                        "filter_plain_text_enabled": media_filter,
+                        "watch_users": ["NASA", "NASAHubble"],
+                        "push_targets": ["telegram:FriendMessage:1"],
+                    }
+                ],
                 "send_target_interval": 0,
                 "send_user_interval": 0,
             },
@@ -4123,10 +4842,15 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         scheduler = self._create_scheduler(
             {
                 "schedule_enabled": True,
-                "watch_users": ["NASA", "NASAHubble"],
-                "push_targets": [
-                    "telegram:FriendMessage:1",
-                    "aiocqhttp:GroupMessage:1",
+                "tweet_groups": [
+                    {
+                        "group_id": "default",
+                        "watch_users": ["NASA", "NASAHubble"],
+                        "push_targets": [
+                            "telegram:FriendMessage:1",
+                            "aiocqhttp:GroupMessage:1",
+                        ],
+                    }
                 ],
                 "scheduled_fetch_limit": 2,
                 "merge_tweet_threshold": 2,
@@ -4192,8 +4916,13 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         scheduler = self._create_scheduler(
             {
                 "schedule_enabled": True,
-                "watch_users": ["NASA"],
-                "push_targets": [target],
+                "tweet_groups": [
+                    {
+                        "group_id": "default",
+                        "watch_users": ["NASA"],
+                        "push_targets": [target],
+                    }
+                ],
                 "merge_tweet_threshold": 2,
                 "send_target_interval": 0,
                 "send_user_interval": 0,
@@ -4304,8 +5033,13 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         scheduler = self._create_scheduler(
             {
                 "schedule_enabled": True,
-                "watch_users": ["NASA"],
-                "push_targets": [good_target, failed_target],
+                "tweet_groups": [
+                    {
+                        "group_id": "default",
+                        "watch_users": ["NASA"],
+                        "push_targets": [good_target, failed_target],
+                    }
+                ],
                 "send_target_interval": 0,
                 "send_user_interval": 0,
             },

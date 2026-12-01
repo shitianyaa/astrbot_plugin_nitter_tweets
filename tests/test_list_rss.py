@@ -123,7 +123,7 @@ def _mock_list_rss(monkeypatch, pages):
 
 @pytest.mark.parametrize("global_enabled", [False, True])
 @pytest.mark.parametrize("group_enabled", [False, True])
-def test_list_rss_applies_both_repost_switches(
+def test_list_rss_applies_group_repost_switch(
     monkeypatch, global_enabled, group_enabled
 ):
     from scheduler.runner_fetch import SchedulerFetchMixin
@@ -161,7 +161,7 @@ def test_list_rss_applies_both_repost_switches(
             filter_reposts=runner._effective_filter_reposts(group),
         )
     )
-    applies = global_enabled and group_enabled
+    applies = group_enabled
     expected = (
         ["104", "102", "101", "100"] if applies else ["104", "103", "102", "101", "100"]
     )

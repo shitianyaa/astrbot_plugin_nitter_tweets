@@ -193,7 +193,7 @@ class QQOfficialDeliveryAdapter(DefaultDeliveryAdapter):
                 payload["markdown"] = {"content": text}
             else:
                 payload["content"] = plain_text
-            before_platform_send()
+            await before_platform_send()
             return await method(**payload)
 
         try:
@@ -235,7 +235,7 @@ class QQOfficialDeliveryAdapter(DefaultDeliveryAdapter):
         )
 
         async def send_plain():
-            before_platform_send()
+            await before_platform_send()
             return await context.send_message(umo, plain_chain)
 
         try:

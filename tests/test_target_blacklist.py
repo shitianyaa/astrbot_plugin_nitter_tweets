@@ -538,6 +538,7 @@ class TargetBlacklistTest(unittest.IsolatedAsyncioTestCase):
 
         config = FailingConfig(
             {
+                "_group_content_policy_migrated": True,
                 "push": {
                     "target_blocked_users": [
                         {
@@ -549,7 +550,7 @@ class TargetBlacklistTest(unittest.IsolatedAsyncioTestCase):
                             "blocked_users": ["user_ok"],
                         },
                     ]
-                }
+                },
             }
         )
         scheduler = self._create_scheduler(

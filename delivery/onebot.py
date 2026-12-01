@@ -143,7 +143,7 @@ class OneBotDeliveryAdapter(DefaultDeliveryAdapter):
         target: str,
     ) -> SendAttempt:
         try:
-            before_platform_send()
+            await before_platform_send()
             await call_action(
                 action,
                 **payload,
@@ -228,10 +228,10 @@ class OneBotDeliveryAdapter(DefaultDeliveryAdapter):
         raw_nodes: list[dict],
     ) -> None:
         try:
-            before_platform_send()
+            await before_platform_send()
             await call_action(action, **base_payload, messages=raw_nodes)
         except TypeError:
-            before_platform_send()
+            await before_platform_send()
             await call_action(action, **base_payload, message=raw_nodes)
 
     async def _send_split_direct_videos_event(

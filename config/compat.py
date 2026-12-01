@@ -24,6 +24,7 @@ except ImportError:
 
 LEGACY_CONFIG_MIGRATION_KEY = "_legacy_grouped_config_migrated"
 DEFAULT_GROUP_CONFIG_MIGRATION_KEY = "_default_group_config_migrated"
+GROUP_CONTENT_POLICY_MIGRATION_KEY = "_group_content_policy_migrated"
 # Keep the 0.16 cleanup pass independent from the older send-delete migration
 # so users who completed the old migration still receive the current cleanup.
 MEDIA_CACHE_CLEANUP_MIGRATION_KEY = "_media_cache_cleanup_v16_migrated"
@@ -56,6 +57,8 @@ IGNORED_TWEET_GROUP_CONFIG_KEYS = frozenset(
         "check_interval_minutes",
         "notify_no_updates",
         "check_on_startup",
+        "send_target_interval",
+        "send_user_interval",
     }
 )
 
@@ -147,8 +150,6 @@ CONFIG_GROUP_BY_KEY = {
     "send_user_interval": "push",
     "manual_send_interval": "push",
     "target_blocked_users": "push",
-    "watch_users": "push",
-    "push_targets": "push",
     "tweet_groups": "push",
     "platform_id": "basic",
 }
@@ -188,14 +189,10 @@ MIGRATABLE_CONFIG_KEYS = {
     "send_target_interval",
     "send_user_interval",
     "manual_send_interval",
-    "watch_users",
-    "push_targets",
     "tweet_groups",
 }
 
 DEFAULT_GROUP_MIGRATION_KEYS = {
-    "watch_users",
-    "push_targets",
     "interval_check_enabled",
     "daily_check_enabled",
     "daily_check_times",
@@ -292,20 +289,9 @@ def resolve_show_original_when_translated(config) -> bool:
     )
 
 
-def resolve_hide_original_when_translated(
-    config,
-    *,
-    group_hide: bool = False,
-) -> bool:
-    """Effective hide-original flag for all platforms.
-
-    - Global ``show_original_when_translated=false`` forces hide when translated.
-    - Group ``hide_original_when_translated=true`` can still hide when global shows.
-    Renderer only hides when a translation actually exists.
-    """
-    if not resolve_show_original_when_translated(config):
-        return True
-    return bool(group_hide)
+def resolve_hide_original_when_translated(config) -> bool:
+    """Original-body policy for manual queries and link previews."""
+    return not resolve_show_original_when_translated(config)
 
 
 def resolve_manual_send_interval(config) -> float:
@@ -366,6 +352,12 @@ def sanitize_removed_feature_group(group: dict) -> bool:
 
 def migrate_legacy_grouped_config(config) -> bool:
     changed = sanitize_removed_feature_config(config)
+    for container in (config, _dict_get(config, "push", {})):
+        if isinstance(container, dict):
+            for key in ("watch_users", "push_targets"):
+                if key in container:
+                    del container[key]
+                    changed = True
     for raw_groups in (
         _dict_get(config, "tweet_groups", []),
         config_get(config, "tweet_groups", []),
@@ -563,20 +555,6 @@ def migrate_default_group_config(config, *, save: bool = True) -> bool:
         for key in DEFAULT_GROUP_MIGRATION_KEYS
         if _has_non_empty_config(config, key)
     }
-    should_create_default = (
-        default_group is not None
-        or _has_non_empty_config(config, "watch_users")
-        or _has_non_empty_config(config, "push_targets")
-    )
-    if should_create_default and default_group is None:
-        default_group = {
-            TWEET_GROUP_TEMPLATE_KEY_FIELD: TWEET_GROUP_TEMPLATE_KEY,
-            "name": DEFAULT_GROUP_NAME,
-            "group_id": DEFAULT_GROUP_ID,
-        }
-        groups.insert(0, default_group)
-        changed = True
-
     if default_group is not None:
         if _ensure_tweet_group_template_key(default_group):
             changed = True
@@ -615,6 +593,31 @@ def migrate_default_group_config(config, *, save: bool = True) -> bool:
     if save and callable(save_config):
         save_config()
     return changed
+
+
+def migrate_group_content_policy(config) -> bool:
+    """Preserve effective subscription policy when removing global overrides."""
+    if parse_config_bool(_dict_get(config, GROUP_CONTENT_POLICY_MIGRATION_KEY, False)):
+        return False
+    filter_reposts = parse_config_bool(
+        config_get(config, "filter_reposts_enabled", True), True
+    )
+    show_original = resolve_show_original_when_translated(config)
+    groups = config_get(config, "tweet_groups", []) or []
+    if isinstance(groups, dict):
+        groups = [groups]
+    if isinstance(groups, list):
+        for group in groups:
+            if isinstance(group, dict):
+                if not filter_reposts:
+                    group["filter_reposts_enabled"] = False
+                if not show_original:
+                    group["hide_original_when_translated"] = True
+    config[GROUP_CONTENT_POLICY_MIGRATION_KEY] = True
+    save_config = getattr(config, "save_config", None)
+    if callable(save_config):
+        save_config()
+    return True
 
 
 def ensure_tweet_group_template_keys(config, *, save: bool = True) -> bool:

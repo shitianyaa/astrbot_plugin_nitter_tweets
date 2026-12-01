@@ -13,7 +13,6 @@ try:
     from ..config import (
         config_get,
         configured_merge_tweet_threshold,
-        parse_config_bool,
     )
     from ..config.subscriptions import (
         save_subscription_config,
@@ -32,7 +31,6 @@ except ImportError:
     from config import (
         config_get,
         configured_merge_tweet_threshold,
-        parse_config_bool,
     )
     from config.subscriptions import (
         save_subscription_config,
@@ -469,17 +467,7 @@ class NitterWebAPI(
             "send_target_interval": self._group_value(
                 effective_group, "send_target_interval", 1.5
             ),
-            "filter_reposts_enabled": self._global_filter_reposts_enabled(),
         }
-
-    def _global_filter_reposts_enabled(self) -> bool:
-        """全局转推过滤总开关；读取失败按开启处理（与调度侧默认一致）。"""
-        try:
-            return parse_config_bool(
-                config_get(self.config, "filter_reposts_enabled", True), True
-            )
-        except Exception:
-            return True
 
     def _effective_config_group(
         self, groups: list[ScheduleGroup]

@@ -8,7 +8,7 @@ from __future__ import annotations
 from astrbot.api import logger
 
 try:
-    from ..config import config_get, config_set, parse_config_bool
+    from ..config import config_get, config_set
     from ..shared import format_subscription_count, format_subscription_source
     from ..shared.group_ids import (
         GLOBAL_GROUP_ID,
@@ -27,7 +27,7 @@ try:
     )
     from .models import ScheduledCheckResult
 except ImportError:
-    from config import config_get, config_set, parse_config_bool
+    from config import config_get, config_set
     from scheduler.config import ScheduleGroup, WatchUsersInfo
     from scheduler.formatting import (
         _format_limited_values as scheduler_format_limited_values,
@@ -90,10 +90,6 @@ class SchedulerStatusMixin:
                 else []
             )
         )
-        global_filter_reposts_enabled = parse_config_bool(
-            config_get(self.config, "filter_reposts_enabled", True),
-            True,
-        )
         backend = (
             getattr(self, "fetch_backend", None)
             or config_get(getattr(self, "config", {}), "fetch_backend", "mix")
@@ -122,10 +118,6 @@ class SchedulerStatusMixin:
             (
                 "无更新提示: "
                 f"{'已启用' if config_get(self.config, 'notify_no_updates', False) else '已关闭'}"
-            ),
-            (
-                "转发过滤总开关: "
-                f"{'已启用' if global_filter_reposts_enabled else '已关闭'}"
             ),
             f"分组数量: {len(groups)} 个（启用 {len(enabled_groups)} 个）",
             f"QQ 合并阈值: {self._format_merge_threshold(self._merge_tweet_threshold())}",
@@ -303,21 +295,8 @@ class SchedulerStatusMixin:
             f"  推送目标: {len(group.targets)} 个"
             f"（无效 {len(group.invalid_targets)} 个）"
         )
-        global_filter_reposts_enabled = parse_config_bool(
-            config_get(getattr(self, "config", {}), "filter_reposts_enabled", True),
-            True,
-        )
-        group_filter_reposts_enabled = bool(
-            getattr(group, "filter_reposts_enabled", True)
-        )
-        effective_filter_reposts_enabled = (
-            global_filter_reposts_enabled and group_filter_reposts_enabled
-        )
         lines.append(
-            "  转发过滤: "
-            f"{'开启' if effective_filter_reposts_enabled else '关闭'}"
-            f"（全局 {'开' if global_filter_reposts_enabled else '关'}，"
-            f"分组 {'开' if group_filter_reposts_enabled else '关'}）"
+            f"  转发过滤: {'开启' if group.filter_reposts_enabled else '关闭'}"
         )
         daily_times = group.daily_check_times
         if daily_times:

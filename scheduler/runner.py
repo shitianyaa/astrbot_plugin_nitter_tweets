@@ -12,8 +12,8 @@ try:
     from ..config import (
         config_get,
         migrate_default_group_config,
+        migrate_group_content_policy,
         parse_config_bool,
-        resolve_hide_original_when_translated,
     )
     from ..shared import (
         TweetItem,
@@ -25,7 +25,6 @@ try:
     from ..shared import normalize_seen_account_key
     from ..storage import PushHistoryRecord, StorageAdapter
     from .config import (
-        PushTargetParseResult,
         ScheduleGroup,
         SchedulerConfigReader,
         WatchUsersInfo,
@@ -50,11 +49,10 @@ except ImportError:
     from config import (
         config_get,
         migrate_default_group_config,
+        migrate_group_content_policy,
         parse_config_bool,
-        resolve_hide_original_when_translated,
     )
     from scheduler.config import (
-        PushTargetParseResult,
         ScheduleGroup,
         SchedulerConfigReader,
         WatchUsersInfo,
@@ -127,6 +125,7 @@ class NitterTweetScheduler(
         self.sender = sender
         self.translator = translator
         migrate_default_group_config(config)
+        migrate_group_content_policy(config)
         self.config_reader = SchedulerConfigReader(config, context)
         self.storage = StorageAdapter(owner, config, context)
         self._task: asyncio.Task | None = None
@@ -669,9 +668,8 @@ class NitterTweetScheduler(
             # the complete tweet, regardless of the current group mode.
             media_only=False,
             omit_status_url=bool(getattr(group, "omit_status_url", True)),
-            hide_original_when_translated=resolve_hide_original_when_translated(
-                self.config,
-                group_hide=bool(getattr(group, "hide_original_when_translated", False)),
+            hide_original_when_translated=bool(
+                getattr(group, "hide_original_when_translated", False)
             ),
         )
         try:
@@ -1016,9 +1014,8 @@ class NitterTweetScheduler(
                     ]
         group_label = self._push_group_label(group)
         omit_status_url = bool(getattr(group, "omit_status_url", True))
-        hide_original_when_translated = resolve_hide_original_when_translated(
-            self.config,
-            group_hide=bool(getattr(group, "hide_original_when_translated", False)),
+        hide_original_when_translated = bool(
+            getattr(group, "hide_original_when_translated", False)
         )
         all_tweets = [tweet for batch in batches for tweet in batch.tweets]
 
@@ -1579,13 +1576,8 @@ class NitterTweetScheduler(
                             omit_status_url=bool(
                                 getattr(group, "omit_status_url", True)
                             ),
-                            hide_original_when_translated=resolve_hide_original_when_translated(
-                                self.config,
-                                group_hide=bool(
-                                    getattr(
-                                        group, "hide_original_when_translated", False
-                                    )
-                                ),
+                            hide_original_when_translated=bool(
+                                getattr(group, "hide_original_when_translated", False)
                             ),
                             tweet_index=len(new_tweets),
                             tweet_total=len(new_tweets),
@@ -1800,12 +1792,6 @@ class NitterTweetScheduler(
 
     def _watch_users_info(self) -> WatchUsersInfo:
         return self.config_reader.watch_users_info()
-
-    def _push_targets(self) -> list[str]:
-        return self.config_reader.push_targets()
-
-    def _parse_push_targets(self, log_invalid: bool = True) -> PushTargetParseResult:
-        return self.config_reader.parse_push_targets(log_invalid=log_invalid)
 
     def _get_platform(self) -> str:
         return self.config_reader.platform()

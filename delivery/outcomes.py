@@ -37,3 +37,6 @@ class MergedSendOutcome:
     delivery_status: str = "success"
     delivery_error: str = ""
     delivered_status_ids: tuple[str, ...] = ()
+    rejected: bool = False
+    # When a replay stops early, only these IDs reached a completed chunk.
+    attempted_status_ids: tuple[str, ...] | None = None

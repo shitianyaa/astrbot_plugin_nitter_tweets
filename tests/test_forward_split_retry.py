@@ -646,6 +646,39 @@ async def test_recursive_forward_preserves_left_receipt_when_right_stops(merged)
 
 
 @pytest.mark.asyncio
+async def test_merged_replay_stops_when_recursive_chunk_is_uncertain():
+    sender = TweetSender({})
+    sender.FORWARD_TWEET_CHUNK_SIZE = 2
+    sender.FORWARD_SPLIT_MIN_TWEETS = 1
+    sender.renderer = MagicMock()
+    sender.renderer.build_merged_nodes_for_uin.return_value = "nodes"
+    sender._send_context_message = AsyncMock(
+        side_effect=[
+            SendAttempt(
+                success=False,
+                retryable=True,
+                rejected=True,
+                error="ActionFailed: retcode=1200 res_id failed",
+            ),
+            SendAttempt(success=True),
+            SendAttempt(success=False, uncertain=True, error="timeout"),
+        ]
+    )
+    tweets = _tweets(4)
+    outcome = await sender._send_merged_forward_chunks_to_umo(
+        MagicMock(), "aiocqhttp:GroupMessage:1", [("u", "", tweets)], replay=True
+    )
+
+    assert sender._send_context_message.await_count == 3
+    assert not outcome.success
+    assert outcome.delivery_status == "uncertain"
+    assert outcome.delivered_status_ids == (tweets[0].status_id,)
+    assert outcome.attempted_status_ids == tuple(
+        tweet.status_id for tweet in tweets[:2]
+    )
+
+
+@pytest.mark.asyncio
 async def test_chunked_forward_keeps_accepted_uncertain_status_complete():
     sender = TweetSender.__new__(TweetSender)
     sender.FORWARD_TWEET_CHUNK_SIZE = 1

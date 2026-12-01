@@ -321,7 +321,7 @@ async def send_lark_post(
                 )
                 .build()
             )
-            before_platform_send()
+            await before_platform_send()
             response = await client.im.v1.message.areply(request)
         else:
             if not receive_id or not receive_id_type:
@@ -340,7 +340,7 @@ async def send_lark_post(
                 )
                 .build()
             )
-            before_platform_send()
+            await before_platform_send()
             response = await client.im.v1.message.acreate(request)
 
         if not response.success():
@@ -492,7 +492,7 @@ async def send_lark_text(
                     )
                     .build()
                 )
-                before_platform_send()
+                await before_platform_send()
                 response = await client.im.v1.message.areply(request)
             else:
                 if not receive_id or not receive_id_type:
@@ -513,7 +513,7 @@ async def send_lark_text(
                     )
                     .build()
                 )
-                before_platform_send()
+                await before_platform_send()
                 response = await client.im.v1.message.acreate(request)
 
             if not response.success():

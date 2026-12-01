@@ -444,7 +444,7 @@ class TweetSender(
 
     @staticmethod
     async def _submit_context_message(context, umo, chain):
-        before_platform_send()
+        await before_platform_send()
         return await context.send_message(umo, chain)
 
     async def _send_event_chain(

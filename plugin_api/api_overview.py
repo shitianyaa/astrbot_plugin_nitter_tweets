@@ -417,10 +417,6 @@ class WebAPIOverviewMixin:
         self,
         group: ScheduleGroup,
     ) -> dict[str, Any]:
-        global_filter_reposts_enabled = parse_config_bool(
-            config_get(self.config, "filter_reposts_enabled", True),
-            True,
-        )
         group_filter_reposts_enabled = bool(
             getattr(group, "filter_reposts_enabled", True)
         )
@@ -458,10 +454,6 @@ class WebAPIOverviewMixin:
             "daily_check_enabled": group.daily_check_enabled,
             "daily_check_times": self._format_times(group.daily_check_times),
             "filter_reposts_enabled": group_filter_reposts_enabled,
-            "global_filter_reposts_enabled": global_filter_reposts_enabled,
-            "effective_filter_reposts_enabled": (
-                global_filter_reposts_enabled and group_filter_reposts_enabled
-            ),
             "filter_plain_text_enabled": group.filter_plain_text_enabled,
             "media_only_enabled": group.media_only_mode,
             "omit_status_url": bool(getattr(group, "omit_status_url", True)),

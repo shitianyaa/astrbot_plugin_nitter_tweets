@@ -13,9 +13,12 @@
 
 ## 工作方式（用户约定）
 
+- 本机个人协作流程、授权边界和 Skill 使用沿用当前工具的全局规则；本文件补充项目技术、测试和发布约束。尚未由当前明确指令解决的冲突，按全局规则说明并确认。
 - **先规划，用户同意后再改代码**（文档小补丁除外，若用户已明确「直接改」）。
-- 多步实现用 `Progress/YYYY-MM-DD-*.md` 记清单与验证；不擅自 commit Progress。
-- 不使用 obra/superpowers 技能套件；以本文件 + `docs/` + Progress 为准。
+- 多步骤任务使用 `.planning/<任务ID>/` 中的 `task_plan.md`、`findings.md`、`progress.md`，复用当前任务记录；初始化和恢复方法见 [贡献流程](docs/dev/contributing.md#任务计划与记录)。规划 Skill 不扩大修改或发布授权。
+- `Progress/`、`PLAN/` 及旧临时目录仅保留历史资料，停止新增和双写。历史记录中的分支、授权和目录例外须结合当前任务重新核对；不批量删除或迁移旧文件。
+- 工程决策按适用 Skill 记录于本地 `.agents/notes/`，与 `.planning/` 一样不提交、不推送。长期维护的项目说明放在 `docs/`，一次性产物放在 `Temp/<任务短名>/`。
+- 不使用 obra/superpowers 技能套件；项目事实以当前源码、配置真源和维护中的 `docs/` 为依据。
 - 本机环境与生产访问另见未入库的 `AGENTS.local.md`（若存在）。
 
 ## 项目定位
@@ -58,7 +61,7 @@ AstrBot 插件 `astrbot_plugin_nitter_tweets`：Nitter RSS / HTML 搜索获取�
 - `group_id` 稳定；默认新建 `default`。
 - `group_type`：`blogger` | `tag` | **`list`**。创建后勿改；字段分别用 `watch_users` / `watch_queries` / **`watch_lists`**，勿混用。
 - seen：`group_id + account_key`；博主=用户名；标签=`q:<casefold>`；List=`list:<id>`（用 `normalize_seen_account_key`）。
-- 转发过滤：`全局 filter_reposts_enabled && 分组 filter_reposts_enabled`；手动命令不读分组子开关。
+- 转发过滤：订阅推送按分组 `filter_reposts_enabled`，手动查询按全局同名配置。
 - List 必须 Public；ID 为纯数字；走统一 `instances`（RSS 优先，失败回退 HTML）。
 
 ### 自建实例
@@ -78,12 +81,12 @@ AstrBot 插件 `astrbot_plugin_nitter_tweets`：Nitter RSS / HTML 搜索获取�
 - 仲裁：`link_preview_arbiter_enabled`（**默认 true**），仅 OneBot 群聊：表情 289 占坑、124 胜出确认，`msg_time` 60s 时间片确定性轮转；表情 API 不可用退化为无仲裁，不阻塞解析。
 - 翻译跟全局 `translate_*`；原文显隐只跟全局 `show_original_when_translated`（无分组 hide）。
 - 媒体：`force_all_media` / send `force_media`（无视全局图视频开关与 `max_media_per_tweet`，仍受大小/时长/超时）。
-- 单消息最多 3 链；防抖同 UMO+status_id（实现上应在**成功后**再记；见 Progress/审查）。
+- 单消息最多 3 链；防抖同 UMO+status_id，仅在发送成功后记录。
 - 注意：共享 `TweetSender` 上临时改 media flags 有并发串扰风险；优先局部 force。
 
 ## RSS / HTML / 过滤（摘要）
 
-- 手动 `fetch_tweets` 默认不跳纯文本、保留转发；后台可用 `skip_plain_text` 与双层转发过滤。
+- 手动 `fetch_tweets` 默认不跳纯文本、保留转发；后台可用 `skip_plain_text` 与分组转发过滤。
 - 博主分组后台检查按 URL 250 字符安全分批走合并 RSS（`/{u1,u2,...}/rss`），每批最多扫 3 页，分别确认账号水位。未确认水位的账号单独补查，合并请求失败则整批逐个补查。保留转推时直接逐个请求。
 - `filter_plain_text_enabled` 云端优化：Tag 搜索追加 `filter:media`；博主仅在转发过滤也开启时切 `/{user}/media/rss` 相册专线，否则保持主页 RSS 由本地过滤以保留转推；List 保持本地过滤。
 - 纯文本过滤只影响后台：作者上传媒体才算；`card_img`、Article 封面、**引用推媒体**不算。

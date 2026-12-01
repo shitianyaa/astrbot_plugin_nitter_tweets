@@ -146,7 +146,6 @@ class ListSchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
                     "watch_lists": ["12345"],
                     "push_targets": ["telegram:FriendMessage:1"],
                     "enabled": True,
-                    "send_user_interval": 0,
                 }
             ],
             "send_target_interval": 0,

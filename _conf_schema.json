@@ -13,19 +13,19 @@
           "nitter",
           "fx"
         ],
-        "hint": "mix：优先 FxTwitter，失败后使用 Nitter；nitter：仅使用 Nitter；fx：仅使用 FxTwitter。List 始终使用自建 Nitter，优先 RSS。"
+        "hint": "mix（推荐）：优先走 FxTwitter，失败时回退自建 Nitter；nitter：全程使用自建 Nitter；fx：仅使用 FxTwitter。List 分组固定走自建 Nitter。"
       },
       "instances": {
         "description": "自建 Nitter 地址",
         "type": "list",
         "default": [],
-        "hint": "每行一个可信的自建地址，不支持公共实例。同一 Docker 网络可填 http://nitter:8080；容器内的 127.0.0.1 指向容器自身。如设有路径形式的访问密钥，填完整地址（如 http://nitter:8080/my-access-key），无需附加用户名或 /rss。"
+        "hint": "每行填一个自己的 Nitter 地址（不要填公共站）。同 Docker 网络可填 http://nitter:8080；注意容器里的 127.0.0.1 指的是容器自己。如果带访问密钥，填到密钥路径为止（如 http://nitter:8080/my-key），不要附带用户名或 /rss。"
       },
       "filter_reposts_enabled": {
-        "description": "全局转推过滤",
+        "description": "手动查询过滤转推",
         "type": "bool",
         "default": true,
-        "hint": "关闭后保留 X 转推（转发）。开启后，手动查询过滤转推，后台推送还需开启分组的「过滤转推」。引用推文仍保留。"
+        "hint": "开启后手动查询博主推文时过滤纯转推，带评论的引用推文仍保留。订阅推送由各分组独立设置。"
       },
       "default_limit": {
         "description": "手动查询默认条数",
@@ -59,13 +59,13 @@
         "description": "自动解析推文链接",
         "type": "bool",
         "default": false,
-        "hint": "收到 X/Twitter 推文链接时，自动发送推文和媒体。媒体不受全局图片、视频开关限制，仍受大小和时长限制。避免与其他解析插件重复开启。"
+        "hint": "群里或私聊发 X/Twitter 链接时，自动解析并带图或视频回复（不受全局图片、视频开关限制，仍受大小和时长上限）。如果装了同类解析插件，请只开启一个。"
       },
       "link_preview_arbiter_enabled": {
         "description": "防止多个机器人重复解析",
         "type": "bool",
         "default": true,
-        "hint": "开启自动解析推文链接后生效，仅限 OneBot 群聊。通过消息表情选出一个机器人回复，表情标记会保留。只有一个机器人时可关闭，减少约 1 秒等待。"
+        "hint": "OneBot 群聊里有多个同类机器人时，通过消息贴表情抢答来避免刷屏（表情会留在原消息上）。群里只有这一个机器人时建议关闭，可减少约 1 秒等待。"
       },
       "request_timeout": {
         "description": "Nitter 请求超时（秒）",
@@ -74,10 +74,10 @@
         "hint": "每次等待单个实例响应的最长时间。"
       },
       "html_max_pages": {
-        "description": "HTML / Fx 最多翻页数",
+        "description": "网页与搜索最多翻页数",
         "type": "int",
         "default": 1,
-        "hint": "限制 HTML 搜索和 FxTwitter 抓取的翻页次数，不影响 RSS。调大可查找更早的推文，但检查会更慢。扫描不完整时的处理见进阶文档。"
+        "hint": "限制网页抓取、搜索和 FxTwitter 每次最多翻几页（不影响 Nitter RSS）。调大可以翻到更早的推文，但单次检查会变慢。"
       },
       "http_proxy_scope": {
         "description": "HTTP 代理范围",
@@ -89,13 +89,13 @@
           "api",
           "nitter"
         ],
-        "hint": "off：关闭插件代理；all：全部抓取和媒体请求；api：仅 FxTwitter、VxTwitter 和 Syndication；nitter：仅 Nitter RSS、网页、搜索和 List。命中范围的请求失败时不会尝试直连。"
+        "hint": "off：不用插件代理；all：全部抓取和媒体下载都走代理；api：仅推文解析接口（FxTwitter 等）走代理；nitter：仅自建 Nitter 请求走代理。走代理失败时不会自动改回直连。"
       },
       "http_proxy_url": {
         "description": "HTTP 代理地址",
         "type": "string",
         "default": "",
-        "hint": "启用代理时填写无认证的 http://host[:port]，例如 http://proxy:3128。HTTPS 目标经 CONNECT 访问。Nitter 走代理时，代理必须能访问你配置的实例。"
+        "hint": "填写不带账号密码的 HTTP 代理地址，如 http://proxy:3128。如果 Nitter 也走代理，请确保该代理能访问到你的 Nitter 地址。"
       }
     }
   },
@@ -108,7 +108,7 @@
         "description": "启用后台检查",
         "type": "bool",
         "default": false,
-        "hint": "关闭后停止后续订阅推送。重新开启后，各订阅源先记录当前基线，跳过积压。"
+        "hint": "关闭后停止定时推送。重新打开时，会先记下当前最新位置，不会把停用期间攒下的旧推文一股脑发出来。"
       },
       "check_interval_minutes": {
         "description": "检查间隔（分钟）",
@@ -120,13 +120,13 @@
         "description": "启动后立即检查",
         "type": "bool",
         "default": false,
-        "hint": "启动后检查所有已启用且配好订阅源和目标的分组。需开启后台检查。"
+        "hint": "插件启动后，先检查一遍所有已启用且配好订阅和目标的分组。需要同时开启后台检查。"
       },
       "notify_no_updates": {
         "description": "无更新时也发送提示",
         "type": "bool",
         "default": false,
-        "hint": "没有新推文或首次记录订阅时，也向推送目标发送检查结果。"
+        "hint": "没有新推文、或首次记录订阅时，也向推送目标发一条检查提示。"
       }
     }
   },
@@ -139,7 +139,7 @@
         "description": "推送分组",
         "type": "template_list",
         "default": [],
-        "hint": "按博主、标签或 List 添加分组，填写订阅源和推送目标。首次检查只记录当前推文，不推送历史。",
+        "hint": "按博主、标签/关键词或 List 添加分组，填好订阅内容和推送目标即可。首次检查只记下当前进度，不会刷屏推送历史推文。",
         "templates": {
           "blogger": {
             "name": "博主分组",
@@ -161,13 +161,13 @@
                 "description": "博主用户名",
                 "type": "list",
                 "default": [],
-                "hint": "每行一个用户名，如 NASA。不用填写昵称或主页链接。"
+                "hint": "每行填一个博主用户名（如 NASA），不用填昵称或主页链接。"
               },
               "push_targets": {
                 "description": "推送目标",
                 "type": "list",
                 "default": [],
-                "hint": "在目标聊天发送 /sid，复制返回的完整值，每行一个。"
+                "hint": "在目标群或私聊发一次 /sid，把返回的整串内容复制过来，每行一个。"
               },
               "interval_check_enabled": {
                 "description": "启用间隔检查",
@@ -179,25 +179,25 @@
                 "description": "每日检查时间",
                 "type": "list",
                 "default": [],
-                "hint": "每行一个时间，如 08:00。留空则不使用每日检查，需开启后台检查。"
+                "hint": "每行填一个时间，如 08:00。留空则只按检查间隔运行，需开启后台检查。"
               },
               "filter_reposts_enabled": {
                 "description": "过滤转推",
                 "type": "bool",
                 "default": true,
-                "hint": "开启「抓取与查询 → 全局转推过滤」后生效。引用推文仍保留。"
+                "hint": "开启后过滤本分组的纯转推，带评论的引用推文仍会保留。"
               },
               "filter_plain_text_enabled": {
                 "description": "过滤纯文本推文",
                 "type": "bool",
                 "default": false,
-                "hint": "控制哪些推文入选。开启后，只推送含作者上传媒体的推文，链接预览和引用推文的媒体不计。"
+                "hint": "开启后跳过纯文字推文，只推送作者自己发了图片、视频或 GIF 的推文（引用别人的图或网页卡片不算）。"
               },
               "max_tweets_per_check": {
                 "description": "分组每轮最多推送条数",
                 "type": "int",
                 "default": 20,
-                "hint": "新建分组默认 20。0 表示不限量，范围 0–200。组内统一选择最新 N 条，超额旧帖跳过。"
+                "hint": "每轮检查整个分组最多发几条，默认 20；填 0 表示不限（范围 0–200）。超出名额的旧推文会直接跳过，不会留到下轮补发。"
               },
               "media_only_enabled": {
                 "description": "推送内容形式",
@@ -208,19 +208,19 @@
                   "仅媒体（保留作者）",
                   "仅媒体（不含文字）"
                 ],
-                "hint": "控制入选推文如何发送。两种仅媒体模式都不发正文和译文。「不含文字」也不发作者、链接或提示，无可用媒体时不发送。QQ 合并转发设置仍生效，节点昵称和时间由客户端显示。"
+                "hint": "选择推送内容的展示样式。选「仅媒体」时不发正文和译文；选「仅媒体（不含文字）」连作者名、链接和提示也不发，没图没视频就不发。QQ 合并转发里的昵称与时间由客户端决定。"
               },
               "omit_status_url": {
                 "description": "去除推文链接",
                 "type": "bool",
                 "default": true,
-                "hint": "省略插件附加的原帖入口。正文和译文中的链接照常显示。"
+                "hint": "开启后不额外附带“原帖链接/查看原推”入口，推文正文和译文自带的链接照常保留。"
               },
               "hide_original_when_translated": {
                 "description": "有译文时隐藏原文",
                 "type": "bool",
                 "default": false,
-                "hint": "有译文时只发译文，没有译文时仍发原文。需开启 AI 翻译。"
+                "hint": "开启 AI 翻译后，有译文时只发译文，没译文时照常发原文。"
               },
               "group_id": {
                 "description": "内部稳定分组 ID",
@@ -247,18 +247,6 @@
                 "description": "启用每日定点检查",
                 "type": "bool",
                 "default": true,
-                "invisible": true
-              },
-              "send_target_interval": {
-                "description": "多目标发送间隔秒数",
-                "type": "float",
-                "default": 1.5,
-                "invisible": true
-              },
-              "send_user_interval": {
-                "description": "多订阅源发送间隔秒数",
-                "type": "float",
-                "default": 2.0,
                 "invisible": true
               },
               "_baseline_reset_token": {
@@ -290,13 +278,13 @@
                 "description": "标签或关键词",
                 "type": "list",
                 "default": [],
-                "hint": "每行一项。#开头按标签搜索，其他内容按关键词搜索。"
+                "hint": "每行填一项。以 # 开头按标签搜，其余内容直接按关键词搜。"
               },
               "push_targets": {
                 "description": "推送目标",
                 "type": "list",
                 "default": [],
-                "hint": "在目标聊天发送 /sid，复制返回的完整值，每行一个。"
+                "hint": "在目标群或私聊发一次 /sid，把返回的整串内容复制过来，每行一个。"
               },
               "interval_check_enabled": {
                 "description": "启用间隔检查",
@@ -308,25 +296,25 @@
                 "description": "每日检查时间",
                 "type": "list",
                 "default": [],
-                "hint": "每行一个时间，如 08:00。留空则不使用每日检查，需开启后台检查。"
+                "hint": "每行填一个时间，如 08:00。留空则只按检查间隔运行，需开启后台检查。"
               },
               "filter_reposts_enabled": {
                 "description": "过滤转推",
                 "type": "bool",
                 "default": true,
-                "hint": "开启「抓取与查询 → 全局转推过滤」后生效。引用推文仍保留。"
+                "hint": "开启后过滤本分组的纯转推，带评论的引用推文仍会保留。"
               },
               "filter_plain_text_enabled": {
                 "description": "过滤纯文本推文",
                 "type": "bool",
                 "default": false,
-                "hint": "控制哪些推文入选。开启后，只推送含作者上传媒体的推文，链接预览和引用推文的媒体不计。"
+                "hint": "开启后跳过纯文字推文，只推送作者自己发了图片、视频或 GIF 的推文（引用别人的图或网页卡片不算）。"
               },
               "max_tweets_per_check": {
                 "description": "分组每轮最多推送条数",
                 "type": "int",
                 "default": 20,
-                "hint": "新建分组默认 20。0 表示不限量，范围 0–200。组内统一选择最新 N 条，超额旧帖跳过。"
+                "hint": "每轮检查整个分组最多发几条，默认 20；填 0 表示不限（范围 0–200）。超出名额的旧推文会直接跳过，不会留到下轮补发。"
               },
               "media_only_enabled": {
                 "description": "推送内容形式",
@@ -337,19 +325,19 @@
                   "仅媒体（保留作者）",
                   "仅媒体（不含文字）"
                 ],
-                "hint": "控制入选推文如何发送。两种仅媒体模式都不发正文和译文。「不含文字」也不发作者、链接或提示，无可用媒体时不发送。QQ 合并转发设置仍生效，节点昵称和时间由客户端显示。"
+                "hint": "选择推送内容的展示样式。选「仅媒体」时不发正文和译文；选「仅媒体（不含文字）」连作者名、链接和提示也不发，没图没视频就不发。QQ 合并转发里的昵称与时间由客户端决定。"
               },
               "omit_status_url": {
                 "description": "去除推文链接",
                 "type": "bool",
                 "default": true,
-                "hint": "省略插件附加的原帖入口。正文和译文中的链接照常显示。"
+                "hint": "开启后不额外附带“原帖链接/查看原推”入口，推文正文和译文自带的链接照常保留。"
               },
               "hide_original_when_translated": {
                 "description": "有译文时隐藏原文",
                 "type": "bool",
                 "default": false,
-                "hint": "有译文时只发译文，没有译文时仍发原文。需开启 AI 翻译。"
+                "hint": "开启 AI 翻译后，有译文时只发译文，没译文时照常发原文。"
               },
               "group_id": {
                 "description": "内部稳定分组 ID",
@@ -376,18 +364,6 @@
                 "description": "启用每日定点检查",
                 "type": "bool",
                 "default": true,
-                "invisible": true
-              },
-              "send_target_interval": {
-                "description": "多目标发送间隔秒数",
-                "type": "float",
-                "default": 1.5,
-                "invisible": true
-              },
-              "send_user_interval": {
-                "description": "多订阅源发送间隔秒数",
-                "type": "float",
-                "default": 2.0,
                 "invisible": true
               },
               "_baseline_reset_token": {
@@ -418,13 +394,13 @@
                 "description": "Twitter List ID",
                 "type": "list",
                 "default": [],
-                "hint": "每行一个公开 List 的数字 ID，取自 x.com/i/lists/ 后面的数字。新建 List 可能暂时查不到，建议设置每次推送条数，避免刷屏。"
+                "hint": "每行填一个公开 List 的纯数字 ID（即 x.com/i/lists/ 后面的数字）。刚建好的 List 可能需要等一会儿才抓得到；建议同时限制每轮推送条数以防刷屏。"
               },
               "push_targets": {
                 "description": "推送目标",
                 "type": "list",
                 "default": [],
-                "hint": "在目标聊天发送 /sid，复制返回的完整值，每行一个。"
+                "hint": "在目标群或私聊发一次 /sid，把返回的整串内容复制过来，每行一个。"
               },
               "interval_check_enabled": {
                 "description": "启用间隔检查",
@@ -436,25 +412,25 @@
                 "description": "每日检查时间",
                 "type": "list",
                 "default": [],
-                "hint": "每行一个时间，如 08:00。留空则不使用每日检查，需开启后台检查。"
+                "hint": "每行填一个时间，如 08:00。留空则只按检查间隔运行，需开启后台检查。"
               },
               "filter_reposts_enabled": {
                 "description": "过滤转推",
                 "type": "bool",
                 "default": true,
-                "hint": "开启「抓取与查询 → 全局转推过滤」后生效。引用推文仍保留。"
+                "hint": "开启后过滤本分组的纯转推，带评论的引用推文仍会保留。"
               },
               "filter_plain_text_enabled": {
                 "description": "过滤纯文本推文",
                 "type": "bool",
                 "default": false,
-                "hint": "控制哪些推文入选。开启后，只推送含作者上传媒体的推文，链接预览和引用推文的媒体不计。"
+                "hint": "开启后跳过纯文字推文，只推送作者自己发了图片、视频或 GIF 的推文（引用别人的图或网页卡片不算）。"
               },
               "max_tweets_per_check": {
                 "description": "分组每轮最多推送条数",
                 "type": "int",
                 "default": 20,
-                "hint": "新建分组默认 20。0 表示不限量，范围 0–200。组内统一选择最新 N 条，超额旧帖跳过。"
+                "hint": "每轮检查整个分组最多发几条，默认 20；填 0 表示不限（范围 0–200）。超出名额的旧推文会直接跳过，不会留到下轮补发。"
               },
               "media_only_enabled": {
                 "description": "推送内容形式",
@@ -465,19 +441,19 @@
                   "仅媒体（保留作者）",
                   "仅媒体（不含文字）"
                 ],
-                "hint": "控制入选推文如何发送。两种仅媒体模式都不发正文和译文。「不含文字」也不发作者、链接或提示，无可用媒体时不发送。QQ 合并转发设置仍生效，节点昵称和时间由客户端显示。"
+                "hint": "选择推送内容的展示样式。选「仅媒体」时不发正文和译文；选「仅媒体（不含文字）」连作者名、链接和提示也不发，没图没视频就不发。QQ 合并转发里的昵称与时间由客户端决定。"
               },
               "omit_status_url": {
                 "description": "去除推文链接",
                 "type": "bool",
                 "default": true,
-                "hint": "省略插件附加的原帖入口。正文和译文中的链接照常显示。"
+                "hint": "开启后不额外附带“原帖链接/查看原推”入口，推文正文和译文自带的链接照常保留。"
               },
               "hide_original_when_translated": {
                 "description": "有译文时隐藏原文",
                 "type": "bool",
                 "default": false,
-                "hint": "有译文时只发译文，没有译文时仍发原文。需开启 AI 翻译。"
+                "hint": "开启 AI 翻译后，有译文时只发译文，没译文时照常发原文。"
               },
               "group_id": {
                 "description": "内部稳定分组 ID",
@@ -506,18 +482,6 @@
                 "default": true,
                 "invisible": true
               },
-              "send_target_interval": {
-                "description": "多目标发送间隔秒数",
-                "type": "float",
-                "default": 1.5,
-                "invisible": true
-              },
-              "send_user_interval": {
-                "description": "多订阅源发送间隔秒数",
-                "type": "float",
-                "default": 2.0,
-                "invisible": true
-              },
               "_baseline_reset_token": {
                 "type": "string",
                 "default": "",
@@ -532,37 +496,37 @@
         "description": "QQ 合并转发条数",
         "type": "int",
         "default": 2,
-        "hint": "仅 OneBot：达到此条数时合并转发。0 表示关闭，1 表示始终合并。范围 0–20，其他平台不受影响。"
+        "hint": "仅私人号 OneBot 生效：新推文达到这个条数时合并转发。填 0 关闭，填 1 始终合并（范围 0–20），其他平台不受影响。"
       },
       "forward_reject_plain_fallback_enabled": {
         "description": "合并转发被拒收时发送链接",
         "type": "bool",
         "default": false,
-        "hint": "仅 QQ / OneBot。被风控拒收后，改发纯文本链接。关闭则跳过并记为已读，不再自动重试。"
+        "hint": "仅 QQ / OneBot：合并转发被风控拦截时，是否改发纯文本链接。关闭（推荐）则会直接跳过这批内容，避免刷屏或加剧风控。"
       },
       "send_batch_summary_enabled": {
         "description": "发送推送统计",
         "type": "bool",
         "default": true,
-        "hint": "在推文外显示本批推送数量和附件统计，同时影响手动查询和后台推送。"
+        "hint": "推送时是否附带“本批共几条、含几个附件”这类汇总提示（同时影响手动查询和定时推送）。关闭后只发推文内容本身。"
       },
       "send_target_interval": {
         "description": "目标之间的发送间隔（秒）",
         "type": "float",
         "default": 1.5,
-        "hint": "向多个目标推送时，每个目标之间的等待时间。范围 0–60。"
+        "hint": "同一内容发给多个群或私聊时，每个目标之间的等待秒数（范围 0–60）。"
       },
       "send_user_interval": {
         "description": "订阅源之间的发送间隔（秒）",
         "type": "float",
         "default": 2.0,
-        "hint": "处理多个订阅源时的等待时间。范围 0–60，也用于标签和 List 的逐源抓取。"
+        "hint": "同时检查或发送多个订阅源之间的等待秒数（范围 0–60）。"
       },
       "manual_send_interval": {
         "description": "手动查询发送间隔（秒）",
         "type": "float",
         "default": 0.0,
-        "hint": "手动查询逐条发送时的间隔，0 表示不等待。范围 0–60，合并转发时不使用。"
+        "hint": "手动查询逐条发送时每条之间的等待秒数，0 表示不等待（范围 0–60，合并转发不用）。"
       },
       "target_blocked_users": {
         "description": "目标作者黑名单",
@@ -588,7 +552,7 @@
         "description": "发送视频 / GIF",
         "type": "bool",
         "default": false,
-        "hint": "下载并发送视频和 GIF。关闭时，仍可用「/推图 用户名 数量 视频」临时发送视频。"
+        "hint": "下载并发送视频和 GIF。关闭时，仍可用「/推图 用户名 数量 视频」临时发视频。"
       },
       "media_quality": {
         "description": "媒体画质",
@@ -599,31 +563,31 @@
           "medium",
           "low"
         ],
-        "hint": "high：高；medium：中；low：低。图片和视频共用，视频从已有画质中选择，不重新压缩。"
+        "hint": "选择图片和视频的清晰度（high 高 / medium 中 / low 低）。视频直接挑最接近的现成清晰度，不会本地重新压制。"
       },
       "max_video_duration_minutes": {
         "description": "视频时长上限（分钟）",
         "type": "float",
         "default": 8.0,
-        "hint": "范围 1–8，超出则跳过下载。无法获取时长时，仍按文件大小限制。"
+        "hint": "范围 1–8 分钟，超过就跳过下载；读不到时长时，仍按文件大小限制判断。"
       },
       "max_media_per_tweet": {
         "description": "定时推送每条推文最多媒体数",
         "type": "int",
         "default": 0,
-        "hint": "仅用于订阅推送（含手动触发订阅检查）。范围 0–12，默认 0，表示不限数量。图片和视频是否发送由各自开关决定。"
+        "hint": "仅限制订阅推送（含手动「/推文检查」）每条推文最多发几个附件。范围 0–12，0 表示不限；手动查询和历史重推不限。"
       },
       "media_timeout": {
         "description": "媒体处理超时（秒）",
         "type": "float",
         "default": 25.0,
-        "hint": "媒体解析和下载的超时时间。"
+        "hint": "单个媒体解析与下载的等待超时秒数。"
       },
       "media_max_size_mb": {
         "description": "单个媒体大小上限（MB）",
         "type": "float",
         "default": 25.0,
-        "hint": "超出则跳过下载。视频会先尝试更低画质，所有画质都超限才跳过。"
+        "hint": "超过此大小就跳过下载；视频会先尝试更低清晰度，都超限才跳过。"
       }
     }
   },
@@ -643,7 +607,7 @@
         "type": "string",
         "_special": "select_provider",
         "default": "",
-        "hint": "留空时，手动查询使用当前聊天的模型，后台推送使用第一个推送目标的默认模型。"
+        "hint": "留空时，手动查询用当前会话的模型，定时推送用第一个推送目标的默认模型。"
       },
       "translate_max_chars": {
         "description": "翻译字数上限",
@@ -658,15 +622,22 @@
         "hint": "必须保留 {text}，发送时会替换为推文正文。"
       },
       "show_original_when_translated": {
-        "description": "有译文时显示原文",
+        "description": "手动查询与链接解析：有译文时显示原文",
         "type": "bool",
         "default": true,
-        "hint": "关闭后只显示译文；没有译文时仍显示原文。开启后，各分组仍可单独隐藏原文。"
+        "hint": "关闭后只发译文，没有译文时仍发原文。订阅推送由各分组单独设置。"
       }
     }
   },
   "_legacy_grouped_config_migrated": {
     "description": "Legacy grouped config migration completed",
+    "type": "bool",
+    "default": false,
+    "invisible": true,
+    "hint": "Internal migration marker. Do not edit manually."
+  },
+  "_group_content_policy_migrated": {
+    "description": "Subscription content policy migration completed",
     "type": "bool",
     "default": false,
     "invisible": true,

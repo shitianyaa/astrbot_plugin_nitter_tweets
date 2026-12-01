@@ -38,14 +38,14 @@ def test_resolve_show_original_defaults_true():
     )
 
 
-def test_resolve_hide_combines_global_and_group():
-    # Global show → only group can hide
-    assert resolve_hide_original_when_translated(_Cfg(), group_hide=False) is False
-    assert resolve_hide_original_when_translated(_Cfg(), group_hide=True) is True
-    # Global hide forces hide even if group says show
-    cfg = _Cfg({"show_original_when_translated": False})
-    assert resolve_hide_original_when_translated(cfg, group_hide=False) is True
-    assert resolve_hide_original_when_translated(cfg, group_hide=True) is True
+def test_resolve_hide_uses_manual_policy():
+    assert resolve_hide_original_when_translated(_Cfg()) is False
+    assert (
+        resolve_hide_original_when_translated(
+            _Cfg({"show_original_when_translated": False})
+        )
+        is True
+    )
 
 
 def test_resolve_manual_send_interval_clamp():
