@@ -214,7 +214,7 @@
                 "description": "去除推文链接",
                 "type": "bool",
                 "default": true,
-                "hint": "不附带推文链接，并去掉正文和译文中的网址。Telegram 作者头部仍可能链接到原帖。"
+                "hint": "省略插件附加的原帖入口。正文和译文中的链接照常显示。"
               },
               "hide_original_when_translated": {
                 "description": "有译文时隐藏原文",
@@ -343,7 +343,7 @@
                 "description": "去除推文链接",
                 "type": "bool",
                 "default": true,
-                "hint": "不附带推文链接，并去掉正文和译文中的网址。Telegram 作者头部仍可能链接到原帖。"
+                "hint": "省略插件附加的原帖入口。正文和译文中的链接照常显示。"
               },
               "hide_original_when_translated": {
                 "description": "有译文时隐藏原文",
@@ -471,7 +471,7 @@
                 "description": "去除推文链接",
                 "type": "bool",
                 "default": true,
-                "hint": "不附带推文链接，并去掉正文和译文中的网址。Telegram 作者头部仍可能链接到原帖。"
+                "hint": "省略插件附加的原帖入口。正文和译文中的链接照常显示。"
               },
               "hide_original_when_translated": {
                 "description": "有译文时隐藏原文",

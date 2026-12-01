@@ -62,6 +62,22 @@ def test_list_rss_url_with_cursor():
     assert "/i/lists/123/rss" in url
 
 
+def test_list_rss_restores_mirror_links_and_keeps_full_external_urls():
+    instance = "http://nitter:8080"
+    client = _client_with_instance(instance)
+    body = (
+        '<p>Learn more at <a href="https://www.example.org/project/details">'
+        "example.org/project/details</a>.</p><br>"
+        f'<a href="{instance}/other/status/20#m">{instance}/other/status/…</a>'
+    )
+
+    tweets, _, _, _ = client._parse_rss(_rss_xml([("nasa", "10", body)]), instance, 0)
+
+    assert tweets[0].text == (
+        "Learn more at https://www.example.org/project/details.\nhttps://x.com/other/status/20"
+    )
+
+
 def test_fetch_list_for_scheduler_initial_scan(monkeypatch):
     """Initial scan (no watermark) fetches first page and seeds."""
     client = _client_with_instance()

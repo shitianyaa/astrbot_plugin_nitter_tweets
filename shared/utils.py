@@ -206,13 +206,15 @@ URL_LIKE_RE = re.compile(
     r"|(?:localhost|(?:\d{1,3}\.){3}\d{1,3}|(?:[a-z0-9-]+\.)+[a-z]{2,})(?::\d+)?(?:/[^\s<>()]*)?"
     r")"
 )
+_LINK_START = r"(?<![\w@./?=&%:-])"
+_LINK_END = r"(?![\w/%-]|\.\w)"
+_PIPED_PREFIX = rf"{_LINK_START}(?:https?://)?(?:www\.)?piped\.video/"
+_YOUTUBE_VIDEO_ID = r"([A-Za-z0-9_-]{11})"
 PIPED_WATCH_RE = re.compile(
-    r"(?i)\b(?:https?://)?(?:www\.)?piped\.video/watch\?v=([A-Za-z0-9_-]+)"
-    r"(?:[^\s<>()]*)?"
+    rf"{_PIPED_PREFIX}watch\?v={_YOUTUBE_VIDEO_ID}{_LINK_END}&?", re.IGNORECASE
 )
 PIPED_SHORT_RE = re.compile(
-    r"(?i)\b(?:https?://)?(?:www\.)?piped\.video/([A-Za-z0-9_-]+)"
-    r"(?:[^\s<>()]*)?"
+    rf"{_PIPED_PREFIX}{_YOUTUBE_VIDEO_ID}{_LINK_END}", re.IGNORECASE
 )
 _DEFAULT_NITTER_HOST_PAT = (
     r"(?:"
@@ -264,8 +266,29 @@ def clamp_float(value, minimum: float, maximum: float) -> float:
     return max(minimum, min(maximum, number))
 
 
+_HTTP_TEXT_ANCHOR_RE = re.compile(
+    r"""<a\b[^<>]*?\shref\s*=\s*(?:"(https?://[^"<>\s]+)"|'(https?://[^'<>\s]+)')[^<>]*>([^<>]*)</a\s*>""",
+    re.IGNORECASE,
+)
+
+
 def clean_text(raw: str) -> str:
-    text = re.sub(r"(?i)<br\s*/?>", "\n", raw)
+    def expand_url_label(match: re.Match[str]) -> str:
+        raw_url = match[1] or match[2]
+        url = html.unescape(raw_url)
+        display_url = re.sub(r"(?i)^https?://(?:www[0-9]?\.)?", "", url)
+        label = html.unescape(match[3]).strip()
+        if label in (url, display_url):
+            return raw_url
+        if label.endswith("…"):
+            prefix = label[:-1]
+            if prefix and (url.startswith(prefix) or display_url.startswith(prefix)):
+                return raw_url
+        return match[0]
+
+    # Nitter can shorten the display label while retaining the full URL in href.
+    text = _HTTP_TEXT_ANCHOR_RE.sub(expand_url_label, raw or "")
+    text = re.sub(r"(?i)<br\s*/?>", "\n", text)
     text = re.sub(r"(?s)<[^>]+>", "", text)
     text = html.unescape(text)
     text = re.sub(r"[ \t]+\n", "\n", text)
@@ -273,9 +296,49 @@ def clean_text(raw: str) -> str:
     return text.strip()
 
 
+def _restore_piped_links(text: str) -> str:
+    def restore_watch(match: re.Match[str]) -> str:
+        separator = "?" if match[0].endswith("&") else ""
+        return f"https://youtu.be/{match[1]}{separator}"
+
+    text = PIPED_WATCH_RE.sub(restore_watch, text)
+    return PIPED_SHORT_RE.sub(r"https://youtu.be/\1", text)
+
+
+def restore_nitter_links(text: str, instance: str) -> str:
+    """Restore known mirror links in text from an HTTP(S) Nitter instance."""
+    # Senders also use source labels such as `status-link` and `FxTwitter`.
+    instance = instance.strip()
+    if not instance.lower().startswith(("http://", "https://")):
+        return text
+    try:
+        host = (urlparse(instance).hostname or "").rstrip(".")
+    except ValueError:
+        return text
+    if not host:
+        return text
+
+    if ":" in host:
+        host = f"[{host}]"
+    mirror_hosts = "|".join(re.escape(name) for name in {host, "nitter.net"})
+    mirror_link = re.compile(
+        rf"{_LINK_START}(?:https?://)?(?:{mirror_hosts})\.?(?::[0-9]+)?/"
+        r"(?:([a-z0-9_]{1,15})/status(?:es)?/([0-9]+)(?:#m(?!\w))?"
+        rf"|t\.co/([a-z0-9]+)){_LINK_END}",
+        re.IGNORECASE,
+    )
+
+    def restore_mirror(match: re.Match[str]) -> str:
+        username, status_id, short_code = match.groups()
+        if short_code:
+            return f"https://t.co/{short_code}"
+        return f"https://x.com/{username}/status/{status_id}"
+
+    return _restore_piped_links(mirror_link.sub(restore_mirror, text))
+
+
 def normalize_external_links(text: str) -> str:
-    text = PIPED_WATCH_RE.sub(r"https://youtu.be/\1", text or "")
-    text = PIPED_SHORT_RE.sub(r"https://youtu.be/\1", text)
+    text = _restore_piped_links(text or "")
     text = NITTER_STATUS_URL_RE.sub(r"https://x.com/\1/status/\2", text)
 
     custom_hosts = [
