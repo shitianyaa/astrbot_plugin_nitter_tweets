@@ -1,7 +1,7 @@
 # 推文订阅
 
 <p align="center">
-  <a href="https://github.com/shitianyaa/astrbot_plugin_nitter_tweets/releases"><img alt="Version" src="https://img.shields.io/badge/version-2.2.1-blue?style=for-the-badge" /></a>
+  <a href="https://github.com/shitianyaa/astrbot_plugin_nitter_tweets/releases"><img alt="Version" src="https://img.shields.io/badge/version-2.3.0-blue?style=for-the-badge" /></a>
   <a href="https://github.com/shitianyaa/astrbot_plugin_nitter_tweets/blob/main/LICENSE"><img alt="License" src="https://img.shields.io/badge/license-AGPL--3.0-blue?style=for-the-badge" /></a>
   <a href="https://github.com/Soulter/AstrBot"><img alt="AstrBot" src="https://img.shields.io/badge/AstrBot-plugin-00A86B?style=for-the-badge" /></a>
   <img alt="Python" src="https://img.shields.io/badge/Python-3.12+-3776AB?style=for-the-badge&logo=python&logoColor=white" />
@@ -275,15 +275,21 @@ List 通过配置文件或 WebUI 添加 ID，暂无导入命令。
 - **禁止闭源与盗用**：严禁任何未保留原作者版权的二次分发、闭源倒卖或二次封装为商业闭源软件的行为；
 - **第三方资产独立授权**：`pages/dashboard/fonts/` 下内置的字体属于独立聚合分发资产，分别遵循其各自独立许可证（MiSans 字体遵循小米官方许可；JetBrains Mono 字体遵循 SIL Open Font License 1.1），详见各字体目录下的许可文本。
 
-## 2.2 升级行为
+## 2.3.0 升级行为
 
-2.2.1 起，配置使用「抓取与查询」「后台检查」「订阅与发送」「媒体与附件」「AI 翻译」五个分组，旧版顶层兼容字段会在宿主加载时清理。尚未完成分组迁移的旧配置需先通过旧版插件完成迁移。
+配置使用「抓取与查询」「后台检查」「订阅与发送」「媒体与附件」「AI 翻译」五个分组，旧版顶层兼容字段会在宿主加载时清理。尚未完成分组迁移的旧配置需先通过旧版插件完成迁移。
+
+恢复暂停或重新开启后台推送时，各订阅源先记录当前基线，跳过积压。数据库升级到 SQLite schema v11，保留现有订阅和推送历史。回退旧版插件时需恢复升级前的配置和 `nitter_tweets.db`。
+
+新建分组每轮默认最多推送 20 条，现有分组沿用原值。订阅推送的每条媒体上限默认 `0`，表示不限数量。已有正数沿用，已有 `0` 按不限数量处理。
+
+## 2.2 升级行为
 
 分组重新启用后的首次成功检查只记录当前基线，随后检查推送新帖。旧 seen 和推送历史继续保留。已产生积压的分组可再次停用、启用以重建基线。
 
 数据库随升级自动迁移，回退旧版插件需同时恢复升级前的配置和 `nitter_tweets.db`。旧版本中已发送但尚未同步到其他订阅源的中断副本，升级后可能再推送一次。
 
-`max_tweets_per_check` 沿用旧数值，改为整个分组每轮合计上限。同组重叠订阅的相同推文只占一个名额并发送一次，各订阅源统一按推文 ID 从新到旧选择，超额旧帖跳过。新建分组默认 20，现有分组沿用原值。0 表示不限量，范围 0–200。Pages 分组编辑器可以维护该上限。
+`max_tweets_per_check` 沿用旧数值，改为整个分组每轮合计上限。同组重叠订阅的相同推文只占一个名额并发送一次，各订阅源统一按推文 ID 从新到旧选择，超额旧帖跳过。0 表示不限量，范围 0–200。Pages 分组编辑器可以维护该上限。
 
 Nitter 重试内置为 2 轮、间隔 5 秒，HTML 请求间隔内置为 3 秒，Base64 单文件上限内置为 8 MB。翻译最少 8 字，中文占比阈值为 0.2。旧自定义参数升级后采用这些数值。请求超时、翻页预算、媒体大小和时长仍可配置。
 

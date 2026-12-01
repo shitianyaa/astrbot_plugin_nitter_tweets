@@ -101,7 +101,7 @@ Dashboard 实例能力诊断一次检查统一 `instances` 的用户 RSS、用�
   - `false`（默认）：风控拒收时不发送纯文本降级消息，直接略过违规推文，并将相关推文 ID 记入 `delivered_status_ids` 写入 SQLite `seen` 推进水位，避免敏感链接刷屏，同时彻底防止下一轮重复拉取重试；
   - `true`：保留原有行为，合并转发被拒收后向群内发送一条包含推文文字与直链的纯文本降级消息。
 
-`watch_users` 和 `push_targets` 在 `push.tweet_groups` 的各订阅分组中填写。2.2.1 起，schema 移除旧版顶层兼容字段；尚未完成分组迁移的旧配置需先通过旧版插件完成迁移。
+`watch_users` 和 `push_targets` 在 `push.tweet_groups` 的各订阅分组中填写。2.3.0 起，schema 移除旧版顶层兼容字段；尚未完成分组迁移的旧配置需先通过旧版插件完成迁移。
 
 后台**博主**检查固定扫描 RSS 首屏约 20 条；首屏未命中上次最多 20 个扫描基准 ID 时按 `Min-Id` 翻页查找基准，按推文 ID 与 seen 做差集收集候选。发送前按整组额度选取最新的不重复推文，超额旧帖标记为已处理；额度为 `0` 时不限制条数。旧配置中的 `scheduled_fetch_limit` 会在迁移时清理，不再作为运行参数。
 
@@ -131,7 +131,7 @@ Base64 单文件上限固定为 8 MB，同时约束图片和视频。旧配置�
 ## 兼容规则
 
 - `config_get()` 优先读取分组对象里的值，再 fallback 到扁平字段。
-- AstrBot 加载配置时会清理 schema 未声明的字段，2.2.1 起使用五个分组对象中的配置，旧顶层副本会被清理。
+- AstrBot 加载配置时会清理 schema 未声明的字段，2.3.0 起使用五个分组对象中的配置，旧顶层副本会被清理。
 - `_...migrated` 是启动迁移和缓存清理使用的隐藏状态标记，在 schema 中保留以记录完成状态。
 - `migrate_legacy_grouped_config()` 和 `migrate_default_group_config()` 继续处理直接传入的旧格式对象；宿主升级前尚未迁移的扁平配置需要先通过旧版插件迁移。已有 `tweet_groups[].group_id` 保留，缺失时补齐。
 - `__template_key` 必须保留，供 AstrBot `template_list` 使用。
