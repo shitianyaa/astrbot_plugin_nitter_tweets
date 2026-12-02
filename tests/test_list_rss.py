@@ -62,6 +62,22 @@ def test_list_rss_url_with_cursor():
     assert "/i/lists/123/rss" in url
 
 
+def test_list_rss_restores_mirror_links_and_keeps_full_external_urls():
+    instance = "http://nitter:8080"
+    client = _client_with_instance(instance)
+    body = (
+        '<p>Learn more at <a href="https://www.example.org/project/details">'
+        "example.org/project/details</a>.</p><br>"
+        f'<a href="{instance}/other/status/20#m">{instance}/other/status/…</a>'
+    )
+
+    tweets, _, _, _ = client._parse_rss(_rss_xml([("nasa", "10", body)]), instance, 0)
+
+    assert tweets[0].text == (
+        "Learn more at https://www.example.org/project/details.\nhttps://x.com/other/status/20"
+    )
+
+
 def test_fetch_list_for_scheduler_initial_scan(monkeypatch):
     """Initial scan (no watermark) fetches first page and seeds."""
     client = _client_with_instance()
@@ -107,7 +123,7 @@ def _mock_list_rss(monkeypatch, pages):
 
 @pytest.mark.parametrize("global_enabled", [False, True])
 @pytest.mark.parametrize("group_enabled", [False, True])
-def test_list_rss_applies_both_repost_switches(
+def test_list_rss_applies_group_repost_switch(
     monkeypatch, global_enabled, group_enabled
 ):
     from scheduler.runner_fetch import SchedulerFetchMixin
@@ -145,7 +161,7 @@ def test_list_rss_applies_both_repost_switches(
             filter_reposts=runner._effective_filter_reposts(group),
         )
     )
-    applies = global_enabled and group_enabled
+    applies = group_enabled
     expected = (
         ["104", "102", "101", "100"] if applies else ["104", "103", "102", "101", "100"]
     )

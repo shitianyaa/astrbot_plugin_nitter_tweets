@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 
 try:
-    from ..config import config_get, fetch_proxy_url, parse_config_bool
+    from ..config import config_get, fetch_proxy_url
     from ..media_support.client import NitterClient
     from ..media_support.fxtwitter_client import FxTwitterClient
     from ..shared import (
@@ -22,7 +22,7 @@ try:
     from .config import ScheduleGroup
     from .models import SchedulerTaskError, SourceStatus, UserFetchResult
 except ImportError:
-    from config import config_get, fetch_proxy_url, parse_config_bool
+    from config import config_get, fetch_proxy_url
     from media_support.client import NitterClient
     from media_support.fxtwitter_client import FxTwitterClient
     from scheduler.config import ScheduleGroup
@@ -684,11 +684,7 @@ class SchedulerFetchMixin:
         )
 
     def _effective_filter_reposts(self, group: ScheduleGroup) -> bool:
-        global_enabled = parse_config_bool(
-            config_get(self.config, "filter_reposts_enabled", True),
-            True,
-        )
-        return global_enabled and bool(getattr(group, "filter_reposts_enabled", True))
+        return bool(getattr(group, "filter_reposts_enabled", True))
 
     async def _fetch_user_html_after_rss(
         self,

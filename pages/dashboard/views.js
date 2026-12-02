@@ -10,13 +10,15 @@ function renderRailStatus() {
   const p = state.overview; if (!p) return;
   const s = p.scheduler || {}; const c = p.counts || {};
   const inv = c.invalid_push_targets || 0;
-  const running = !!s.running && !!s.schedule_enabled;
+  const running = !!s.running && !!s.schedule_enabled && s.push_control !== null && !s.push_control?.paused;
   const el = els.railSchedulerStatus;
   if (!el) return;
   const cls = inv > 0 ? "danger" : running ? "ok" : "warn";
   const text = inv > 0
     ? `${inv} 个失效目标`
-    : running ? "运行中" : (s.running ? "调度已停用" : "调度器未启动");
+    : s.push_control?.paused ? "推送已暂停"
+      : s.push_control === null ? "推送状态暂不可用"
+      : running ? "运行中" : (s.running ? "调度已停用" : "调度器未启动");
   el.className = `badge-env ${cls}`;
   el.replaceChildren(h("span", { class: "dot-live" }), h("span", { text }));
   // 三个旧 pill 的语义合并进徽标 title，悬停即可看到细分状态
@@ -104,7 +106,10 @@ function renderOverview() {
     : null;
 
   // ---- 2. Hero 卡：定时推送服务管道 ----
-  const running = !!s.running && !!s.schedule_enabled;
+  const control = s.push_control;
+  const running = !!s.running && !!s.schedule_enabled && control !== null && !control?.paused;
+  const active = control?.active;
+  const phaseLabels = { fetch: "抓取订阅", prepare: "准备内容", send: "发送", stopping: "停止收尾" };
   const lastCheck = s.last_check_at ? relativeTime(s.last_check_at) : "暂无记录";
   const targets = collectPushTargets();
   const targetCount = targets.length;
@@ -115,23 +120,29 @@ function renderOverview() {
     ? targets.map(t => replayTargetShortLabel(t)).join("\n")
     : "暂无生效的推送目标";
   const primaryInstance = inst.length ? redactInstanceLabel(inst[0]) : "未配置";
-  const filterOn = cfg.filter_reposts_enabled !== false;
   const hero = h("section", { class: "hero-card" }, [
     h("div", { class: "hero-main" }, [
       h("div", { class: "hero-title-row" }, [
         h("h2", { text: "定时推送服务管道" }),
         h("span", {
           class: `badge-status ${running ? "ready" : "warn"}`,
-          text: running ? "正常运行中" : (s.running ? "调度已停用" : "调度器未启动"),
+          text: control === null ? "推送状态暂不可用" : control?.paused ? "推送已暂停"
+            : running ? "正常运行中" : (s.running ? "调度已停用" : "调度器未启动"),
         }),
         h("span", { class: "branch-tag", text: `${cfg.check_interval_minutes || 0} 分钟轮询检查` }),
       ]),
       h("div", {
         class: "hero-desc",
-        text: running
+        text: control === null ? "暂时无法读取推送控制状态。" : running
           ? `定时调度引擎运行正常。活跃分组已挂载 ${c.watch_users || 0} 位博主、${c.watch_queries || 0} 个搜索源与 ${c.watch_lists || 0} 个 List，通过 Nitter 实例抓取并分发。`
-          : "调度引擎当前未在运行定时检查，请检查插件配置中的调度开关与分组启用状态。",
+          : control?.paused ? "全局暂停已生效。" : "调度引擎当前未在运行定时检查，请检查插件配置中的调度开关与分组启用状态。",
       }),
+      active ? h("div", { class: "hero-desc", text: [
+        state.groups.find(g => g.group_id === active.group_id)?.name || active.group_id,
+        phaseLabels[active.stage] || active.stage,
+        active.total ? active.current + "/" + active.total : "",
+        active.submitted ? `已提交 ${active.submitted} 次平台请求` : "",
+      ].filter(Boolean).join(" · ") }) : null,
       h("div", { class: "hero-meta-grid" }, [
         h("div", { class: "meta-item" }, [
           h("span", { class: "meta-label", text: "上次检查时间" }),
@@ -145,13 +156,17 @@ function renderOverview() {
           h("span", { class: "meta-label", text: "主力解析节点" }),
           h("span", { class: "meta-value", text: primaryInstance, title: "路径片段已在界面脱敏" }),
         ]),
-        h("div", { class: "meta-item" }, [
-          h("span", { class: "meta-label", text: "全局转推过滤" }),
-          h("span", { class: "meta-value", text: filterOn ? "已开启（跳过纯转推）" : "已关闭" }),
-        ]),
       ]),
     ]),
     h("div", { class: "hero-actions" }, [
+      control && !control.paused ? h("button", {
+        class: "btn", type: "button", text: "暂停全部推送",
+        onClick: e => changePushPause("", true, e.currentTarget),
+      }) : null,
+      control && (control.paused || Object.values(control.groups || {}).some(g => g.group_paused)) ? h("button", {
+        class: "btn", type: "button", text: "解除全部暂停",
+        onClick: e => changePushPause("", false, e.currentTarget),
+      }) : null,
       h("button", { class: "btn btn-primary", type: "button", text: "查看最新推文", onClick: () => switchView("history") }),
       h("button", { class: "btn", type: "button", text: "探测节点延迟", onClick: () => switchView("mirror") }),
     ]),
@@ -329,6 +344,7 @@ const HISTORY_STATUS_OPTIONS = [
   { value: "success", text: "已送达" },
   { value: "partial_failed", text: "部分失败" },
   { value: "failed", text: "发送失败" },
+  { value: "uncertain", text: "投递待核实" },
 ];
 
 function upgradeHistorySelects() {
@@ -375,6 +391,10 @@ function historySourceLabel(source, includeCode = false) {
   return label ? (includeCode ? `${label} (${source})` : label) : (source || "-");
 }
 
+function historyDeliveryLabel(status) {
+  return { success: "已送达", partial_failed: "部分失败", failed: "发送失败", uncertain: "投递待核实" }[status] || "发送失败";
+}
+
 function renderHistory() {
   const root = els.historyView; if (!root) return;
   const data = state.history;
@@ -413,8 +433,8 @@ function renderHistory() {
    dataset.recordId 供 syncHistoryCheckboxes 原位同步，不重建行。 */
 function historyRow(r, sequence) {
   const st = r.delivery_status;
-  const stLabel = st === "success" ? "已送达" : st === "partial_failed" ? "部分失败" : "发送失败";
-  const glyphClass = st === "success" ? "ready" : st === "partial_failed" ? "warn" : "error";
+  const stLabel = historyDeliveryLabel(st);
+  const glyphClass = st === "success" ? "ready" : st === "failed" ? "error" : "warn";
   const hasMedia = !!r.has_media;
   const title = (r.text_preview || "").trim() || (hasMedia ? "（该推文为纯图片/视频附件）" : "（无文字内容）");
 
@@ -504,7 +524,7 @@ function openHistoryDetail(recordId) {
         h("span", { class: "badge", text: r.group_name || r.group_id || "-" }),
         h("span", {
           class: `badge ${r.delivery_status === "success" ? "badge-ok" : r.delivery_status === "partial_failed" ? "badge-warn" : "badge-danger"}`,
-          text: r.delivery_status === "success" ? "已送达" : r.delivery_status === "partial_failed" ? "部分失败" : "发送失败",
+          text: historyDeliveryLabel(r.delivery_status),
         }),
         hasMedia ? h("span", { class: "badge", text: "含媒体" }) : null,
       ]),
@@ -573,6 +593,7 @@ function openHistoryDetail(recordId) {
       renderErrorTerminal(r.delivery_error, {
         title: `delivery_trace_#${r.id}.log`,
         status: r.delivery_status === "partial_failed" ? "PARTIAL" : "FAILED",
+        uncertain: r.delivery_status === "uncertain",
       }),
     ]) : null,
   ]);

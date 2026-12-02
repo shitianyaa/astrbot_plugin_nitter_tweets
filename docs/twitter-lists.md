@@ -89,7 +89,7 @@ tweet_groups:
       - "2081623084780671084"
     push_targets:
       - "aiocqhttp:GroupMessage:123456"
-    filter_reposts_enabled: true  # 分组子开关，默认开启
+    filter_reposts_enabled: true  # 分组开关，默认开启
     max_tweets_per_check: 10  # 强烈建议设置
 ```
 
@@ -118,7 +118,7 @@ basic:
 
 ### `filter_reposts_enabled`
 
-在 **抓取与查询 → 全局转推过滤** 与当前分组 **推送规则 → 过滤转推** 中分别设置。默认两个开关都开启。List RSS 和 HTML 都在两个开关同时开启时过滤转推，任一关闭时保留转推。原创、回复和带评论的引用推文照常进入后续推送筛选。Dashboard 分组卡片显示组合后的开关状态。
+在当前分组 **推送规则 → 过滤转推** 中设置，默认开启。List RSS 和 HTML 都使用该开关。原创、回复和带评论的引用推文照常进入后续推送筛选。Dashboard 分组卡片显示该分组的开关状态。
 
 ```yaml
 filter_reposts_enabled: true
@@ -176,7 +176,7 @@ daily_check_times:
   ↓
 List RSS 分页耗尽或 HTML 回退达到 html_max_pages 仍未命中旧水位时按 max_tweets_per_check 处理：0 不推送并自动重建，正数按上限推送后自动重建；无有效 ID、发送准备失败或写入失败时保留旧水位，发送调用失败则跳过当前批次并推进 seen
   ↓
-按全局与分组双层开关过滤转发
+按分组开关过滤转发
   ↓
 过滤纯文本（如果分组启用）
   ↓
@@ -221,12 +221,7 @@ List 成员的增删改会有缓存延迟，Nitter 通常需要 5-10 分钟才�
 
 ## 转发过滤行为
 
-List 订阅使用全局与分组双层开关：
-
-- 全局 `basic.filter_reposts_enabled: true` 且分组 `filter_reposts_enabled: true`：过滤转发
-- 任一开关为 `false`：保留转发
-
-两个开关默认都开启；旧 List 分组缺少子开关时按开启处理。全局关闭时，分组不能单独强制开启过滤。
+List 订阅使用分组 `filter_reposts_enabled` 开关，默认开启。关闭后保留转发。
 
 这与博主订阅行为一致，便于统一管理。
 
@@ -277,7 +272,7 @@ Dashboard 的“镜像测试”会一次测试用户 RSS、用户 HTML、搜索�
 | 配置字段 | `watch_queries` | `watch_lists` |
 | 内容来源 | 全平台公开推文 | List 成员的推文 |
 | 首次订阅 | 记录基线，不推历史 | 记录基线，不推历史 |
-| 转发过滤 | 全局总开关 + 分组子开关 | 全局总开关 + 分组子开关 |
+| 转发过滤 | 分组开关 | 分组开关 |
 | 抓取实例 | `instances` | `instances` |
 
 ## 最佳实践
@@ -391,8 +386,10 @@ tweet_groups:
 - [Nitter 项目](https://github.com/zedeus/nitter)
 - [插件仓库](https://github.com/shitianyaa/astrbot_plugin_nitter_tweets)
 
-## 2.2 升级行为
+## 2.3.0 与 2.2 升级行为
 
-List 分组每次重新启用后先记录当前基线，跳过停用期间的积压和媒体下载。`max_tweets_per_check` 沿用旧数值，改为组内所有 List 每轮合计上限，统一选取最新推文。超额旧帖跳过。
+2.3.0 起，List 分组与其余分组共用全局推送暂停/恢复以及超时待核实记录；配置和数据库升级细则见 [2.3.0 升级行为](../README.md#230-升级行为)。
 
-技术参数的内置值及 Pages 缓存清理说明见 [2.2 升级行为](../README.md#22-升级行为)。
+List 分组每次重新启用后先记录当前基线，跳过停用期间的积压和媒体下载。`max_tweets_per_check` 沿用旧数值（新建分组默认 20），作为组内所有 List 每轮合计上限，统一选取最新推文，超额旧帖跳过。
+
+2.2 版本的内置参数及 Pages 缓存清理说明见 [2.2 升级行为](../README.md#22-升级行为)。

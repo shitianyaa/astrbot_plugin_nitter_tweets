@@ -146,7 +146,6 @@ class ListSchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
                     "watch_lists": ["12345"],
                     "push_targets": ["telegram:FriendMessage:1"],
                     "enabled": True,
-                    "send_user_interval": 0,
                 }
             ],
             "send_target_interval": 0,
@@ -373,7 +372,7 @@ class ListSchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(watermarks[key], ["101", "100"])
         self.assertIn("101", await scheduler.storage.get_seen_ids("lists1", key))
         self.assertEqual(sender.sent, [])
-        self.assertIn("基准重建:", result.format_structured_task_log())
+        self.assertIn("扫描未完整，自动重建基准:", result.format_structured_task_log())
         self.assertIn("旧积压可能被跳过", result.format_message())
 
         next_result = await scheduler.run_check(
@@ -645,8 +644,8 @@ class ListSchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
             "put_scan_baseline",
             side_effect=RuntimeError("write failed"),
         ):
-            with self.assertRaisesRegex(RuntimeError, "write failed"):
-                await scheduler.run_check(group_name="lists1")
+            failed = await scheduler.run_check(group_name="lists1")
+        self.assertIn("list:12345", failed.baseline_rebuild_failed_users)
         self.assertEqual(
             await scheduler.storage.get_pending_baselines("lists1"), {"list:12345"}
         )

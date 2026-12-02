@@ -8,9 +8,16 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from delivery.onebot import OneBotDeliveryAdapter
 from delivery.outcomes import SendAttempt, SendOutcome
 from delivery.sender import TweetSender
 from rendering.tweets import TweetMessageRenderer
+from shared.push_control import (
+    PushStopped,
+    platform_checkpoint,
+    platform_chunk_completed,
+    platform_tweet_ids,
+)
 from shared.utils import TweetItem, TweetMedia
 
 
@@ -46,6 +53,82 @@ def _event_sender(monkeypatch) -> TweetSender:
     sender._is_uncertain_delivery_error = MagicMock(return_value=False)
     sender._event_target = MagicMock(return_value="g:1")
     return sender
+
+
+@pytest.mark.asyncio
+async def test_onebot_singular_forward_signature_counts_one_submission():
+    calls = []
+    nodes = [{"type": "node"}]
+
+    async def call_action(action, *, group_id, message):
+        calls.append((action, group_id, message))
+
+    checkpoint = MagicMock()
+    token = platform_checkpoint.set(checkpoint)
+    try:
+        await OneBotDeliveryAdapter.call_forward_action(
+            call_action, "send_group_forward_msg", {"group_id": 123}, nodes
+        )
+    finally:
+        platform_checkpoint.reset(token)
+
+    assert calls == [("send_group_forward_msg", 123, nodes)]
+    assert [call.kwargs for call in checkpoint.call_args_list] == [
+        {"submission": False},
+        {"submission": True},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_onebot_forward_type_error_inside_adapter_counts_both_attempts():
+    calls = []
+    nodes = [{"type": "node"}]
+
+    async def call_action(action, **params):
+        calls.append(params)
+        if "messages" in params:
+            raise TypeError("this wrapper requires message")
+
+    checkpoint = MagicMock()
+    token = platform_checkpoint.set(checkpoint)
+    try:
+        await OneBotDeliveryAdapter.call_forward_action(
+            call_action, "send_group_forward_msg", {"group_id": 123}, nodes
+        )
+    finally:
+        platform_checkpoint.reset(token)
+
+    assert calls == [
+        {"group_id": 123, "messages": nodes},
+        {"group_id": 123, "message": nodes},
+    ]
+    assert [call.kwargs["submission"] for call in checkpoint.call_args_list] == [
+        False,
+        True,
+        False,
+        True,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_onebot_forward_does_not_count_an_incompatible_runtime_retry():
+    async def call_action(action, *, group_id, messages):
+        raise TypeError("adapter failure")
+
+    checkpoint = MagicMock()
+    token = platform_checkpoint.set(checkpoint)
+    try:
+        with pytest.raises(TypeError, match="adapter failure"):
+            await OneBotDeliveryAdapter.call_forward_action(
+                call_action, "send_group_forward_msg", {"group_id": 123}, []
+            )
+    finally:
+        platform_checkpoint.reset(token)
+
+    assert [call.kwargs["submission"] for call in checkpoint.call_args_list] == [
+        False,
+        True,
+    ]
 
 
 def test_is_forward_payload_rejected_error_retcode_1200(monkeypatch):
@@ -596,6 +679,93 @@ async def test_umo_forward_remainder_only_after_partial_split():
     assert len(direct_payloads) == 1
     assert [t.link for t in direct_payloads[0]] == [t.link for t in tweets[2:]]
     assert outcome.delivery_status == "partial_failed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("merged", [False, True])
+async def test_recursive_forward_preserves_left_receipt_when_right_stops(merged):
+    sender = TweetSender.__new__(TweetSender)
+    sender.FORWARD_SPLIT_MIN_TWEETS = 1
+    sender.renderer = MagicMock()
+    sender.renderer.build_nodes_for_uin.return_value = "nodes"
+    sender.renderer.build_merged_nodes_for_uin.return_value = "nodes"
+    sender.send_video_attachments = False
+    first, second = _tweets(2)
+    rejected = SendAttempt(
+        success=False,
+        retryable=True,
+        error="ActionFailed: retcode=1200 发送转发消息（res_id：x 失败",
+    )
+    sender._send_context_message = AsyncMock(
+        side_effect=[rejected, SendAttempt(success=True), PushStopped("push_paused")]
+    )
+    observed = []
+    token = platform_chunk_completed.set(observed.append)
+    ids_token = platform_tweet_ids.set((first.status_id, second.status_id))
+    try:
+        with pytest.raises(PushStopped):
+            if merged:
+                await sender._send_merged_forward_chunk_to_umo(
+                    MagicMock(),
+                    "aiocqhttp:GroupMessage:1",
+                    [("u", "", [first, second])],
+                    "",
+                )
+            else:
+                await sender._send_forward_chunk_to_umo(
+                    MagicMock(), "aiocqhttp:GroupMessage:1", "u", "", [first, second]
+                )
+    finally:
+        platform_tweet_ids.reset(ids_token)
+        platform_chunk_completed.reset(token)
+    assert len(observed) == 1
+    assert observed[0].status_ids == (first.status_id,)
+    assert observed[0].tweets == ((first.status_id, "success", "", True),)
+
+
+@pytest.mark.asyncio
+async def test_merged_replay_stops_when_recursive_chunk_is_uncertain():
+    sender = TweetSender({})
+    sender.FORWARD_TWEET_CHUNK_SIZE = 2
+    sender.FORWARD_SPLIT_MIN_TWEETS = 1
+    sender.renderer = MagicMock()
+    sender.renderer.build_merged_nodes_for_uin.return_value = "nodes"
+    sender._send_context_message = AsyncMock(
+        side_effect=[
+            SendAttempt(
+                success=False,
+                retryable=True,
+                rejected=True,
+                error="ActionFailed: retcode=1200 res_id failed",
+            ),
+            SendAttempt(success=True),
+            SendAttempt(success=False, uncertain=True, error="timeout"),
+        ]
+    )
+    tweets = _tweets(4)
+    observed = []
+    token = platform_chunk_completed.set(observed.append)
+    try:
+        outcome = await sender._send_merged_forward_chunks_to_umo(
+            MagicMock(), "aiocqhttp:GroupMessage:1", [("u", "", tweets)], replay=True
+        )
+    finally:
+        platform_chunk_completed.reset(token)
+
+    leaf_receipts = [
+        receipt for chunk in observed if not chunk.aggregate for receipt in chunk.tweets
+    ]
+    assert [(row.status_id, row.status) for row in leaf_receipts] == [
+        (tweets[0].status_id, "success"),
+        (tweets[1].status_id, "uncertain"),
+    ]
+    assert sender._send_context_message.await_count == 3
+    assert not outcome.success
+    assert outcome.delivery_status == "uncertain"
+    assert outcome.delivered_status_ids == (tweets[0].status_id,)
+    assert outcome.attempted_status_ids == tuple(
+        tweet.status_id for tweet in tweets[:2]
+    )
 
 
 @pytest.mark.asyncio

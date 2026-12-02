@@ -81,15 +81,15 @@ class DummyManualHost(ManualCommandMixin):
 
 def _blogger_group(users: list[str], filter_reposts: bool = True):
     config = {
+        "send_user_interval": 0.0,
         "tweet_groups": [
             {
                 "group_id": "test_bloggers",
                 "group_type": "blogger",
                 "watch_users": users,
                 "filter_reposts_enabled": filter_reposts,
-                "send_user_interval": 0.0,
             }
-        ]
+        ],
     }
     reader = SchedulerConfigReader(config, context=None)
     return reader.schedule_groups()[0]
@@ -129,15 +129,15 @@ async def test_fx_fetch_keeps_fixed_three_request_limit():
 
 def _tag_group(queries: list[str]):
     config = {
+        "send_user_interval": 0.0,
         "tweet_groups": [
             {
                 "group_id": "test_tags",
                 "group_type": "tag",
                 "watch_queries": queries,
                 "filter_reposts_enabled": True,
-                "send_user_interval": 0.0,
             }
-        ]
+        ],
     }
     reader = SchedulerConfigReader(config, context=None)
     return reader.schedule_groups()[0]
@@ -145,15 +145,15 @@ def _tag_group(queries: list[str]):
 
 def _list_group(list_ids: list[str]):
     config = {
+        "send_user_interval": 0.0,
         "tweet_groups": [
             {
                 "group_id": "test_lists",
                 "group_type": "list",
                 "watch_lists": list_ids,
                 "filter_reposts_enabled": True,
-                "send_user_interval": 0.0,
             }
-        ]
+        ],
     }
     reader = SchedulerConfigReader(config, context=None)
     return reader.schedule_groups()[0]

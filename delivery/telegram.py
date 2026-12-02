@@ -10,6 +10,11 @@ from .default import DefaultDeliveryAdapter
 from .outcomes import SendAttempt
 
 try:
+    from ..shared.push_control import before_platform_send, wait_before_platform_retry
+except ImportError:
+    from shared.push_control import before_platform_send, wait_before_platform_retry
+
+try:
     from telegram import LinkPreviewOptions
 except ImportError:  # pragma: no cover - Telegram is optional at import time
     LinkPreviewOptions = None
@@ -28,6 +33,7 @@ class _TelegramClientWithoutLinkPreview:
         else:  # pragma: no cover - only old python-telegram-bot versions
             payload["disable_web_page_preview"] = True
         try:
+            await before_platform_send()
             return await self._client.send_message(*args, **payload)
         except TypeError as exc:
             # Keep compatibility with clients exposing the legacy keyword only.
@@ -38,10 +44,19 @@ class _TelegramClientWithoutLinkPreview:
                 raise
             payload.pop("link_preview_options", None)
             payload["disable_web_page_preview"] = True
+            await before_platform_send()
             return await self._client.send_message(*args, **payload)
 
     def __getattr__(self, name: str):
-        return getattr(self._client, name)
+        method = getattr(self._client, name)
+        if not name.startswith("send_") or not callable(method):
+            return method
+
+        async def guarded(*args, **kwargs):
+            await before_platform_send()
+            return await method(*args, **kwargs)
+
+        return guarded
 
 
 class TelegramDeliveryAdapter(DefaultDeliveryAdapter):
@@ -190,7 +205,7 @@ class TelegramDeliveryAdapter(DefaultDeliveryAdapter):
             f"label={label}, target={target}, retry_after={delay:g}s, "
             f"wait={wait_seconds:g}s"
         )
-        await asyncio.sleep(wait_seconds)
+        await wait_before_platform_retry(wait_seconds, asyncio.sleep)
 
         try:
             sent = await send_call()

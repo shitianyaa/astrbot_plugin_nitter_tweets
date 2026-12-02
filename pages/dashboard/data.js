@@ -7,16 +7,72 @@
    reloadAll 只用于 boot 与手动刷新；动作收尾按当前视图刷新对应数据，
    内容保留在原地（stale-while-revalidate），不再先清屏再等数据。
    ========================================================================== */
-async function reloadOverviewData() {
-  state.overview = await apiGet("web/overview");
+let overviewRequestSeq = 0;
+
+async function reloadOverviewData(load = () => apiGet("web/overview")) {
+  const seq = ++overviewRequestSeq;
+  const overview = await load();
+  if (seq !== overviewRequestSeq) return;
+  state.overview = overview;
   markData("overview");
+}
+
+async function changePushPause(groupId, paused, button) {
+  button.disabled = true;
+  pushControlRevision++;
+  try {
+    const result = await apiPost("web/push/pause", { group_id: groupId, paused });
+    showAlert((paused ? "已暂停 " : "已解除暂停 ") + result.scope);
+    await reloadOverviewData();
+    markData("groups");
+  } catch (err) {
+    showAlert(err.message || "推送状态更新失败", "error");
+  } finally {
+    pushControlRevision++;
+    button.disabled = false;
+  }
+}
+
+let pushControlRevision = 0;
+let pushControlPolling = false;
+
+async function pollPushControl() {
+  if (pushControlPolling || document.hidden || state.loading || state.actionBusy
+      || !["overview", "groups"].includes(state.view)
+      || !state.overview?.scheduler || !Object.hasOwn(state.overview.scheduler, "push_control")) return;
+  if (document.activeElement?.matches("input, select, textarea, [contenteditable=true]")) return;
+  if (state.view === "groups" && state.groups.some(g => isGroupDirty(g.group_id))) return;
+  const revision = pushControlRevision;
+  const overviewSeq = overviewRequestSeq;
+  pushControlPolling = true;
+  try {
+    const response = await apiGet("web/push/status");
+    if (revision !== pushControlRevision || overviewSeq !== overviewRequestSeq || !state.overview?.scheduler) return;
+    const scheduler = state.overview.scheduler;
+    if (JSON.stringify(scheduler.push_control) === JSON.stringify(response.push_control)) return;
+    const focused = document.activeElement;
+    if (focused?.matches("input, select, textarea, [contenteditable=true]")) return;
+    scheduler.push_control = response.push_control;
+    markData("overview", "groups");
+    if (focused?.id && !focused.isConnected) {
+      const replacement = document.getElementById(focused.id);
+      if (replacement) {
+        replacement.scrollTop = focused.scrollTop;
+        replacement.focus({ preventScroll: true });
+      }
+    }
+  } catch {
+    // Keep the last visible status until the next successful poll.
+  } finally {
+    pushControlPolling = false;
+  }
 }
 
 /* 分组 + 黑名单 + 概览一起拉（目标黑名单随 targets 区块展示，概览驱动健康徽标
    与顶部 pill）；count/attention 变化联动总览与历史下拉 */
 async function reloadGroupState() {
-  const [groups, blacklists, overview] = await Promise.all([
-    apiGet("web/groups"), apiGet("web/target-blacklists"), apiGet("web/overview"),
+  const [groups, blacklists] = await Promise.all([
+    apiGet("web/groups"), apiGet("web/target-blacklists"), reloadOverviewData(),
   ]);
   // 「干净」草稿（用户没编辑过，只是 syncGroupDrafts 的全量快照）必须跟随服务器
   // 重建：不然服务器侧的变更被旧快照锁死——草稿与新数据永久对不上，假 dirty
@@ -26,7 +82,6 @@ async function reloadGroupState() {
   );
   state.groups = groups.groups || [];
   state.targetBlacklists = blacklists.target_blacklists || [];
-  state.overview = overview;
   if (!state.selectedGroupId || !state.groups.some(g => g.group_id === state.selectedGroupId)) {
     state.selectedGroupId = state.groups[0]?.group_id || "";
   }

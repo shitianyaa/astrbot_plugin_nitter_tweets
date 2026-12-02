@@ -59,14 +59,14 @@ def test_filter_reposts_enabled_override():
     assert n2 == 0 and len(kept2) == 2
 
 
-def test_effective_group_repost_filter_requires_global_and_group_switches():
+def test_effective_group_repost_filter_only_uses_group_switch():
     host = SchedulerFetchMixin.__new__(SchedulerFetchMixin)
     group = SimpleNamespace(filter_reposts_enabled=True)
 
     for global_enabled, group_enabled, expected in (
         (True, True, True),
         (True, False, False),
-        (False, True, False),
+        (False, True, True),
         (False, False, False),
     ):
         host.config = {"filter_reposts_enabled": global_enabled}

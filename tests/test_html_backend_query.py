@@ -654,6 +654,23 @@ def test_parse_timeline_html_minimal_fixture():
     assert "name=orig" in tweet.media[0].url
 
 
+def test_parse_timeline_html_keeps_full_body_links():
+    html = """<div class="timeline-item">
+      <a href="/nasa/status/123">link</a>
+      <div class="tweet-content">See <a href="https://github.com/example/project/issues/42?x=1&amp;y=2">github.com/example/project/…</a>.
+      <a href="https://nitter.net/someone/status/99">nitter.net/someone/status/99</a>
+      <a href="https://nitter.example/nasa">@nasa</a></div>
+    </div>"""
+
+    page = parse_timeline_html(html, "https://nitter.example")
+
+    assert page.tweets[0].text == (
+        "See https://github.com/example/project/issues/42?x=1&y=2.\n"
+        "      https://nitter.net/someone/status/99\n"
+        "      @nasa"
+    )
+
+
 def test_parse_timeline_html_media_only_body_does_not_leak_page_chrome():
     html = """
     <div class="timeline-item">

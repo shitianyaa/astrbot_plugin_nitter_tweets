@@ -193,6 +193,8 @@ a:hover { text-decoration: underline; }
   flex-wrap: wrap;
   margin-top: 8px;
 }
+.form-footer > .row { max-width: 100%; }
+.form-footer > .row > .hint { flex: none; }
 .hint { font-size: 12px; color: var(--text-muted); }
 .hint-subtle { font-size: 12px; color: var(--text-subtle); }
 .hint-line { font-size: 12px; color: var(--text-subtle); margin-top: -2px; }
@@ -370,10 +372,11 @@ a:hover { text-decoration: underline; }
 }
 .section-header h3 { margin: 0; font-size: 15.5px; font-weight: 600; }
 .section-sub { font-size: 12px; color: var(--text-subtle); margin-top: 2px; }
-.section-tools { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.section-tools { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; max-width: 100%; }
+.section-tools input { min-width: 0; max-width: 100%; }
 /* 工具条里的自绘下拉与旁边的输入框、按钮同高，宽度按内容自适应 */
-.section-tools .dd-filter { flex: 0 1 auto; }
-.section-tools .dd-filter .dd-trigger { min-width: 104px; height: 34px; }
+.section-tools .dd-filter { flex: 0 1 auto; max-width: min(240px, 100%); }
+.section-tools .dd-filter .dd-trigger { min-width: min(104px, 100%); height: 34px; }
 
 @keyframes pane-in {
   from { opacity: 0; transform: translateY(4px); }
@@ -497,10 +500,13 @@ a:hover { text-decoration: underline; }
 .badge-warn { background: var(--yellow-soft); color: var(--yellow-ink); }
 .badge-danger { background: var(--red-soft); color: var(--red); }
 
-.chip-list { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.chip-list { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; min-width: 0; max-width: 100%; }
 .chip {
   display: inline-flex;
   align-items: center;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
   gap: 5px;
   padding: 3px 8px;
   border: 1px solid var(--border);
@@ -510,12 +516,13 @@ a:hover { text-decoration: underline; }
   color: var(--text);
   line-height: 1.4;
 }
-.chip svg { width: 12px; height: 12px; color: var(--text-muted); }
+.chip > span { min-width: 0; }
+.chip svg { width: 12px; height: 12px; color: var(--text-muted); flex: none; }
 /* 黑名单草稿态：待删条目删除线弱化（保存后消失，× 可撤销），待加条目挂「待保存」徽标 */
 .chip.chip-removing { text-decoration: line-through; opacity: 0.55; }
 .chip-action { cursor: pointer; transition: background var(--transition), border-color var(--transition); }
 .chip-action:hover { background: var(--surface-hover); border-color: var(--border-strong); color: var(--text); }
-.chip-remove { margin-left: 2px; }
+.chip-remove { margin-left: 2px; flex: none; }
 .chip-remove:hover { color: var(--red); background: var(--red-soft); }
 .chip.chip-invalid { border-color: var(--red-border); background: var(--red-soft); color: var(--red); }
 
@@ -547,10 +554,12 @@ a:hover { text-decoration: underline; }
 }
 .input-action-row .dd {
   flex: 0 1 200px;
-  max-width: 240px;
+  max-width: min(240px, 100%);
 }
 .input-action-row input[type="text"] {
   flex: 1 1 180px;
+  min-width: 0;
+  max-width: 100%;
   height: 34px;
 }
 .input-action-row .btn {
@@ -598,7 +607,7 @@ a:hover { text-decoration: underline; }
 .toggle input:checked + .toggle-track::after { transform: translateX(14px); }
 
 /* Custom Dropdown (createSelect) · 现代工程级自绘下拉 */
-.dd { position: relative; display: inline-block; flex: 0 0 auto; }
+.dd { position: relative; display: inline-block; flex: 0 0 auto; min-width: 0; max-width: 100%; }
 .dd-trigger {
   display: inline-flex;
   align-items: center;
@@ -612,7 +621,9 @@ a:hover { text-decoration: underline; }
   color: var(--text);
   font-size: 12.5px;
   cursor: pointer;
-  min-width: 110px;
+  width: 100%;
+  min-width: min(110px, 100%);
+  max-width: 100%;
   white-space: nowrap;
   text-align: left;
   transition: background var(--transition), border-color var(--transition);
@@ -640,6 +651,7 @@ a:hover { text-decoration: underline; }
 }
 .dd-label {
   flex: 1;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -667,7 +679,7 @@ a:hover { text-decoration: underline; }
   border-radius: var(--radius-sm);
   box-shadow: var(--shadow-lg);
   padding: 4px;
-  min-width: 100%;
+  width: 100%;
   max-height: 240px;
   overflow-y: auto;
   display: flex;
@@ -687,9 +699,10 @@ a:hover { text-decoration: underline; }
   border-color: #e5e7eb;
 }
 .dd-option {
-  display: flex;
-  align-items: center;
+  display: block;
   width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
   padding: 6px 10px;
   font-size: 12.5px;
   border-radius: 4px;
@@ -964,14 +977,12 @@ a:hover { text-decoration: underline; }
   background: var(--surface-hover); border-radius: var(--radius-sm);
   padding: 6px 10px; word-break: break-word;
 }
-.config-control input[type="text"], .config-control input[type="number"] { width: 240px; height: 34px; }
+.config-control input[type="text"], .config-control input[type="number"] { width: 240px; max-width: 100%; height: 34px; }
 /* 数字项被整体删空：红边提示（此时草稿仍是原值），失焦即还原 */
 .config-control input.is-empty-edit { border-color: var(--red-border); }
-.config-control select { width: 240px; height: 34px; }
+.config-control select { width: 240px; max-width: 100%; height: 34px; }
 /* 自绘下拉在配置行里与输入框同宽，避免被 flex 压成只有几个字宽 */
 .config-control .dd { display: block; width: 100%; max-width: 240px; }
-.config-control .dd-trigger { width: 100%; white-space: nowrap; overflow: hidden; }
-.config-control .dd-trigger > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .config-control textarea { width: 100%; max-width: 560px; resize: vertical; }
 
 /* ==========================================================================
@@ -1515,6 +1526,11 @@ input[type="number"] { -moz-appearance: textfield; }
   color: #f87171;
   border: 1px solid rgba(239, 68, 68, 0.3);
 }
+.mac-terminal-status-badge.warn {
+  background: rgba(245, 158, 11, 0.15);
+  color: #fbbf24;
+  border: 1px solid rgba(245, 158, 11, 0.3);
+}
 .mac-terminal-status-badge .status-dot {
   width: 5px;
   height: 5px;
@@ -1959,6 +1975,82 @@ input[type="number"] { -moz-appearance: textfield; }
   justify-self: end;
   white-space: nowrap;
 }
+.gc-push-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+}
+.gc-checks-toggle, .gc-pause-btn {
+  min-height: 32px;
+  border-radius: var(--radius-pill);
+  white-space: nowrap;
+}
+.gc-checks-toggle {
+  gap: 5px;
+  padding-inline: 6px 9px;
+  border-color: transparent;
+  background: transparent;
+  color: var(--text-muted);
+}
+.gc-checks-toggle:hover:not(:disabled) {
+  border-color: transparent;
+  background: var(--surface-hover);
+  color: var(--text);
+}
+.gc-checks-toggle .icon { transform: rotate(-90deg); }
+.gc-checks-toggle[aria-expanded="true"] .icon { transform: none; }
+.gc-pause-btn { padding-inline: 12px; }
+.gc-checks-panel {
+  margin-top: 6px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+  color: var(--text-muted);
+  font-size: 12px;
+}
+.gc-checks-stats, .gc-checks-source {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+}
+.gc-checks-stats {
+  margin-bottom: 5px;
+  color: var(--text);
+  font-weight: 500;
+}
+.gc-checks-source { justify-content: space-between; }
+.gc-checks-source[hidden] { display: none; }
+.gc-checks-source > span { min-width: 0; overflow-wrap: anywhere; }
+.gc-checks-result {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 0 8px;
+  margin-inline-start: auto;
+}
+.gc-checks-time { font-variant-numeric: tabular-nums; }
+.gc-checks-sources[tabindex] {
+  max-height: 11em;
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+  scrollbar-width: thin;
+}
+.gc-checks-sources:focus-visible { outline: 2px solid var(--accent); }
+.gc-checks-more {
+  margin-top: 4px;
+  min-height: 28px;
+  padding-inline: 6px;
+  border-color: transparent;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--text-muted);
+}
+.gc-checks-more:hover:not(:disabled) {
+  border-color: transparent;
+  color: var(--text);
+}
 
 /* ==========================================================================
    Storage · 构成条
@@ -2077,7 +2169,7 @@ input[type="number"] { -moz-appearance: textfield; }
   gap: 10px;
   flex: none;
 }
-.sheet-header h4 { margin: 0; font-size: 14.5px; font-weight: 700; min-width: 0; }
+.sheet-header h4 { margin: 0; font-size: 14.5px; font-weight: 700; min-width: 0; overflow-wrap: anywhere; }
 .sheet-close {
   display: inline-flex;
   align-items: center;
@@ -2115,7 +2207,7 @@ input[type="number"] { -moz-appearance: textfield; }
 }
 .sheet-footer:empty { display: none; }
 /* 页脚按钮用标准尺寸（.btn-sm 的 12px 在抽屉页脚显得逼仄），分组 ID 升为中性徽标 */
-.sheet-gid { font-size: 13px; font-weight: 500; padding: 3px 9px; }
+.sheet-gid { font-size: 13px; font-weight: 500; padding: 3px 9px; min-width: 0; overflow-wrap: anywhere; }
 .sheet-scrim {
   position: fixed;
   inset: 0;

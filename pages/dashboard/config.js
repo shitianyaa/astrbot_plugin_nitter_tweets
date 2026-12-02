@@ -311,15 +311,6 @@ async function saveConfigDraft() {
       touched.push(key);
     }
     refreshConfigRows(touched);
-    if (touched.includes("filter_reposts_enabled")) {
-      const enabled = result.values.filter_reposts_enabled;
-      state.groups = state.groups.map(group => ({
-        ...group,
-        global_filter_reposts_enabled: enabled,
-        effective_filter_reposts_enabled: enabled && group.filter_reposts_enabled !== false,
-      }));
-      markData("groups");
-    }
     if (result.reloaded) {
       // 成功状态由吸顶操作条徽标表达（✓ 配置已保存并热重载），不再发通知弹窗
       state.configJustSaved = true;

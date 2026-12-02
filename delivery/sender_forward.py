@@ -22,9 +22,10 @@ except ImportError:
 try:
     from ..shared import TweetItem
     from ..shared.observability import sanitize_sensitive_text
-    from .outcomes import SendOutcome
+    from .outcomes import SendOutcome, send_chunk_with_receipts
 except ImportError:
     from delivery import SendOutcome
+    from delivery.outcomes import send_chunk_with_receipts
     from shared import TweetItem
     from shared.observability import sanitize_sensitive_text
 
@@ -457,20 +458,23 @@ class SenderForwardMixin:
         delivered: list[str] = []
         partial_delivery = False
         for item in indexed_chunks:
-            outcome = await self._send_forward_chunk_to_umo(
-                context,
-                umo,
-                username,
-                instance,
-                item[2],
-                group_label=group_label if item[0] == 0 else "",
-                header_text=header_text if item[0] == 0 else "",
-                batch_summary=batch_summary if item[0] == 0 else "",
-                tweet_start_index=item[1],
-                media_only=media_only,
-                omit_status_url=omit_status_url,
-                hide_original_when_translated=hide_original_when_translated,
-                link_style=link_style,
+            outcome = await send_chunk_with_receipts(
+                self._status_ids_from_tweets(item[2]),
+                lambda: self._send_forward_chunk_to_umo(
+                    context,
+                    umo,
+                    username,
+                    instance,
+                    item[2],
+                    group_label=group_label if item[0] == 0 else "",
+                    header_text=header_text if item[0] == 0 else "",
+                    batch_summary=batch_summary if item[0] == 0 else "",
+                    tweet_start_index=item[1],
+                    media_only=media_only,
+                    omit_status_url=omit_status_url,
+                    hide_original_when_translated=hide_original_when_translated,
+                    link_style=link_style,
+                ),
             )
             if outcome.error:
                 errors.append(outcome.error)
@@ -635,20 +639,23 @@ class SenderForwardMixin:
                 )
                 index = tweet_start_index
                 for offset, part in enumerate(parts):
-                    part_outcome = await self._send_forward_chunk_to_umo(
-                        context,
-                        umo,
-                        username,
-                        instance,
-                        part,
-                        group_label=group_label if offset == 0 else "",
-                        header_text=header_text if offset == 0 else "",
-                        batch_summary=batch_summary if offset == 0 else "",
-                        tweet_start_index=index,
-                        media_only=media_only,
-                        omit_status_url=omit_status_url,
-                        hide_original_when_translated=hide_original_when_translated,
-                        link_style=link_style,
+                    part_outcome = await send_chunk_with_receipts(
+                        self._status_ids_from_tweets(part),
+                        lambda: self._send_forward_chunk_to_umo(
+                            context,
+                            umo,
+                            username,
+                            instance,
+                            part,
+                            group_label=group_label if offset == 0 else "",
+                            header_text=header_text if offset == 0 else "",
+                            batch_summary=batch_summary if offset == 0 else "",
+                            tweet_start_index=index,
+                            media_only=media_only,
+                            omit_status_url=omit_status_url,
+                            hide_original_when_translated=hide_original_when_translated,
+                            link_style=link_style,
+                        ),
                     )
                     part_delivered = tuple(
                         getattr(part_outcome, "delivered_status_ids", ()) or ()

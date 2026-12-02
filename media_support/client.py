@@ -25,8 +25,8 @@ try:
         clamp_float,
         clean_text,
         load_instances,
-        normalize_external_links,
         redact_instance_urls,
+        restore_nitter_links,
         safe_block_log,
     )
 except ImportError:
@@ -36,8 +36,8 @@ except ImportError:
         clamp_float,
         clean_text,
         load_instances,
-        normalize_external_links,
         redact_instance_urls,
+        restore_nitter_links,
         safe_block_log,
     )
 
@@ -1497,7 +1497,7 @@ class NitterClient:
             # Nitter prepends the repost marker to the title, leaving the body intact.
             repost_prefix = _RSS_REPOST_PREFIX_RE.match(title)
             tweet = TweetItem(
-                text=normalize_external_links(text) or "(无正文)",
+                text=restore_nitter_links(text, instance) or "(无正文)",
                 link=link,
                 published=published,
                 is_retweet=bool(

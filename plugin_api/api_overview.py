@@ -19,7 +19,7 @@ try:
         resolve_send_video_attachments,
     )
     from ..scheduler import ScheduleGroup
-    from ..shared import format_subscription_count
+    from ..shared import format_subscription_count, safe_block_log
 except ImportError:
     from config import (
         config_get,
@@ -29,7 +29,7 @@ except ImportError:
         resolve_send_video_attachments,
     )
     from scheduler import ScheduleGroup
-    from shared import format_subscription_count
+    from shared import format_subscription_count, safe_block_log
 
 
 class WebAPIOverviewMixin:
@@ -95,6 +95,13 @@ class WebAPIOverviewMixin:
             ),
             "last_check_at": getattr(self.scheduler, "last_check_at", None),
         }
+        control = getattr(self.scheduler, "push_control_snapshot", None)
+        if callable(control):
+            try:
+                scheduler_state["push_control"] = await control()
+            except Exception as exc:
+                safe_block_log("warning", f"[NitterTweets] 读取推送控制状态失败: {exc}")
+                scheduler_state["push_control"] = None
         features = {
             "images": resolve_send_image_attachments(self.config),
             "videos": resolve_send_video_attachments(self.config),
@@ -410,10 +417,6 @@ class WebAPIOverviewMixin:
         self,
         group: ScheduleGroup,
     ) -> dict[str, Any]:
-        global_filter_reposts_enabled = parse_config_bool(
-            config_get(self.config, "filter_reposts_enabled", True),
-            True,
-        )
         group_filter_reposts_enabled = bool(
             getattr(group, "filter_reposts_enabled", True)
         )
@@ -451,10 +454,6 @@ class WebAPIOverviewMixin:
             "daily_check_enabled": group.daily_check_enabled,
             "daily_check_times": self._format_times(group.daily_check_times),
             "filter_reposts_enabled": group_filter_reposts_enabled,
-            "global_filter_reposts_enabled": global_filter_reposts_enabled,
-            "effective_filter_reposts_enabled": (
-                global_filter_reposts_enabled and group_filter_reposts_enabled
-            ),
             "filter_plain_text_enabled": group.filter_plain_text_enabled,
             "media_only_enabled": group.media_only_mode,
             "omit_status_url": bool(getattr(group, "omit_status_url", True)),

@@ -31,6 +31,14 @@ ROOT = Path(__file__).resolve().parents[1]
 SCHEMA_PATH = ROOT / "_conf_schema.json"
 
 
+def test_media_limit_default_is_declared_in_media_group():
+    schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+    field = schema["media"]["items"]["max_media_per_tweet"]
+    assert field["default"] == 0
+    assert "订阅推送" in field["hint"]
+    assert "不限" in field["hint"]
+
+
 def test_media_content_modes_preserve_legacy_values_and_survive_repeat_migration():
     modes = compat.MEDIA_ONLY_MODES
     for old, expected in (
@@ -134,6 +142,69 @@ def test_every_migration_marker_is_declared_invisible():
 
     wrong_type = sorted(key for key in keys if schema[key].get("type") != "bool")
     assert not wrong_type, f"migration markers must be bool: {wrong_type}"
+
+
+def test_schema_declares_only_config_groups_and_migration_fields():
+    schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+    groups = {"basic", "schedule", "push", "media", "ai_translation"}
+    legacy_fields = {"watch_users", "push_targets"}
+    assert set(schema) == groups | _migration_keys() | legacy_fields
+    for key in legacy_fields:
+        assert schema[key]["invisible"] is True
+        assert schema[key]["default"] == []
+
+
+def test_grouped_config_survives_host_reload_after_flat_schema_retirement(tmp_path):
+    from astrbot.core.config.astrbot_config import AstrBotConfig
+    from config import migrate_default_group_config
+
+    schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+    grouped = {
+        "basic": {"instances": ["https://nitter.test"], "default_limit": 9},
+        "schedule": {"schedule_enabled": True, "check_interval_minutes": 37},
+        "push": {
+            "tweet_groups": [
+                {
+                    "__template_key": "blogger",
+                    "group_id": "personal",
+                    "group_type": "blogger",
+                    "name": "Photography",
+                    "enabled": True,
+                    "watch_users": ["NASA"],
+                    "push_targets": ["telegram:FriendMessage:1"],
+                }
+            ],
+            "target_blocked_users": [
+                {"target": "telegram:FriendMessage:1", "users": ["OpenAI"]}
+            ],
+        },
+        "media": {"send_image_attachments": False, "max_media_per_tweet": 4},
+        "ai_translation": {"show_original_when_translated": False},
+    }
+    stored = {
+        **grouped,
+        **dict.fromkeys(_migration_keys(), True),
+        "default_limit": 2,
+        "max_media_per_tweet": 0,
+        "watch_users": ["OldAccount"],
+        "push_targets": ["telegram:FriendMessage:2"],
+        "tweet_groups": [],
+    }
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(stored), encoding="utf-8")
+
+    for _ in range(2):
+        config = AstrBotConfig(str(path), schema=schema)
+        migrate_legacy_grouped_config(config)
+        migrate_default_group_config(config)
+        config.save_config()
+        saved = json.loads(path.read_text(encoding="utf-8-sig"))
+        assert set(saved) == set(schema)
+        assert all(saved[key] is True for key in _migration_keys())
+        assert saved["watch_users"] == saved["push_targets"] == []
+        for group, values in grouped.items():
+            for key, expected in values.items():
+                assert saved[group][key] == expected
 
 
 # 允许不入映射的 schema 分组键。tweet_groups 由「分组订阅管理」专用路径读写，
@@ -247,7 +318,7 @@ def test_schema_exposes_only_instances():
         assert key not in basic
     assert "storage_backend" not in basic
     assert basic["filter_reposts_enabled"]["default"] is True
-    assert basic["filter_reposts_enabled"]["description"] == "全局转推过滤"
+    assert basic["filter_reposts_enabled"]["description"] == "手动查询过滤转推"
 
 
 def test_removed_user_agent_config_is_persisted_by_startup_migration():
@@ -376,6 +447,150 @@ def test_parse_schedule_group_tag_ignores_users():
     assert group.users == []
     assert [q.query for q in group.queries] == ["#foo", "bar"]
     assert all(key.startswith("q:") for key in group.account_keys)
+
+
+def test_subscription_content_policy_upgrade_is_one_time(tmp_path):
+    from astrbot.core.config.astrbot_config import AstrBotConfig
+    from config import (
+        migrate_group_content_policy,
+        resolve_hide_original_when_translated,
+    )
+
+    path = tmp_path / "config.json"
+    path.write_text(
+        json.dumps(
+            {
+                "basic": {"filter_reposts_enabled": False},
+                "ai_translation": {"show_original_when_translated": False},
+                "push": {
+                    "tweet_groups": [
+                        {
+                            "__template_key": "blogger",
+                            "group_id": "g",
+                            "watch_users": ["NASA"],
+                            "filter_reposts_enabled": True,
+                            "hide_original_when_translated": False,
+                        }
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+    config = AstrBotConfig(str(path), schema=schema)
+    assert migrate_group_content_policy(config)
+    group = config["push"]["tweet_groups"][0]
+    assert group["filter_reposts_enabled"] is False
+    assert group["hide_original_when_translated"] is True
+    assert resolve_hide_original_when_translated(config) is True
+    group["filter_reposts_enabled"] = True
+    group["hide_original_when_translated"] = False
+    config.save_config()
+
+    config = AstrBotConfig(str(path), schema=schema)
+    assert not migrate_group_content_policy(config)
+    group = SchedulerConfigReader(config, None).schedule_groups()[0]
+    assert group.filter_reposts_enabled is True
+    assert group.hide_original_when_translated is False
+    assert resolve_hide_original_when_translated(config) is True
+
+
+@pytest.mark.parametrize(
+    ("group_type", "source_key", "source"),
+    [
+        (None, "", ""),
+        (GROUP_TYPE_BLOGGER, "watch_users", "SpaceX"),
+        (GROUP_TYPE_TAG, "watch_queries", "space"),
+        (GROUP_TYPE_LIST, "watch_lists", "123456"),
+    ],
+)
+def test_legacy_global_subscriptions_survive_host_migration(
+    tmp_path, group_type, source_key, source
+):
+    from astrbot.core.config.astrbot_config import AstrBotConfig
+    from config import migrate_default_group_config
+
+    schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+    path = tmp_path / "config.json"
+    legacy_target = "telegram:FriendMessage:1"
+    current_target = "telegram:FriendMessage:2"
+    stored = {"watch_users": ["NASA"], "push_targets": [legacy_target]}
+    if group_type:
+        stored["push"] = {
+            "tweet_groups": [
+                {
+                    "__template_key": group_type,
+                    "group_id": "default",
+                    "group_type": group_type,
+                    "name": "现有分组",
+                    source_key: [source],
+                    "push_targets": [current_target],
+                }
+            ]
+        }
+    path.write_text(json.dumps(stored), encoding="utf-8")
+
+    config = AstrBotConfig(str(path), schema=schema)
+    migrate_legacy_grouped_config(config)
+    assert migrate_default_group_config(config)
+    saved = json.loads(path.read_text(encoding="utf-8-sig"))
+    assert saved["watch_users"] == saved["push_targets"] == []
+    assert saved[compat.DEFAULT_GROUP_CONFIG_MIGRATION_KEY] is True
+
+    reloaded = AstrBotConfig(str(path), schema=schema)
+    assert not migrate_legacy_grouped_config(reloaded)
+    assert not migrate_default_group_config(reloaded)
+    groups = SchedulerConfigReader(reloaded, None).schedule_groups()
+    default = next(group for group in groups if group.group_id == "default")
+    if group_type in (GROUP_TYPE_TAG, GROUP_TYPE_LIST):
+        assert len(groups) == 2
+        assert default.group_type == group_type
+        assert default.targets == [current_target]
+        assert saved["push"]["tweet_groups"][0][source_key] == [source]
+        blogger = next(
+            group for group in groups if group.group_type == GROUP_TYPE_BLOGGER
+        )
+        assert blogger.group_id != default.group_id
+    else:
+        assert len(groups) == 1
+        blogger = default
+        assert blogger.group_type == GROUP_TYPE_BLOGGER
+    assert blogger.users == (
+        [source, "NASA"] if group_type == GROUP_TYPE_BLOGGER else ["NASA"]
+    )
+    assert blogger.targets == (
+        [current_target, legacy_target]
+        if group_type == GROUP_TYPE_BLOGGER
+        else [legacy_target]
+    )
+
+
+def test_group_send_intervals_only_use_global_config():
+    schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+    push = schema["push"]["items"]
+    assert push["send_target_interval"]["default"] == 1.5
+    assert push["send_user_interval"]["default"] == 2.0
+    for template in push["tweet_groups"]["templates"].values():
+        assert (
+            not {"send_target_interval", "send_user_interval"}
+            & template["items"].keys()
+        )
+
+    config = _DummyConfig(
+        {"push": {"send_target_interval": 0.5, "send_user_interval": 8.0}}
+    )
+    reader = SchedulerConfigReader(config, context=None)
+    raw_group = {
+        "group_id": "g",
+        "watch_users": ["NASA"],
+        "send_target_interval": 1.5,
+        "send_user_interval": 2.0,
+    }
+    group = reader.parse_schedule_group(raw_group, index=1, log_invalid_targets=False)
+    assert group is not None
+    assert group.send_target_interval == 0.5
+    assert group.send_user_interval == 8.0
 
 
 def test_group_repost_filter_defaults_true_and_accepts_explicit_false():
@@ -595,6 +810,8 @@ def test_removed_tuning_and_group_overrides_are_cleaned_idempotently(tmp_path):
                             "check_on_startup": True,
                             "notify_no_updates": True,
                             "check_interval_minutes": 1,
+                            "send_target_interval": 5,
+                            "send_user_interval": 6,
                             "max_tweets_per_check": 7,
                             "_baseline_reset_token": "persisted-request",
                         }
@@ -619,7 +836,13 @@ def test_removed_tuning_and_group_overrides_are_cleaned_idempotently(tmp_path):
     assert group["max_tweets_per_check"] == 7
     assert group["_baseline_reset_token"] == "persisted-request"
     assert (
-        not {"check_on_startup", "notify_no_updates", "check_interval_minutes"}
+        not {
+            "check_on_startup",
+            "notify_no_updates",
+            "check_interval_minutes",
+            "send_target_interval",
+            "send_user_interval",
+        }
         & group.keys()
     )
     before = json.loads(json.dumps(config))

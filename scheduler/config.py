@@ -406,18 +406,12 @@ class SchedulerConfigReader:
             daily_check_times=daily_check_times,
             scheduled_fetch_limit=20,
             send_target_interval=clamp_float(
-                raw_group.get(
-                    "send_target_interval",
-                    config_get(self.config, "send_target_interval", 1.5),
-                ),
+                config_get(self.config, "send_target_interval", 1.5),
                 0.0,
                 60.0,
             ),
             send_user_interval=clamp_float(
-                raw_group.get(
-                    "send_user_interval",
-                    config_get(self.config, "send_user_interval", 2.0),
-                ),
+                config_get(self.config, "send_user_interval", 2.0),
                 0.0,
                 60.0,
             ),
@@ -681,9 +675,6 @@ class SchedulerConfigReader:
             changed=changed,
         )
 
-    def push_targets(self) -> list[str]:
-        return self.parse_push_targets().targets
-
     def parse_target_blocked_users(
         self, raw_blocked_users=None
     ) -> TargetBlockedUsersInfo:
@@ -775,13 +766,13 @@ class SchedulerConfigReader:
 
     def parse_push_targets(
         self,
-        raw_targets=None,
+        raw_targets,
         log_invalid: bool = True,
         group_id: str = GLOBAL_GROUP_ID,
     ) -> PushTargetParseResult:
         default_platform = self.platform()
         if raw_targets is None:
-            raw_targets = config_get(self.config, "push_targets", []) or []
+            raw_targets = []
         if isinstance(raw_targets, str):
             raw_targets = re.split(r"[\n,，]+", raw_targets)
         elif not isinstance(raw_targets, list):

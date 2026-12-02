@@ -23,6 +23,7 @@ try:
     )
     from .records import PushHistoryGroupSummary, PushHistoryRecord
     from .seen import SEEN_LIMIT_PER_USER
+    from .sqlite_schedule import SQLiteScheduleMixin
     from .sqlite_schema import (
         PUSH_HISTORY_V6_COLUMN_ADD_STATEMENTS,
         SCAN_ANCHOR_LIMIT,
@@ -40,6 +41,7 @@ except ImportError:
     )
     from storage.records import PushHistoryGroupSummary, PushHistoryRecord
     from storage.seen import SEEN_LIMIT_PER_USER
+    from storage.sqlite_schedule import SQLiteScheduleMixin
     from storage.sqlite_schema import (  # noqa: F401  拆分前定义于此，保留再导出
         PUSH_HISTORY_V6_COLUMN_ADD_STATEMENTS,
         SCAN_ANCHOR_LIMIT,
@@ -72,7 +74,7 @@ def _locked_sqlite_method(method):
     return wrapper
 
 
-class SQLiteStorage(SQLiteSchemaMixin, SQLiteSerdeMixin):
+class SQLiteStorage(SQLiteSchemaMixin, SQLiteSerdeMixin, SQLiteScheduleMixin):
     """SQLite storage backend."""
 
     def __init__(self, db_path: Path):
@@ -171,6 +173,11 @@ class SQLiteStorage(SQLiteSchemaMixin, SQLiteSerdeMixin):
             "UPDATE scan_watermarks SET initialized = 0, updated_at = ? "
             "WHERE group_id = ?",
             (now, group_id),
+        )
+        self.conn.execute(
+            "UPDATE schedule_tweets SET state = 'recovery_skipped', tweet_data = '' "
+            "WHERE group_id = ? AND state = 'retry'",
+            (group_id,),
         )
         if token:
             self.conn.execute(
@@ -422,6 +429,10 @@ class SQLiteStorage(SQLiteSchemaMixin, SQLiteSerdeMixin):
             return
 
         now = int(time.time())
+        if handled:
+            self._mark_schedule_tweets_unlocked(
+                normalized_group_id, normalized_username, status_ids, "handled"
+            )
 
         # 批量插入或更新时间戳（REPLACE = DELETE + INSERT）。输入列表是
         # newest-first，因此反向写入，让同秒记录按 rowid DESC 读取时仍
@@ -591,12 +602,39 @@ class SQLiteStorage(SQLiteSchemaMixin, SQLiteSerdeMixin):
         self._set_scan_watermark_unlocked(group_id, username, status_ids)
 
     def put_scan_baseline(
-        self, group_id: str, username: str, status_ids: list[str]
+        self,
+        group_id: str,
+        username: str,
+        status_ids: list[str],
+        *,
+        recovered_at: int = 0,
+        observed_ids: list[str] | None = None,
     ) -> None:
-        """在同一事务中写入单个订阅源的新基线 ID 和扫描水位。"""
-        if status_ids:
-            self._add_seen_ids_unlocked(group_id, username, status_ids)
+        """在同一事务中写入单个订阅源的已观察 ID 和扫描水位。"""
+        seen_ids = list(dict.fromkeys([*status_ids, *(observed_ids or [])]))
+        if seen_ids:
+            self._add_seen_ids_unlocked(group_id, username, seen_ids)
         self._set_scan_watermark_unlocked(group_id, username, status_ids)
+        if recovered_at:
+            assert self.conn is not None
+            self.conn.executemany(
+                "INSERT OR IGNORE INTO schedule_recovery_seen VALUES (?, ?, ?)",
+                [
+                    (
+                        normalize_stable_group_id(group_id),
+                        normalize_seen_account_key(username),
+                        sid,
+                    )
+                    for sid in seen_ids
+                    if sid
+                ],
+            )
+            self._record_source_success_unlocked(
+                normalize_stable_group_id(group_id),
+                normalize_seen_account_key(username),
+                recovered_at,
+                recovered_at,
+            )
 
     def count_seen_tweets_by_group(self) -> dict[str, int]:
         """按分组统计 seen 记录条数(只读,不含 scan_watermarks)."""
@@ -623,12 +661,17 @@ class SQLiteStorage(SQLiteSchemaMixin, SQLiteSerdeMixin):
         else:
             cursor = self.conn.execute("DELETE FROM seen_tweets")
             self.conn.execute("DELETE FROM scan_watermarks")
+        self._clear_schedule_runtime(normalized_group_id if group_id else None)
         return int(cursor.rowcount or 0)
 
     def delete_group_runtime_data(self, group_id: str) -> dict[str, int]:
         """Delete one group's runtime rows."""
         assert self.conn is not None
         normalized_group_id = normalize_stable_group_id(group_id)
+        self._clear_schedule_runtime(normalized_group_id)
+        self.conn.execute(
+            "DELETE FROM meta WHERE key = ?", (f"push_pause:{normalized_group_id}",)
+        )
         self.conn.execute(
             "DELETE FROM meta WHERE key = ?",
             (f"group_baseline_reset:{normalized_group_id}",),
@@ -730,6 +773,10 @@ class SQLiteStorage(SQLiteSchemaMixin, SQLiteSerdeMixin):
             ),
         )
         return int(cursor.lastrowid or 0)
+
+    _record_push_history_unlocked = record_push_history
+    _record_source_success_unlocked = SQLiteScheduleMixin.record_source_success
+    _mark_schedule_tweets_unlocked = SQLiteScheduleMixin.mark_schedule_tweets
 
     def get_push_history(
         self,
@@ -912,11 +959,14 @@ class SQLiteStorage(SQLiteSchemaMixin, SQLiteSerdeMixin):
             return "HAVING SUM(delivery_status = ?) = COUNT(*)", ["success"]
         if status == "failed":
             return "HAVING SUM(delivery_status = ?) = COUNT(*)", ["failed"]
+        if status == "uncertain":
+            return "HAVING SUM(delivery_status = ?) > 0", ["uncertain"]
         if status == "partial_failed":
             return (
                 "HAVING SUM(delivery_status IN (?, ?)) > 0 "
-                "AND SUM(delivery_status = ?) < COUNT(*)",
-                ["failed", "partial_failed", "failed"],
+                "AND SUM(delivery_status = ?) < COUNT(*) "
+                "AND SUM(delivery_status = ?) = 0",
+                ["failed", "partial_failed", "failed", "uncertain"],
             )
         return "", []
 
@@ -1148,6 +1198,22 @@ for _method_name in (
     "get_group_handled_seen_map",
     "get_group_scan_watermarks",
     "get_pending_baselines",
+    "get_push_pauses",
+    "set_push_pause",
+    "sync_push_switch",
+    "reset_push_baselines",
+    "get_schedule_sources",
+    "record_source_success",
+    "expire_source_baseline",
+    "get_schedule_tweet_states",
+    "get_source_recovery_ids",
+    "mark_schedule_tweets",
+    "get_prepare_retries",
+    "record_prepare_retry",
+    "get_schedule_deliveries",
+    "begin_schedule_delivery",
+    "recover_schedule_deliveries",
+    "settle_schedule_delivery",
     "set_scan_watermark",
     "put_scan_baseline",
     "clear_seen_tweets",

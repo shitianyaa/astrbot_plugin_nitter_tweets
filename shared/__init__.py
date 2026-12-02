@@ -40,6 +40,7 @@ from .utils import (
     normalize_seen_account_key,
     normalize_username,
     register_nitter_instances,
+    restore_nitter_links,
     safe_call,
     strip_external_links,
 )
@@ -107,6 +108,7 @@ __all__ = [
     "normalize_stable_group_id",
     "normalize_username",
     "register_nitter_instances",
+    "restore_nitter_links",
     "safe_call",
     "safe_log",
     "safe_block_log",

@@ -147,7 +147,7 @@ class MediaService(MediaCacheMixin):
         self.send_image_attachments = resolve_send_image_attachments(config)
         self.send_video_attachments = resolve_send_video_attachments(config)
         self.max_per_tweet = clamp_int(
-            config_get(config, "max_media_per_tweet", 4), 0, 12
+            config_get(config, "max_media_per_tweet", 0), 0, 12
         )
         self.media_quality = (
             str(config_get(config, "media_quality", "high") or "high").strip().lower()
@@ -185,22 +185,29 @@ class MediaService(MediaCacheMixin):
     def enabled(self) -> bool:
         return self.send_image_attachments or self.send_video_attachments
 
-    async def attach_media(self, tweets: list[TweetItem]) -> None:
-        await self.attach_media_with_results(tweets)
+    async def attach_media(
+        self, tweets: list[TweetItem], *, apply_media_limit: bool = False
+    ) -> None:
+        await self.attach_media_with_results(
+            tweets, apply_media_limit=apply_media_limit
+        )
 
     async def attach_media_with_results(
-        self, tweets: list[TweetItem], *, force_all_media: bool = False
+        self,
+        tweets: list[TweetItem],
+        *,
+        force_all_media: bool = False,
+        apply_media_limit: bool = False,
     ) -> list[MediaPreparationResult]:
         results: list[MediaPreparationResult] = []
-        if not force_all_media and (
-            (not self.send_image_attachments and not self.send_video_attachments)
-            or self.max_per_tweet <= 0
-        ):
+        if not force_all_media and not self.enabled:
             return [MediaPreparationResult(MEDIA_STATUS_POLICY_SKIPPED) for _ in tweets]
         for tweet in tweets:
             try:
                 media, status = await self._resolve_and_download_with_status(
-                    tweet, force_all_media=force_all_media
+                    tweet,
+                    force_all_media=force_all_media,
+                    apply_media_limit=apply_media_limit,
                 )
                 tweet.media = media
                 results.append(
@@ -225,7 +232,11 @@ class MediaService(MediaCacheMixin):
         return media
 
     async def _resolve_and_download_with_status(
-        self, tweet: TweetItem, *, force_all_media: bool = False
+        self,
+        tweet: TweetItem,
+        *,
+        force_all_media: bool = False,
+        apply_media_limit: bool = False,
     ) -> tuple[list[TweetMedia], str]:
         candidates_found = False
         media_urls: list[TweetMedia] = []
@@ -283,8 +294,10 @@ class MediaService(MediaCacheMixin):
                 else MEDIA_STATUS_NO_CANDIDATE
             )
 
-        # Link preview ignores configured per-tweet caps; keep a hard safety bound.
-        max_allowed = 20 if force_all_media else self.max_per_tweet
+        # Subscription checks opt in to the configured cap; zero means unlimited.
+        max_allowed = self.max_per_tweet if apply_media_limit else 0
+        if force_all_media:
+            max_allowed = 20
         allow_image = force_all_media or self.send_image_attachments
         allow_video = force_all_media or self.send_video_attachments
 
@@ -297,7 +310,7 @@ class MediaService(MediaCacheMixin):
             if media.url in seen:
                 continue
             seen.add(media.url)
-            if len(downloaded) >= max_allowed:
+            if max_allowed and len(downloaded) >= max_allowed:
                 if any(item.is_video for item in media_urls[index:]):
                     self._add_media_warning(
                         tweet,

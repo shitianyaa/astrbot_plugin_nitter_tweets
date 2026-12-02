@@ -9,8 +9,10 @@ from urllib.parse import unquote, urljoin
 
 try:
     from ...shared.utils import TweetItem, TweetMedia, format_tweet_published
+    from ...shared.utils import clean_text as clean_html_text
 except ImportError:  # pragma: no cover
     from shared.utils import TweetItem, TweetMedia, format_tweet_published
+    from shared.utils import clean_text as clean_html_text
 
 try:
     from ..network import is_safe_http_url
@@ -25,15 +27,6 @@ class TimelinePage:
     tweets: list[TweetItem]
     next_cursor: str = ""
     raw_item_count: int = 0
-
-
-def clean_html_text(raw: str) -> str:
-    text = re.sub(r"(?i)<br\s*/?>", "\n", raw or "")
-    text = re.sub(r"(?s)<[^>]+>", "", text)
-    text = unescape(text)
-    text = re.sub(r"[ \t]+\n", "\n", text)
-    text = re.sub(r"\n{3,}", "\n\n", text)
-    return text.strip()
 
 
 def abs_url(instance: str, maybe_relative: str) -> str:

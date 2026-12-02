@@ -31,10 +31,8 @@ function confirmClearCache() {
       state.busyLabel = "正在刷新统计…";
       setBusy(true);
       try {
-        const overview = await waitForCacheRequest(apiGet("web/overview"), 10000,
-          "缓存统计刷新超时，可稍后刷新查看。");
-        state.overview = overview;
-        markData("overview");
+        await reloadOverviewData(() => waitForCacheRequest(apiGet("web/overview"), 10000,
+          "缓存统计刷新超时，可稍后刷新查看。"));
       } catch (error) {
         showAlert(`清理结果已返回，统计刷新失败：${error.message}`, "warn");
       }
@@ -257,6 +255,7 @@ function boot() {
     updateHeader();
     bindEvents();
     reloadAll({ preserveDrafts: false });
+    setInterval(pollPushControl, 4000);
   } catch (err) {
     console.error("Nitter dashboard boot failed", err);
     const message = document.createElement("div");

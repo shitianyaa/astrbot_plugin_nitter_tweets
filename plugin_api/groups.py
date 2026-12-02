@@ -82,6 +82,7 @@ class WebUIGroupEditor:
                 "daily_check_times": [],
                 "filter_reposts_enabled": True,
                 "filter_plain_text_enabled": False,
+                "max_tweets_per_check": 20,
                 "media_only_enabled": MEDIA_ONLY_MODES[0],
                 "omit_status_url": True,
                 "hide_original_when_translated": False,

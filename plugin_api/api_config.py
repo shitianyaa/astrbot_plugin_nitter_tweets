@@ -95,7 +95,10 @@ class WebAPIConfigMixin:
         result = await self.update_config_items({"changes": {key: data.get("value")}})
         if not result.get("success"):
             return result
-        return self._ok(key=key, value=result["values"][key])
+        response = self._ok(key=key, value=result["values"][key])
+        if "warning" in result:
+            response["warning"] = result["warning"]
+        return response
 
     async def update_config_items(self, data: dict[str, Any]) -> dict[str, Any]:
         changes = data.get("changes")
@@ -146,6 +149,17 @@ class WebAPIConfigMixin:
                     else:
                         config.pop(group_key, None)
                 raise
+        if "schedule_enabled" in values and hasattr(
+            self.scheduler, "_sync_push_switch"
+        ):
+            try:
+                await self.scheduler._sync_push_switch()
+            except Exception as exc:
+                safe_log("warning", "schedule_switch_sync_failed", error=str(exc))
+                return {
+                    **self._ok(values=values, count=len(values)),
+                    "warning": "配置已保存，但推送开关状态同步失败，调度器会重试",
+                }
         return self._ok(values=values, count=len(values))
 
     async def save_config_and_reload(self, data: dict[str, Any]) -> dict[str, Any]:

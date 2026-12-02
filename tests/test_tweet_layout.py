@@ -8,7 +8,11 @@ from types import SimpleNamespace
 import pytest
 
 from rendering.tweets import TweetMessageRenderer as R
-from shared.utils import normalize_external_links, strip_external_links
+from shared.utils import (
+    normalize_external_links,
+    restore_nitter_links,
+    strip_external_links,
+)
 
 
 def _tw(**kw):
@@ -34,14 +38,14 @@ def test_telegram_header_has_explicit_status_link_not_body_preview():
         0,
         "nasa",
         _tw(),
-        omit_status_url=True,
+        omit_status_url=False,
         link_style="telegram_md",
     )
     first = out.split("\n\n", 1)[0]
     assert first.startswith("@nasa · [🔗 查看推文](https://x.com/nasa/status/1)")
     assert "Hello #space" not in first
     assert "原文" not in out  # R1: no section title
-    assert "Hello #space world" in out  # body still present, URL stripped
+    assert "Hello #space https://t.co/abc world" in out
 
 
 def test_telegram_header_escapes_author_markdown():
@@ -53,12 +57,27 @@ def test_telegram_header_escapes_author_markdown():
             x_url="https://x.com/real_user/status/1",
             link="https://x.com/real_user/status/1",
         ),
-        omit_status_url=True,
+        omit_status_url=False,
         link_style="telegram_md",
     )
     assert out.startswith(
         "@real\\_user · [🔗 查看推文](https://x.com/real_user/status/1)"
     )
+
+
+@pytest.mark.parametrize("with_status_url", [False, True])
+def test_telegram_author_is_escaped_without_a_status_entry(with_status_url):
+    status_url = "https://x.com/real_user_name/status/1" if with_status_url else ""
+    tweet = _tw(
+        username="real_user_name", link=status_url, x_url=status_url, published=""
+    )
+    kwargs = {"omit_status_url": with_status_url, "link_style": "telegram_md"}
+
+    text = R.format_tweet(0, "ignored", tweet, **kwargs)
+    components = R().build_media_only_components("ignored", tweet, **kwargs)
+
+    assert text.splitlines()[0] == r"@real\_user\_name"
+    assert components[0].text == r"@real\_user\_name"
 
 
 def test_plain_header_is_at_author():
@@ -85,7 +104,7 @@ def test_omit_false_keeps_inline_urls_and_footer_link():
     assert "https://x.com/nasa/status/1" in out
 
 
-def test_omit_false_removes_current_nitter_mirror_links_only():
+def test_omit_false_restores_current_nitter_short_links():
     out = R.format_tweet(
         0,
         "nasa",
@@ -101,7 +120,45 @@ def test_omit_false_removes_current_nitter_mirror_links_only():
     )
 
     assert "https://nitter.top/t.co/abc" not in out
+    assert "https://t.co/abc" in out
     assert "https://example.com/keep" in out
+
+
+@pytest.mark.parametrize("link_style", ["plain", "telegram_md", "qq_official_md"])
+def test_omit_status_url_only_hides_generated_status_link(link_style):
+    tweet = _tw(
+        text="Three.js： https://example.com/docs.",
+        translation="Guide: https://example.net/start.",
+    )
+
+    shown = R.format_tweet(
+        1, "nasa", tweet, link_style=link_style, omit_status_url=False
+    )
+    hidden = R.format_tweet(
+        1, "nasa", tweet, link_style=link_style, omit_status_url=True
+    )
+
+    assert tweet.x_url in shown
+    assert tweet.x_url not in hidden
+    assert tweet.text in hidden
+    assert tweet.translation in hidden
+
+
+def test_passive_preview_keeps_links_and_adjacent_text_in_onebot_node():
+    body = "10. http://Transitions.dev（6.6k⭐）：43 个以上调好的界面转场动效"
+    next_line = "Three.js 和 https://en.wikipedia.org/wiki/Primer_(film)"
+    tweet = _tw(text=f"{body}\n{next_line}")
+
+    nodes = R().build_nodes_for_uin(
+        uin="10001", username="nasa", instance="status-link", tweets=[tweet]
+    )
+    text = "".join(
+        getattr(component, "text", "") for component in nodes.nodes[0].content
+    )
+
+    assert body in text
+    assert next_line in text
+    assert tweet.x_url not in text
 
 
 def test_empty_body_plain_omits_placeholder():
@@ -127,7 +184,7 @@ def test_empty_body_telegram_omits_placeholder():
     )
     assert "（无正文）" not in out
     assert "(无正文)" not in out
-    assert "查看推文" in out.split("\n\n", 1)[0]
+    assert out == "@nasa · 2026-07-23 12:00:00"
 
 
 def test_plain_r1_translation_main_original_quoted():
@@ -146,7 +203,7 @@ def test_plain_r1_translation_main_original_quoted():
     assert parts[0] == "@nasa · 2026-07-23 12:00:00"
     assert parts[1] == "你好世界"
     assert parts[2].startswith("> ")
-    assert "Hello #space world" in parts[2]
+    assert "Hello #space https://t.co/abc world" in parts[2]
     assert parts[1].find("你好") < out.find("> ")
 
 
@@ -176,7 +233,7 @@ def test_hide_original_without_translation_keeps_body():
         link_style="plain",
     )
     assert "原文" not in out
-    assert "Hello #space world" in out
+    assert "Hello #space https://t.co/abc world" in out
 
 
 def test_quote_blocks_skip_blank_source_lines():
@@ -221,7 +278,7 @@ def test_telegram_r1_translation_body_keeps_header():
         0,
         "nasa",
         _tw(translation="你好世界"),
-        omit_status_url=True,
+        omit_status_url=False,
         hide_original_when_translated=False,
         link_style="telegram_md",
     )
@@ -231,7 +288,7 @@ def test_telegram_r1_translation_body_keeps_header():
     parts = out.split("\n\n")
     assert parts[1] == "你好世界"
     assert parts[2].startswith("> ")
-    assert "Hello #space world" in parts[2]
+    assert "Hello #space https://t.co/abc world" in parts[2]
 
 
 def test_time_on_author_line_compact_header():
@@ -242,7 +299,8 @@ def test_time_on_author_line_compact_header():
     assert "时间：" not in out
 
 
-def test_media_only_telegram_header_has_explicit_status_link():
+@pytest.mark.parametrize("omit_status_url", [True, False])
+def test_media_only_telegram_header_respects_omit_status_url(omit_status_url):
     # build_media_only returns components; check author plain text content
     class M:
         path = ""
@@ -255,11 +313,12 @@ def test_media_only_telegram_header_has_explicit_status_link():
         "nasa",
         tweet,
         link_style="telegram_md",
-        omit_status_url=True,
+        omit_status_url=omit_status_url,
     )
     assert comps
     text = getattr(comps[0], "text", None) or str(comps[0])
-    assert "@nasa · [🔗 查看推文](https://x.com/nasa/status/1)" in text
+    expected = "@nasa" if omit_status_url else f"@nasa · [🔗 查看推文]({tweet.x_url})"
+    assert text == expected
     assert "Hello" not in text
 
 
@@ -278,6 +337,7 @@ def test_build_direct_components_strips_source_instance_links():
     assert comps
     text = getattr(comps[0], "text", "")
     assert "https://nitter.example.com" not in text
+    assert "https://x.com/nasa/status/123" in text
     assert "https://example.com/page" in text
 
 
@@ -299,6 +359,7 @@ def test_build_nodes_for_uin_strips_source_instance_links():
     node_content = nodes.nodes[0].content
     text = "".join(getattr(c, "text", "") for c in node_content)
     assert "https://nitter.example.com" not in text
+    assert "https://x.com/nasa/status/123" in text
     assert "https://example.com/page" in text
 
 
@@ -517,7 +578,7 @@ def test_merged_nodes_media_only_single_node_with_author():
     assert (node.uin, node.name) == ("@nasa", "@nasa")
 
 
-def test_default_omit_strips_original_and_translation_urls():
+def test_default_omit_preserves_original_and_translation_urls():
     out = R.format_tweet(
         1,
         "nasa",
@@ -526,9 +587,10 @@ def test_default_omit_strips_original_and_translation_urls():
             translation="hello https://t.co/x",
         ),
     )
-    assert "https://" not in out
+    assert "https://x.com/nasa/status/1" not in out
     assert "原文链接" not in out
-    assert "Hello world" in out
+    assert "Hello https://x.com/a/status/1 world" in out
+    assert "hello https://t.co/x" in out
 
 
 def test_normalize_external_links_rewrites_nitter_quote_urls():
@@ -563,14 +625,14 @@ def test_strip_external_links_removes_localhost_and_orphaned_dashes():
     assert strip_external_links("— http://127.0.0.1:8080/nasa/status/123#m") == ""
 
 
-def test_renderer_omit_status_url_cleans_localhost_quote_dashes():
+def test_renderer_omit_status_url_keeps_restored_localhost_quote():
     tw = _tw(
         text="Great finding!\n— http://localhost/someone/status/123#m",
         username="nasa",
     )
-    out = R.format_tweet(0, "nasa", tw, omit_status_url=True, link_style="plain")
+    out = R.format_tweet(0, "nasa", tw, source="http://localhost", omit_status_url=True)
     assert "http://localhost" not in out
-    assert "—" not in out
+    assert "— https://x.com/someone/status/123" in out
     assert "Great finding!" in out
 
 
@@ -579,10 +641,48 @@ def test_renderer_keep_status_url_normalizes_quote_link():
         text="Great finding!\n— http://localhost:8080/someone/status/123#m",
         username="nasa",
     )
-    out = R.format_tweet(0, "nasa", tw, omit_status_url=False, link_style="plain")
+    out = R.format_tweet(
+        0, "nasa", tw, source="http://localhost:8080", omit_status_url=False
+    )
     assert "http://localhost:8080" not in out
     assert "https://x.com/someone/status/123" in out
     assert "Great finding!" in out
+
+
+def test_nitter_fallback_restores_only_known_mirror_paths():
+    text = (
+        "nitter.net/alice/status/7（引用）；http://[fd00::1]:8080/bob/status/8#m\n"
+        "http://[fd00::1]:8080/about http://nitter-brand.example/bob/status/8\n"
+        "https://example.com/go?next=https://nitter.net/cat/status/9\n"
+        "https://nitter.net/cat/status/9extra http://Transitions.dev（6.6k⭐）：43"
+    )
+    restored = restore_nitter_links(text, "http://[fd00::1]:8080")
+    expected = text.replace("nitter.net/alice/status/7", "https://x.com/alice/status/7")
+    expected = expected.replace(
+        "http://[fd00::1]:8080/bob/status/8#m", "https://x.com/bob/status/8"
+    )
+
+    assert restored == expected
+    assert restore_nitter_links(text, "status-link") == text
+    assert restore_nitter_links(text, "http://[") == text
+
+
+def test_nitter_fallback_preserves_piped_url_boundaries():
+    text = (
+        "https://piped.video/watch?v=abcDEFG1234（回放）。\n"
+        "https://piped.video/watch?v=abcDEFG1234&t=30 https://piped.video/abcDEFG1234?si=abc.\n"
+        "https://example.com/redirect?next=https://piped.video/abcDEFG1234\n"
+        "https://piped.video/watch?v=abc https://piped.video/channel/UC123"
+    )
+    expected = (
+        "https://youtu.be/abcDEFG1234（回放）。\n"
+        "https://youtu.be/abcDEFG1234?t=30 https://youtu.be/abcDEFG1234?si=abc.\n"
+        "https://example.com/redirect?next=https://piped.video/abcDEFG1234\n"
+        "https://piped.video/watch?v=abc https://piped.video/channel/UC123"
+    )
+
+    assert restore_nitter_links(text, "http://nitter:8080") == expected
+    assert restore_nitter_links(text, "status-link") == text
 
 
 def test_normalize_external_links_does_not_rewrite_arbitrary_urls():

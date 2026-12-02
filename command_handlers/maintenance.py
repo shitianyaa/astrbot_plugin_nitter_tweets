@@ -8,9 +8,11 @@ from astrbot.core.star.filter.command import GreedyStr
 try:
     from ..config import config_get
     from ..delivery import TweetSender
+    from ..shared import safe_block_log
 except ImportError:
     from config import config_get
     from delivery import TweetSender
+    from shared import safe_block_log
 
 
 class MaintenanceCommandMixin:
@@ -29,6 +31,37 @@ class MaintenanceCommandMixin:
         event.stop_event()
         self.scheduler.start(reason="status_command")
         await event.send(event.plain_result(await self.scheduler.status_summary()))
+
+    async def _cmd_tweets_pause_impl(
+        self, event: AstrMessageEvent, args, *, paused: bool
+    ):
+        event.stop_event()
+        group_name = " ".join(
+            self._command_tokens(event, args if isinstance(args, str) else "")
+        )
+        try:
+            scope = await self.scheduler.set_push_paused(
+                group_name, paused, origin="聊天指令"
+            )
+        except ValueError:
+            message = "未找到指定分组。请用 /推文状态 查看分组。"
+        except Exception as exc:
+            safe_block_log("warning", f"[NitterTweets] 订阅推送控制保存失败: {exc}")
+            message = (
+                "暂停保存失败，请查看日志并重试。"
+                if paused
+                else "恢复保存失败，暂停状态保持。"
+            )
+        else:
+            if paused:
+                message = f"已暂停订阅推送：{scope}。已提交的平台请求会完成。"
+            elif group_name and self.scheduler._push_paused:
+                message = f"已解除 {scope} 的分组暂停；全局暂停仍然生效。"
+            else:
+                message = (
+                    f"已解除订阅推送暂停：{scope}。受影响的订阅源下次检查先重建基线。"
+                )
+        await event.send(event.plain_result(message))
 
     async def _cmd_tweets_check_impl(
         self,

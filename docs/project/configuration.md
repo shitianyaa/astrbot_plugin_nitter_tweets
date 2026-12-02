@@ -7,7 +7,7 @@
 AstrBot WebUI 的 `tweet_groups` 添加时先选 **博主分组**（`blogger`）、**标签分组**（`tag`）或 **列表分组**（`list`）。
 旧版单一模板 `group`（用户分组）启动时迁移为 `blogger`。
 
-- **抓取与查询**（`basic`）：抓取后端、自建 Nitter、全局转推过滤、手动命令、链接解析与网络参数。
+- **抓取与查询**（`basic`）：抓取后端、自建 Nitter、手动转推过滤、手动命令、链接解析与网络参数。
 - **后台检查**（`schedule`）：后台检查总开关、检查间隔、启动检查和无更新通知。
 - **订阅与发送**（`push`）：推送分组、QQ 合并转发、推送统计与发送间隔。Dashboard 可从这里进入分组订阅管理。
 - **媒体与附件**（`media`）：图片、视频、画质与附件限制。
@@ -46,6 +46,8 @@ AstrBot WebUI 的 `tweet_groups` 添加时先选 **博主分组**（`blogger`）
 
 Dashboard 实例能力诊断一次检查统一 `instances` 的用户 RSS、用户 HTML、搜索和可选 List。URL 留空时按配置顺序测试全部实例；填写 URL 时只测试该站。
 
+`media.max_media_per_tweet` 控制订阅推送中每条推文的媒体数量，手动触发订阅检查也使用此设置。范围 0–12，默认 `0` 表示不限数量，图片和视频是否发送仍由各自开关决定。手动查询、历史重推和聊天链接预览不读取此上限。已有配置数值沿用，`0` 统一按不限数量解释。
+
 ## `tweet_groups`
 
 `tweet_groups` 是订阅和推送目标的主配置。
@@ -62,27 +64,29 @@ Dashboard 实例能力诊断一次检查统一 `instances` 的用户 RSS、用�
 - `push_targets`: 分组推送目标 UMO。
 - `interval_check_enabled`: 是否参与全局间隔检查。
 - `daily_check_times`: 每日检查时间。
-- `filter_reposts_enabled`: 分组级转发过滤子开关，默认 `true`；只有全局同名总开关也开启时才过滤。
+- `filter_reposts_enabled`: 分组转推过滤，默认 `true`，独立生效。
 - `filter_plain_text_enabled`: 是否过滤无作者媒体的纯文本推文。博主 RSS 在转发过滤也开启时改走 `/{user}/media/rss` 相册专线（含合并流），转发过滤关闭时保持主页 RSS 由本地过滤以保留转推；Tag 搜索追加 `filter:media` 服务端过滤并辅以本地兜底；List RSS 仅做本地过滤。手动命令不受影响。
-- `omit_status_url`: 该分组定时发送时去除推文链接（默认 `true`）。开启后不附带原文 URL 明文，并去掉正文/译文中的 http(s)；关闭时普通正文/译文中的外部链接保留，但当前 Nitter 来源实例改写出的同站镜像链接仍会清理。Telegram 在作者头部使用 Markdown 链接到推文，并在底层发送时关闭网页预览。仅媒体模式不调用翻译。
-- `hide_original_when_translated`: 分组级；有译文时隐藏原文（在全局 `show_original_when_translated=true` 时生效）。
+- `omit_status_url`: 该分组定时发送时是否省略插件附加的原帖入口，默认 `true`。正文和译文中的链接照常显示。关闭后，Telegram 在作者行提供「查看推文」，QQ Official Markdown 提供「查看原推」，纯文本版式会附上原帖 URL。Telegram 发送时关闭网页预览。仅媒体模式不调用翻译。
+- `hide_original_when_translated`: 独立控制订阅推送与历史重推有译文时是否隐藏原文；Dashboard 显示为正向开关「有译文时显示原文」。
 - `media_only_enabled`: 分组「推送内容」下拉，支持「完整推文」「仅媒体（保留作者）」「仅媒体（不含文字）」。旧布尔 false/true 分别兼容前两项。两种仅媒体模式均不调用翻译，受全局媒体类型与单条媒体数量上限控制；保留作者模式在全局媒体不可用时沿用完整内容回退，不含文字模式则不发送。后者不附加作者、正文、翻译、链接、概括或无更新提示，仍遵循现有 QQ 合并转发设置，节点昵称和时间由客户端显示。Pages 分组抽屉使用相同下拉，修改草稿后点击页脚保存生效。
-- `send_target_interval` / `send_user_interval`: 分组级发送间隔（秒）；未填时回退全局同名配置，同时用于 Tag/List 订阅源之间的串行抓取间隔。
-- `max_tweets_per_check`: 整个分组单次检查最多推送的不同推文条数（`0` 不限制，范围 0-200）；同组按状态 ID 去重，只准备和发送一次；Blogger、Tag、List 均生效。Tag/List 扫描未完整且找不到旧基准时，`0` 跳过推送并自动重建当前第一页基准，正数按上限推送后再重建；发送准备失败、首屏基准无效或基准写入失败时保留旧水位，发送调用失败则跳过当前批次并推进 seen。
+- `max_tweets_per_check`: 整个分组单次检查最多推送的不同推文条数（新分组默认 20，旧配置沿用原值或原缺省行为，`0` 不限制，范围 0-200）；同组按状态 ID 去重，只准备和发送一次；Blogger、Tag、List 均生效。Tag/List 扫描未完整且找不到旧基准时，`0` 跳过推送并自动重建当前第一页基准，正数按上限推送后再重建；发送准备失败、首屏基准无效或基准写入失败时保留旧水位，发送调用失败则跳过当前批次并推进 seen。
 
-「抓取与查询」中的「全局转推过滤」是后台检查和手动查询的总开关，对应 `basic.filter_reposts_enabled`。后台检查的实际过滤条件为“全局总开关 && 分组子开关”；二者默认均开启，旧分组缺少子开关时按开启处理。全局关闭时任何分组都不能单独强制开启。手动 `/推文` 与 `/推图` 命令亦遵循此全局总开关（手动命令不读取分组子开关）。
+「抓取与查询」中的「手动查询过滤转推」对应 `basic.filter_reposts_enabled`，控制手动 `/推文` 与 `/推图`。订阅推送只读取分组开关。升级时一次性保留各分组原先实际生效的过滤和原文显示设置。
 
 单账号 RSS 确认整轮只有被过滤的转推时，首次检查记录空水位，后续检查保留旧水位；真正的空响应和抓取失败仍按原规则尝试 HTML 后备。
 
+所有分组统一使用全局 `push.send_target_interval` 和 `push.send_user_interval`，后者也用于订阅源之间的串行抓取间隔。
+
 全局 AI：
 
-- `show_original_when_translated`（默认 `true`）：有译文时是否显示原文；关闭则全平台隐藏原文。
+- `show_original_when_translated`（默认 `true`）：手动查询和链接预览有译文时是否显示原文。
 
 全局推送：
 
 | 配置键 | 默认 | 说明 |
 | --- | --- | --- |
-| `send_batch_summary_enabled` | `true` | 是否发送推送统计与概括摘要（例如“📬 默认分组 · 1 位博主 · 1 条新推文”）。关闭后开启极简纯净模式，全链路（定时、间隔、手动命令）不再发送任何批次横幅、合并统计头节点及推文末尾的 📎 附件统计行，仅保留推文核心内容。 |
+| `forward_reject_plain_fallback_enabled` | `false` | 合并转发被平台风控拒收时是否改发纯文本链接兜底；关闭则直接跳过并推进水位。 |
+| `send_batch_summary_enabled` | `true` | 是否发送推送统计与概括摘要（例如“📬 默认分组 · 1 位博主 · 1 条新推文”）。关闭后进入纯净模式，全链路（定时、间隔、手动命令）不再发送批次横幅、合并统计头节点及推文末尾的 📎 附件统计行，仅保留推文核心内容。 |
 | `manual_send_interval` | `0` | 手动命令逐条发送间隔秒数。 |
 | `target_blocked_users` | `[]` | 隐藏列表配置，每项为完整 UMO 与其用户名列表；同一目标跨多个分组共享，命令和 Dashboard 维护，发送阶段按目标过滤。目标 UMO 需完整格式（如 `aiocqhttp:GroupMessage:123`）。 |
 
@@ -99,11 +103,11 @@ Dashboard 实例能力诊断一次检查统一 `instances` 的用户 RSS、用�
   - `false`（默认）：风控拒收时不发送纯文本降级消息，直接略过违规推文，并将相关推文 ID 记入 `delivered_status_ids` 写入 SQLite `seen` 推进水位，避免敏感链接刷屏，同时彻底防止下一轮重复拉取重试；
   - `true`：保留原有行为，合并转发被拒收后向群内发送一条包含推文文字与直链的纯文本降级消息。
 
-`watch_users` 和 `push_targets` 顶层字段是旧版兼容字段，启动后迁移到默认分组。
+`watch_users` 和 `push_targets` 在 `push.tweet_groups` 的各订阅分组中填写。2.3.0 起，移除旧版全局订阅列表的兼容读取和迁移；尚未完成分组迁移的旧配置需先通过旧版插件完成迁移。
 
 后台**博主**检查固定扫描 RSS 首屏约 20 条；首屏未命中上次最多 20 个扫描基准 ID 时按 `Min-Id` 翻页查找基准，按推文 ID 与 seen 做差集收集候选。发送前按整组额度选取最新的不重复推文，超额旧帖标记为已处理；额度为 `0` 时不限制条数。旧配置中的 `scheduled_fetch_limit` 会在迁移时清理，不再作为运行参数。
 
-后台**Tag**检查：每个 `watch_query` 的检索路由由 `fetch_backend` 决定：在 `mix`（默认）或 `fx` 模式下优先使用 FxTwitter 接口搜索，且仅在 `mix` 模式遇到 SafeSearch 404、限流或故障时平滑回退至自建 Nitter HTML 搜索；`nitter` 模式则固定使用 `instances` 的 HTML 搜索。组内串行、订阅源之间按 `send_user_interval` 等待。首轮最多取 20 条建立基准；已有水位时本轮扫描可超过 20 条，并按 `html_max_pages` 翻页到旧水位或游标结束，持久化水位仍最多保存 20 个 ID。达到页数上限仍未命中旧基准时，`max_tweets_per_check=0` 会跳过推送并自动重建当前第一页基准，正数会按上限推送后再重建；首屏没有有效状态 ID、发送准备失败或基准写入失败时保留旧水位，发送调用失败则跳过当前批次并推进 seen。按全局和分组双层开关决定是否过滤转发，可选纯文本/仅媒体，再与 seen（`q:...`）差集后发送新帖（`max_tweets_per_check > 0` 时按该上限截断，默认不限制）。首次有可用结果只 init 不推历史；真正空首轮不初始化 seen 或扫描水位；有原始结果但全被过滤时记录空扫描水位。
+后台**Tag**检查：每个 `watch_query` 的检索路由由 `fetch_backend` 决定：在 `mix`（默认）或 `fx` 模式下优先使用 FxTwitter 接口搜索，且仅在 `mix` 模式遇到 SafeSearch 404、限流或故障时平滑回退至自建 Nitter HTML 搜索；`nitter` 模式则固定使用 `instances` 的 HTML 搜索。组内串行、订阅源之间按 `send_user_interval` 等待。首轮最多取 20 条建立基准；已有水位时本轮扫描可超过 20 条，并按 `html_max_pages` 翻页到旧水位或游标结束，持久化水位仍最多保存 20 个 ID。达到页数上限仍未命中旧基准时，`max_tweets_per_check=0` 会跳过推送并自动重建当前第一页基准，正数会按上限推送后再重建；首屏没有有效状态 ID、发送准备失败或基准写入失败时保留旧水位，发送调用失败则跳过当前批次并推进 seen。按分组开关决定是否过滤转发，可选纯文本/仅媒体，再与 seen（`q:...`）差集后发送新帖（`max_tweets_per_check > 0` 时按该上限截断）。首次有可用结果只 init 不推历史；真正空首轮不初始化 seen 或扫描水位；有原始结果但全被过滤时记录空扫描水位。
 
 后台**List**检查：每个 `watch_list` 优先走 `instances` 的 List RSS（`/i/lists/<id>/rss`，单次约 100 条，含 `Min-Id` 增量游标），按 `Min-Id` 分页到旧水位（同 Blogger RSS）；RSS 发生网络/HTTP 异常或扫描未完成时回退 HTML 翻页（同 Tag 的 `html_max_pages` 约束），扫描完成无新推文时不触发回退。其余过滤、纯文本/仅媒体、`max_tweets_per_check` 和首轮初始化行为与 Tag 一致，seen 键为 `list:<id>`。
 
@@ -115,7 +119,7 @@ Dashboard 实例能力诊断一次检查统一 `instances` 的用户 RSS、用�
 
 新增字段时同步 `_conf_schema.json`、实际读取方、使用说明与测试。全局分组字段在 `CONFIG_GROUP_BY_KEY` 登记，例如 `basic` 的 `http_proxy_scope` 和 `http_proxy_url`。这两项只由抓取客户端读取，默认保留原有网络行为。
 
-只有曾经发布的扁平字段需要加入 `MIGRATABLE_CONFIG_KEYS` 或 `DEFAULT_GROUP_MIGRATION_KEYS` 并保留对应的兼容 schema。仅属于 `tweet_groups` 的字段由 `ScheduleGroup` 和 `SchedulerConfigReader` 解析，是否加入全局映射取决于是否需要兼容旧顶层配置。
+新增配置在对应分组声明。旧版顶层 `watch_users` 和 `push_targets` 以隐藏字段保留，供宿主加载后一次性迁入博主分组。已迁移配置的旧值会清空，订阅以 `tweet_groups` 为准。仅属于 `tweet_groups` 的字段由 `ScheduleGroup` 和 `SchedulerConfigReader` 解析。
 
 ## 媒体传输编码
 
@@ -129,8 +133,9 @@ Base64 单文件上限固定为 8 MB，同时约束图片和视频。旧配置�
 ## 兼容规则
 
 - `config_get()` 优先读取分组对象里的值，再 fallback 到扁平字段。
-- `migrate_legacy_grouped_config()` 将旧扁平全局配置复制到新分组对象。
-- `migrate_default_group_config()` 将旧顶层订阅和默认分组字段迁移到新默认分组；已有 `tweet_groups[].group_id` 保留，缺失时补齐。
+- AstrBot 加载配置时会清理 schema 未声明的字段，2.3.0 起使用五个分组对象中的配置，旧顶层副本会被清理。
+- `_...migrated` 是启动迁移和缓存清理使用的隐藏状态标记，在 schema 中保留以记录完成状态。
+- 旧版全局关注账号及推送目标停止读取和迁移；升级前尚未迁移的扁平订阅配置需先通过旧版插件迁移。已有 `tweet_groups[].group_id` 保留，缺失时补齐。
 - `__template_key` 必须保留，供 AstrBot `template_list` 使用。
 
 ## 文档同步
@@ -142,6 +147,8 @@ Base64 单文件上限固定为 8 MB，同时约束图片和视频。旧配置�
 - 本文件。
 - 相关测试。
 
-## 2.2 升级行为
+## 2.3.0 与 2.2 升级行为
 
-分组重新启用后先重建当前基线。分组额度改为所有订阅源合计，超额旧帖跳过。六项技术参数改用内置值，升级时清理旧自定义值。完整说明见 [2.2 升级行为](../../README.md#22-升级行为)。
+2.3.0 清理已退役的顶层兼容字段，保留旧版顶层订阅的迁移入口，并升级到 SQLite schema v12。新建分组每轮默认最多推送 20 条，`max_media_per_tweet` 默认改为 `0`（不限）且仅约束订阅推送。完整说明见 [2.3.0 升级行为](../../README.md#230-升级行为)。
+
+2.2 版本中分组重新启用基线重建、分组额度改为合计以及六项参数内置说明见 [2.2 升级行为](../../README.md#22-升级行为)。

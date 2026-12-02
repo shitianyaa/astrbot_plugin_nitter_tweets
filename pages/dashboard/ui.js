@@ -22,7 +22,11 @@ function createSelect({ id = "", value = "", options = [] } = {}) {
   root.append(trigger, list);
 
   const labelOf = v => (opts.find(o => o.value === v) || { text: v }).text;
-  function syncTrigger() { labelEl.textContent = labelOf(current); }
+  function syncTrigger() {
+    const text = labelOf(current);
+    labelEl.textContent = text;
+    trigger.title = text;
+  }
   function renderList() {
     list.replaceChildren(...opts.map(o => h("button", {
       type: "button",
@@ -346,12 +350,12 @@ function renderTerminal(container, entries, { title = "probe.sh", empty = "暂�
    7e. 错误追踪终端（macOS 仿苹果黑曜石终端）
    专用于推文发送失败时的 ActionFailed 等错误追踪，支持状态提取、高亮与一键复制。
    ========================================================================== */
-function renderErrorTerminal(rawError, { title = "delivery_error.log", status = "FAILED" } = {}) {
+function renderErrorTerminal(rawError, { title = "delivery_error.log", status = "FAILED", uncertain = false } = {}) {
   const str = String(rawError || "");
   let retcode = "";
   const m = str.match(/retcode[=:]\s*(\d+)/i);
   if (m) retcode = m[1];
-  const exitStatus = retcode ? `EXIT ${retcode}` : status;
+  const exitStatus = uncertain ? "投递待核实" : retcode ? `EXIT ${retcode}` : status;
 
   const copyBtn = h("button", {
     class: "mac-copy-btn",
@@ -397,8 +401,8 @@ function renderErrorTerminal(rawError, { title = "delivery_error.log", status = 
     h("span", { class: "mac-terminal-title mono", text: title }),
     h("div", { class: "mac-terminal-actions" }, [
       copyBtn,
-      h("span", { class: "mac-terminal-status-badge bad" }, [
-        h("span", { class: "status-dot red" }),
+      h("span", { class: `mac-terminal-status-badge ${uncertain ? "warn" : "bad"}` }, [
+        h("span", { class: "status-dot" }),
         h("span", { text: exitStatus }),
       ]),
     ]),

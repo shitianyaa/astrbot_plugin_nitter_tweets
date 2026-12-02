@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import inspect
 
 from astrbot.api import logger
 
@@ -8,6 +9,11 @@ from .default import DefaultDeliveryAdapter
 from .media_transport import apply_memo
 from .outcomes import SendAttempt, SendOutcome
 from .sender_transport import _build_media_segment
+
+try:
+    from ..shared.push_control import before_platform_send
+except ImportError:
+    from shared.push_control import before_platform_send
 
 try:
     from ..shared import safe_call
@@ -138,6 +144,7 @@ class OneBotDeliveryAdapter(DefaultDeliveryAdapter):
         target: str,
     ) -> SendAttempt:
         try:
+            await before_platform_send()
             await call_action(
                 action,
                 **payload,
@@ -221,10 +228,33 @@ class OneBotDeliveryAdapter(DefaultDeliveryAdapter):
         base_payload: dict,
         raw_nodes: list[dict],
     ) -> None:
+        # Validate the callable's arguments before counting a submission.
         try:
-            await call_action(action, **base_payload, messages=raw_nodes)
-        except TypeError:
-            await call_action(action, **base_payload, message=raw_nodes)
+            signature = inspect.signature(call_action)
+        except (TypeError, ValueError):
+            signature = None
+
+        first_error = None
+        for parameter in ("messages", "message"):
+            payload = {**base_payload, parameter: raw_nodes}
+            try:
+                if signature is not None:
+                    signature.bind(action, **payload)
+            except TypeError:
+                if parameter == "messages":
+                    continue
+                if first_error is not None:
+                    raise first_error from None
+                raise
+
+            await before_platform_send()
+            try:
+                await call_action(action, **payload)
+                return
+            except TypeError as exc:
+                if parameter == "message":
+                    raise
+                first_error = exc
 
     async def _send_split_direct_videos_event(
         self, event, username, instance, tweets, **options

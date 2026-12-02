@@ -9,6 +9,11 @@ from urllib.request import url2pathname
 from astrbot.api import logger
 
 try:
+    from ..shared.push_control import before_platform_send
+except ImportError:
+    from shared.push_control import before_platform_send
+
+try:
     from astrbot.api.all import MessageChain
 except ImportError:
     from astrbot.api.event import MessageChain
@@ -316,6 +321,7 @@ async def send_lark_post(
                 )
                 .build()
             )
+            await before_platform_send()
             response = await client.im.v1.message.areply(request)
         else:
             if not receive_id or not receive_id_type:
@@ -334,6 +340,7 @@ async def send_lark_post(
                 )
                 .build()
             )
+            await before_platform_send()
             response = await client.im.v1.message.acreate(request)
 
         if not response.success():
@@ -485,6 +492,7 @@ async def send_lark_text(
                     )
                     .build()
                 )
+                await before_platform_send()
                 response = await client.im.v1.message.areply(request)
             else:
                 if not receive_id or not receive_id_type:
@@ -505,6 +513,7 @@ async def send_lark_text(
                     )
                     .build()
                 )
+                await before_platform_send()
                 response = await client.im.v1.message.acreate(request)
 
             if not response.success():

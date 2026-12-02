@@ -18,7 +18,7 @@ except ImportError:
     from shared.group_ids import DEFAULT_GROUP_ID, LEGACY_GLOBAL_GROUP_ID
 
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 12
 SCAN_ANCHOR_LIMIT = 20
 
 PUSH_HISTORY_V6_COLUMN_ADD_STATEMENTS: dict[str, str] = {
@@ -30,7 +30,7 @@ PUSH_HISTORY_V6_COLUMN_ADD_STATEMENTS: dict[str, str] = {
         "ALTER TABLE push_history ADD COLUMN delivery_error TEXT NOT NULL DEFAULT ''"
     ),
 }
-SQLITE_TABLE_NAMES = {"push_history"}
+SQLITE_TABLE_NAMES = {"push_history", "schedule_delivery"}
 
 
 class SQLiteSchemaMixin:
@@ -146,6 +146,7 @@ class SQLiteSchemaMixin:
 
             # scan_watermarks 表：每个分组账号的连续扫描水位和初始化状态
             self._create_scan_watermarks_table(cursor)
+            self._create_schedule_tables(cursor)
 
             self._create_push_history_table(cursor)
 
@@ -172,6 +173,39 @@ class SQLiteSchemaMixin:
             self._migrate_schema_v9(cursor)
         if stored_version < 10:
             self._migrate_schema_v10(cursor)
+        if stored_version < 11:
+            self._create_schedule_tables(cursor)
+            self._create_scan_watermarks_table(cursor)
+            cursor.execute("""
+                INSERT OR IGNORE INTO schedule_sources (group_id, username, last_success)
+                SELECT group_id, username, updated_at FROM scan_watermarks WHERE initialized = 1
+            """)
+            if self._table_exists(cursor, "seen_tweets"):
+                cursor.execute("""
+                    INSERT OR IGNORE INTO schedule_tweets (group_id, status_id, username, state)
+                    SELECT group_id, status_id, username, 'handled' FROM seen_tweets WHERE handled = 1
+                """)
+            if self._table_exists(cursor, "push_history") and {
+                "group_id",
+                "status_id",
+                "target_umo",
+                "delivery_status",
+                "source",
+                "pushed_at",
+                "id",
+            }.issubset(self._table_columns(cursor, "push_history")):
+                cursor.execute("""
+                    INSERT OR IGNORE INTO schedule_delivery (group_id, status_id, target, state)
+                    SELECT group_id, status_id, target_umo, delivery_status
+                    FROM push_history
+                    WHERE source = 'scheduled' AND target_umo <> ''
+                    ORDER BY pushed_at DESC, id DESC
+                """)
+        if stored_version < 12 and self._table_exists(cursor, "schedule_delivery"):
+            if "history_id" not in self._table_columns(cursor, "schedule_delivery"):
+                cursor.execute(
+                    "ALTER TABLE schedule_delivery ADD COLUMN history_id INTEGER NOT NULL DEFAULT 0"
+                )
         cursor.execute(
             """
             INSERT INTO meta (key, value, updated_at)
@@ -466,6 +500,28 @@ class SQLiteSchemaMixin:
             key_column=("username", "status_id"),
         )
         self._merge_scan_watermarks(cursor, legacy_id, default_id)
+        for table, keys in (
+            ("schedule_sources", "username"),
+            ("schedule_recovery_seen", ("username", "status_id")),
+            ("schedule_tweets", "status_id"),
+            ("schedule_delivery", ("status_id", "target")),
+        ):
+            self._merge_group_key_table(
+                cursor,
+                table=table,
+                legacy_id=legacy_id,
+                default_id=default_id,
+                key_column=keys,
+            )
+        if self._table_exists(cursor, "meta"):
+            cursor.execute(
+                "INSERT OR IGNORE INTO meta (key, value, updated_at) "
+                "SELECT ?, value, updated_at FROM meta WHERE key = ?",
+                (f"push_pause:{default_id}", f"push_pause:{legacy_id}"),
+            )
+            cursor.execute(
+                "DELETE FROM meta WHERE key = ?", (f"push_pause:{legacy_id}",)
+            )
         if self._table_exists(cursor, "push_history"):
             cursor.execute(
                 "UPDATE push_history SET group_id = ? WHERE group_id = ?",
@@ -565,6 +621,18 @@ class SQLiteSchemaMixin:
                       SELECT username, status_id FROM seen_tweets
                       WHERE group_id = ? AND handled = 1
                   )
+                """,
+                (default_id, legacy_id),
+            )
+        if table == "schedule_sources":
+            cursor.execute(
+                """
+                UPDATE schedule_sources AS target
+                SET last_success = MAX(target.last_success, legacy.last_success),
+                    history_cutoff = MAX(target.history_cutoff, legacy.history_cutoff)
+                FROM schedule_sources AS legacy
+                WHERE target.group_id = ? AND legacy.group_id = ?
+                  AND target.username = legacy.username
                 """,
                 (default_id, legacy_id),
             )

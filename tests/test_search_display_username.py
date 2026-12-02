@@ -42,7 +42,7 @@ def test_format_tweet_telegram_header_has_explicit_link_not_query():
         published="",
     )
     text = TweetMessageRenderer.format_tweet(
-        1, "#tag", tweet, link_style="telegram_md", omit_status_url=True
+        1, "#tag", tweet, link_style="telegram_md", omit_status_url=False
     )
     assert text.startswith(
         "@RealUser · [🔗 查看推文](https://x.com/RealUser/status/99)"

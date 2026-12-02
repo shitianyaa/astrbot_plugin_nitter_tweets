@@ -7,12 +7,15 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from dataclasses import asdict
 
 try:
+    from ..media_support.xdown import XdownMediaCandidate
     from ..shared import TweetItem, TweetMedia
     from .records import PushHistoryRecord
     from .sqlite_schema import PUSH_HISTORY_V6_COLUMN_ADD_STATEMENTS
 except ImportError:
+    from media_support.xdown import XdownMediaCandidate
     from shared import TweetItem, TweetMedia
     from storage.records import PushHistoryRecord
     from storage.sqlite_schema import PUSH_HISTORY_V6_COLUMN_ADD_STATEMENTS
@@ -28,11 +31,16 @@ class SQLiteSerdeMixin:
                 "text": tweet.text,
                 "link": tweet.link,
                 "published": tweet.published,
+                "is_retweet": tweet.is_retweet,
+                "media_candidates": [
+                    asdict(candidate) for candidate in tweet.media_candidates
+                ],
                 "media": [
                     {
                         "kind": media.kind,
                         "url": media.url,
                         "duration_seconds": media.duration_seconds,
+                        "fallback_url": media.fallback_url,
                     }
                     for media in tweet.media
                     if media.url
@@ -54,12 +62,19 @@ class SQLiteSerdeMixin:
             text=str(data.get("text") or ""),
             link=str(data.get("link") or ""),
             published=str(data.get("published") or ""),
+            is_retweet=bool(data.get("is_retweet")),
+            media_candidates=[
+                XdownMediaCandidate(**item)
+                for item in data.get("media_candidates", [])
+                if isinstance(item, dict) and item.get("kind") and item.get("url")
+            ],
             media=[
                 TweetMedia(
                     kind=str(item.get("kind") or ""),
                     url=str(item.get("url") or ""),
                     path=None,
                     duration_seconds=item.get("duration_seconds"),
+                    fallback_url=str(item.get("fallback_url") or ""),
                 )
                 for item in data.get("media", [])
                 if isinstance(item, dict) and str(item.get("url") or "")
@@ -101,6 +116,6 @@ class SQLiteSerdeMixin:
     @staticmethod
     def _normalize_delivery_status(value: object) -> str:
         status = str(value or "").strip()
-        if status in {"success", "partial_failed", "failed"}:
+        if status in {"success", "partial_failed", "failed", "uncertain"}:
             return status
         return "success"

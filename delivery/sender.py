@@ -6,6 +6,11 @@ from copy import copy
 from astrbot.api import logger
 
 try:
+    from ..shared.push_control import before_platform_send
+except ImportError:
+    from shared.push_control import before_platform_send
+
+try:
     import httpx
 except ImportError:  # pragma: no cover - optional dependency in some AstrBot envs
     httpx = None
@@ -38,7 +43,7 @@ try:
     from ..rendering import TweetMessageRenderer
     from ..shared import TweetItem, sanitize_sensitive_text
     from .media_transport import MediaTransportPolicy, TransportConfig, TransportMemo
-    from .outcomes import SendAttempt, SendOutcome
+    from .outcomes import UNCERTAIN_DELIVERY_WARNING, SendAttempt, SendOutcome
     from .platforms import PlatformDeliveryRegistry, PlatformResolver
     from .sender_capabilities import SenderCapabilitiesMixin
     from .sender_direct import SenderDirectMixin
@@ -65,6 +70,7 @@ except ImportError:
         TransportConfig,
         TransportMemo,
     )
+    from delivery.outcomes import UNCERTAIN_DELIVERY_WARNING
     from delivery.sender_capabilities import SenderCapabilitiesMixin
     from delivery.sender_direct import SenderDirectMixin
     from delivery.sender_forward import SenderForwardMixin
@@ -87,11 +93,7 @@ class TweetSender(
     # When NapCat/OneBot rejects a forward (often retcode 1200 / res_id fail),
     # recursively split the tweet list and retry smaller merges.
     FORWARD_SPLIT_MIN_TWEETS = 1
-    UNCERTAIN_DELIVERY_WARNING = (
-        "发送状态不确定，已跳过降级重试"
-        "（若因大文件/视频发送超时，建议在配置中将「媒体画质偏好」(media_quality) "
-        "设为 medium/low，或调小「单个媒体大小上限 MB」(media_max_size_mb)）。"
-    )
+    UNCERTAIN_DELIVERY_WARNING = UNCERTAIN_DELIVERY_WARNING
     forward_reject_plain_fallback_enabled: bool = False
     last_send_rejected: bool = False
 
@@ -415,11 +417,11 @@ class TweetSender(
 
         target = umo
         try:
-            sent = await context.send_message(umo, chain)
+            sent = await self._submit_context_message(context, umo, chain)
         except Exception as exc:
             flood_attempt = await self._adapter_flood_control_attempt(
                 adapter,
-                lambda: context.send_message(umo, chain),
+                lambda: self._submit_context_message(context, umo, chain),
                 label,
                 target,
                 exc,
@@ -436,6 +438,11 @@ class TweetSender(
             return SendAttempt(success=False, retryable=True, error=error)
 
         return SendAttempt(success=True)
+
+    @staticmethod
+    async def _submit_context_message(context, umo, chain):
+        await before_platform_send()
+        return await context.send_message(umo, chain)
 
     async def _send_event_chain(
         self,

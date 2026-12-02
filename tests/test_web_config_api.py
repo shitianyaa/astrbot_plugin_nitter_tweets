@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -105,6 +106,18 @@ def test_update_coerces_and_writes_grouped_location():
     assert result["value"] == 15
     assert config["basic"]["default_limit"] == 15
     assert config.saved == 1
+
+
+def test_single_update_preserves_push_switch_sync_warning():
+    host = _Host(_FakeConfig())
+    host.scheduler = SimpleNamespace(
+        _sync_push_switch=AsyncMock(side_effect=OSError("disk full"))
+    )
+    result = asyncio.run(
+        host.update_config_item({"key": "schedule_enabled", "value": False})
+    )
+    assert result["success"] and result["value"] is False
+    assert "推送开关状态同步失败" in result["warning"]
 
 
 def test_batch_update_is_atomic_and_saves_once():

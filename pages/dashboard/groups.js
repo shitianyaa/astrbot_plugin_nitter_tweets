@@ -140,11 +140,24 @@ function renderGroupCards() {
     els.groupsGrid.replaceChildren(h("div", { class: "panel empty-note", text: "暂无分组，点击右上角新建。" }));
     return;
   }
-  els.groupsGrid.replaceChildren(...state.groups.map(g => groupCard(g)));
+  const expandedChecks = new Set(
+    [...els.groupsGrid.querySelectorAll('.gc-push-controls button[aria-expanded="true"]')]
+      .map(button => button.getAttribute("aria-controls")),
+  );
+  els.groupsGrid.replaceChildren(...state.groups.map(g => groupCard(g, expandedChecks)));
 }
 
-function groupCard(g) {
+function groupCard(g, expandedChecks) {
   const d = state.groupDrafts[g.group_id] || snapshotGroup(g);
+  const scheduler = state.overview?.scheduler;
+  const control = scheduler?.push_control?.groups?.[g.group_id];
+  let pushStatus = "运行中";
+  if (control?.paused) pushStatus = "已暂停";
+  else if (!d.enabled) pushStatus = "已停用";
+  else if (control?.pending?.length) pushStatus = "待重建基线";
+  else if (!control) pushStatus = "推送状态暂不可用";
+  else if (!scheduler.running) pushStatus = "调度器未启动";
+  else if (!scheduler.schedule_enabled) pushStatus = "总开关关闭";
   const dirty = isGroupDirty(g.group_id);
   const isTag = g.group_type === "tag";
   const isList = g.group_type === "list";
@@ -157,9 +170,7 @@ function groupCard(g) {
   const invalidTargets = d.invalid_push_targets || [];
   const intervalOn = d.interval_check_enabled !== false;
   const daily = (d.daily_check_times || []).join(", ");
-  const effectiveRepostFilter = g.effective_filter_reposts_enabled ?? g.filter_reposts_enabled ?? true;
-  const repostFilter = g.global_filter_reposts_enabled === false ? "全局已关闭"
-    : effectiveRepostFilter ? "已开启" : "分组已关闭";
+  const repostFilter = d.filter_reposts_enabled ? "已开启" : "已关闭";
   const plainFilter = d.filter_plain_text_enabled ? "仅媒体" : "全部";
   const health = groupHealthInfo(g);
   const preview = sources.slice(0, 8);
@@ -179,8 +190,8 @@ function groupCard(g) {
         dirty ? h("span", { class: "badge badge-warn", text: "未保存" }) : null,
       ]),
       h("span", {
-        class: `gc-badge ${d.enabled ? "active" : "disabled"}`,
-        text: d.enabled ? "● 运行中" : "○ 已停用",
+        class: "gc-badge " + (pushStatus === "运行中" ? "active" : "disabled"),
+        text: pushStatus,
       }),
     ]),
     h("div", { class: "gc-meta-grid" }, [
@@ -266,6 +277,82 @@ function groupCard(g) {
         onClick: e => { e.stopPropagation(); openGroupSheet(g.group_id); },
       }),
     ]),
+    control ? groupPushControls(g.group_id, control, expandedChecks) : null,
+  ]);
+}
+
+function groupPushControls(groupId, control, expandedChecks) {
+  const panelId = `gc-checks-${groupId}`;
+  const expanded = expandedChecks.has(panelId);
+  const sourcesId = `${panelId}-sources`;
+  const previewLimit = 5;
+  const pending = new Set(control.pending || []);
+  const lastSuccess = control.last_success || {};
+  const sources = [...new Set([...pending, ...Object.keys(lastSuccess)])];
+  const remaining = sources.length - previewLimit;
+  const showAll = remaining > 0 && expandedChecks.has(sourcesId);
+  const rows = sources.map((source, index) => {
+    const stamp = Object.hasOwn(lastSuccess, source) ? lastSuccess[source] : null;
+    const awaitingBaseline = pending.has(source);
+    return h("div", { class: "gc-checks-source", hidden: index >= previewLimit && !showAll }, [
+      h("span", { text: source }),
+      h("span", { class: "gc-checks-result" }, [
+        awaitingBaseline ? h("span", { text: "待重建基线" }) : null,
+        stamp ? h("span", { class: "gc-checks-time", text: formatDateTime(stamp), title: "上次成功检查" }) : null,
+      ]),
+    ]);
+  });
+  const sourceList = h("div", {
+    id: sourcesId, class: "gc-checks-sources", tabindex: showAll ? "0" : null,
+  }, rows);
+  const showMoreLabel = `查看其余 ${remaining} 个来源`;
+  const panel = h("div", { id: panelId, class: "gc-checks-panel", hidden: !expanded }, [
+    h("div", { class: "gc-checks-stats" }, [
+      h("span", { text: `历史过滤 ${control.historical_skipped || 0}` }),
+      control.recovery_observed ? h("span", { text: `恢复扫描 ${control.recovery_observed}` }) : null,
+      control.limit_skipped ? h("span", { text: `超额跳过 ${control.limit_skipped}` }) : null,
+      h("span", { text: `待重试 ${control.preparation_retries || 0}` }),
+      h("span", { text: `重试耗尽 ${control.preparation_exhausted || 0}` }),
+    ]),
+    sources.length ? sourceList : h("div", { text: "暂无成功检查记录" }),
+    remaining > 0 ? h("button", {
+      id: `${sourcesId}-toggle`,
+      class: "btn btn-sm gc-checks-more", type: "button",
+      "aria-controls": sourcesId, "aria-expanded": String(showAll),
+      text: showAll ? "收起来源" : showMoreLabel,
+      onClick: e => {
+        e.stopPropagation();
+        const button = e.currentTarget;
+        const reveal = button.getAttribute("aria-expanded") === "false";
+        rows.slice(previewLimit).forEach(row => { row.hidden = !reveal; });
+        if (reveal) sourceList.tabIndex = 0;
+        else {
+          sourceList.removeAttribute("tabindex");
+          sourceList.scrollTop = 0;
+        }
+        button.setAttribute("aria-expanded", String(reveal));
+        button.textContent = reveal ? "收起来源" : showMoreLabel;
+      },
+    }) : null,
+  ]);
+  return h("div", { class: "gc-push-controls" }, [
+    h("div", { class: "gc-push-toolbar" }, [
+      h("button", {
+        id: `${panelId}-toggle`, class: "btn btn-sm gc-checks-toggle", type: "button",
+        "aria-controls": panelId, "aria-expanded": String(expanded),
+        onClick: e => {
+          e.stopPropagation();
+          panel.hidden = !panel.hidden;
+          e.currentTarget.setAttribute("aria-expanded", String(!panel.hidden));
+        },
+      }, [iconEl("chevron", 14), "最近检查"]),
+      h("button", {
+        id: `${panelId}-pause`, class: "btn btn-sm gc-pause-btn", type: "button",
+        text: control.group_paused ? "解除分组暂停" : "暂停推送",
+        onClick: e => { e.stopPropagation(); changePushPause(groupId, !control.group_paused, e.currentTarget); },
+      }),
+    ]),
+    panel,
   ]);
 }
 
@@ -388,13 +475,11 @@ function openGroupSheet(gid) {
       h("div", { class: "editor-grid" }, [
         h("div", { class: "vstack-sm" }, [
           toggleRow(d.filter_reposts_enabled, "过滤转推", v => updateDraft(gid, "filter_reposts_enabled", v)),
-          h("span", { class: "hint-line", text: g.global_filter_reposts_enabled === false
-            ? "全局转推过滤已关闭。本分组的设置会保留，开启全局过滤后生效。"
-            : "由「抓取与查询」中的全局转推过滤控制，引用推文仍保留。" }),
+          h("span", { class: "hint-line", text: "过滤本分组的纯转推，带评论的引用推文仍保留。" }),
         ]),
         h("div", { class: "vstack-sm" }, [
           toggleRow(d.filter_plain_text_enabled, "过滤纯文本推文", v => updateDraft(gid, "filter_plain_text_enabled", v)),
-          h("span", { class: "hint-line", text: "开启后，只推送含作者上传媒体的推文。" }),
+          h("span", { class: "hint-line", text: "开启后跳过纯文字推文，只推送作者自己发了图片、视频或 GIF 的推文。" }),
         ]),
       ]),
       h("label", { class: "field" }, [
@@ -404,16 +489,16 @@ function openGroupSheet(gid) {
           onInput: e => updateDraft(gid, "max_tweets_per_check",
             e.target.value === "" ? "" : Number(e.target.value)),
         }),
-        h("span", { class: "hint-line", text: "0 表示不限量。组内统一选择最新推文，超额旧帖跳过。" }),
+        h("span", { class: "hint-line", text: "填 0 表示不限。每轮统一挑选最新推文，超出名额的旧推文直接跳过。" }),
       ]),
       h("label", { class: "field" }, [
         h("span", { text: "推送内容形式" }),
         contentSelect,
-        h("span", { class: "hint-line", text: "控制入选推文如何发送。两种仅媒体模式都不发正文和译文。「不含文字」也不发作者、链接或提示，无可用媒体时不发送。QQ 合并转发设置仍生效。" }),
+        h("span", { class: "hint-line", text: "选「仅媒体」时不发正文和译文；「不含文字」连作者名、链接和提示也不发，没可用媒体就不发。QQ 合并转发设置仍生效。" }),
       ]),
       h("div", { class: "editor-grid" }, [
         toggleRow(d.omit_status_url, "去除推文链接", v => updateDraft(gid, "omit_status_url", v)),
-        toggleRow(d.hide_original_when_translated, "有译文时隐藏原文", v => updateDraft(gid, "hide_original_when_translated", v)),
+        toggleRow(!d.hide_original_when_translated, "有译文时显示原文", v => updateDraft(gid, "hide_original_when_translated", !v)),
       ]),
     ]),
   ]);
@@ -532,7 +617,7 @@ function renderEntityChips(container, group, draft) {
   const nodes = (draft[field] || []).map(item => {
     const val = entityValue(item);
     return h("span", { class: "chip" }, [
-      iconEl(icon, 12), val,
+      iconEl(icon, 12), h("span", { text: val }),
       h("button", { class: "btn-icon chip-remove", title: "移除", "aria-label": `移除 ${val}`, html: svgIcon("close", 12), onClick: () => {
         if (state.actionBusy) return;
         confirmGroupMutation(group.group_id, {
@@ -553,7 +638,7 @@ function renderEntityChips(container, group, draft) {
   if (!isTag && !isList) {
     (draft.invalid_watch_users || []).forEach(val => {
       nodes.push(h("span", { class: "chip chip-invalid", title: val }, [
-        iconEl(icon, 12), val,
+        iconEl(icon, 12), h("span", { text: val }),
         h("span", { class: "badge badge-danger", text: "无效" }),
         h("button", { class: "btn-icon chip-remove", title: "移除", "aria-label": `移除 ${val}`, html: svgIcon("close", 12), onClick: () => {
           if (state.actionBusy) return;
@@ -1008,7 +1093,7 @@ async function saveGroup(gid, successText = "分组已保存") {
       // update 响应自带最新分组（与 web/groups 同一序列化），原位替换省一次拉取
       state.groups = state.groups.map(g => (g.group_id === res.group.group_id ? res.group : g));
       try {
-        state.overview = await apiGet("web/overview");
+        await reloadOverviewData();
       } catch (err) {
         await reloadGroupState();
       }

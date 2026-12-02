@@ -60,7 +60,7 @@ python scripts/test_video_download.py https://x.com/user/status/123
 python scripts/render_tweet_help.py --output-dir Temp/tweet-help
 ```
 
-脚本生成 `tweet_help.html`、256 色 PNG `tweet_help.png` 和 `evidence.json`。画布宽 1440，高度随内容自适应；渲染时阻止外部请求，并检查字体、指令条目唯一性与顺序、横向溢出、空白图和 PNG 调色板。`tests/test_tweet_help.py` 另校验全部 21 个入口与真实命令注册一致、参数契约及尖括号转义。确认实际图片后，将 PNG 复制到 `rendering/assets/tweet_help.png`；脚本不会自动覆盖随包资源。HTML、检查报告及试渲图片不入库，发布包只需要现有静态 PNG。
+脚本生成 `tweet_help.html`、256 色 PNG `tweet_help.png` 和 `evidence.json`。画布宽 1440，高度随内容自适应；渲染时阻止外部请求，并检查字体、指令条目唯一性与顺序、横向溢出、空白图和 PNG 调色板。`tests/test_tweet_help.py` 另校验所有入口与真实命令注册一致、参数契约及尖括号转义。确认实际图片后，将 PNG 复制到 `rendering/assets/tweet_help.png`；脚本不会自动覆盖随包资源。HTML、检查报告及试渲图片不入库，发布包只需要现有静态 PNG。
 
 ## 运行数据
 

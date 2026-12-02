@@ -195,7 +195,7 @@ class TargetBlacklistTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             schema["push"]["items"]["target_blocked_users"]["type"], "list"
         )
-        self.assertEqual(schema["target_blocked_users"]["type"], "list")
+        self.assertNotIn("target_blocked_users", schema)
         self.assertEqual(schema["_target_blocked_users_list_migrated"]["type"], "bool")
         self.assertTrue(schema["_target_blocked_users_list_migrated"]["invisible"])
 
@@ -538,6 +538,7 @@ class TargetBlacklistTest(unittest.IsolatedAsyncioTestCase):
 
         config = FailingConfig(
             {
+                "_group_content_policy_migrated": True,
                 "push": {
                     "target_blocked_users": [
                         {
@@ -549,7 +550,7 @@ class TargetBlacklistTest(unittest.IsolatedAsyncioTestCase):
                             "blocked_users": ["user_ok"],
                         },
                     ]
-                }
+                },
             }
         )
         scheduler = self._create_scheduler(

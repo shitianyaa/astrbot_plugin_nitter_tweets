@@ -518,8 +518,6 @@ def test_webui_creates_and_updates_list_group():
     assert payload["watch_lists"] == ["12345", "2081623084780671084"]
     assert payload["subscription_label"] == "2 个 List"
     assert payload["filter_reposts_enabled"] is False
-    assert payload["global_filter_reposts_enabled"] is True
-    assert payload["effective_filter_reposts_enabled"] is False
 
 
 def test_webui_list_update_rejects_invalid_and_duplicate_ids():
@@ -573,5 +571,5 @@ def test_status_and_export_render_list_group():
     rendered = "\n".join(lines)
     assert "类型 列表" in rendered
     assert "List ID: 12345" in rendered
-    assert "转发过滤: 开启（全局 开，分组 开）" in rendered
+    assert "转发过滤: 开启" in rendered
     assert "(lists1, List, 1 个): 12345" in exported

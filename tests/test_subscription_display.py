@@ -181,7 +181,7 @@ def test_structured_log_keeps_all_operational_warnings_and_accurate_labels():
     assert "目标黑名单过滤 1 条" in structured
     assert "仅媒体策略跳过 2 条" in structured
     assert "媒体待重试 1 条" in structured
-    assert "基准重建:" in structured
+    assert "扫描未完整，自动重建基准:" in structured
     assert "基准重建失败:" in structured
     assert "token=***" in structured
     assert "无效推送目标: bad-target" in structured
