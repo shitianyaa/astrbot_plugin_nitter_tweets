@@ -43,7 +43,7 @@ try:
     from ..rendering import TweetMessageRenderer
     from ..shared import TweetItem, sanitize_sensitive_text
     from .media_transport import MediaTransportPolicy, TransportConfig, TransportMemo
-    from .outcomes import SendAttempt, SendOutcome
+    from .outcomes import UNCERTAIN_DELIVERY_WARNING, SendAttempt, SendOutcome
     from .platforms import PlatformDeliveryRegistry, PlatformResolver
     from .sender_capabilities import SenderCapabilitiesMixin
     from .sender_direct import SenderDirectMixin
@@ -70,6 +70,7 @@ except ImportError:
         TransportConfig,
         TransportMemo,
     )
+    from delivery.outcomes import UNCERTAIN_DELIVERY_WARNING
     from delivery.sender_capabilities import SenderCapabilitiesMixin
     from delivery.sender_direct import SenderDirectMixin
     from delivery.sender_forward import SenderForwardMixin
@@ -92,11 +93,7 @@ class TweetSender(
     # When NapCat/OneBot rejects a forward (often retcode 1200 / res_id fail),
     # recursively split the tweet list and retry smaller merges.
     FORWARD_SPLIT_MIN_TWEETS = 1
-    UNCERTAIN_DELIVERY_WARNING = (
-        "发送状态不确定，已跳过降级重试"
-        "（若因大文件/视频发送超时，建议在配置中将「媒体画质偏好」(media_quality) "
-        "设为 medium/low，或调小「单个媒体大小上限 MB」(media_max_size_mb)）。"
-    )
+    UNCERTAIN_DELIVERY_WARNING = UNCERTAIN_DELIVERY_WARNING
     forward_reject_plain_fallback_enabled: bool = False
     last_send_rejected: bool = False
 

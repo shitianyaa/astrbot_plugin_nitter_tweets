@@ -48,7 +48,16 @@ try:
         configured_merge_tweet_threshold,
         parse_config_bool,
     )
-    from ..delivery import MergedSendOutcome, SendOutcome, TweetSender
+    from ..delivery import MergedSendOutcome, SendOutcome
+    from ..delivery.outcomes import (
+        ChunkDeliveryReceipt,
+        TweetDeliveryReceipt,
+        build_chunk_receipt,
+        delivery_history_error,
+        delivery_history_ids,
+        delivery_history_status,
+        delivery_is_complete,
+    )
     from ..rendering import TweetMessageRenderer
     from ..shared import TweetItem, format_subscription_source, safe_block_log
     from ..shared.group_ids import DEFAULT_GROUP_NAME, is_default_group
@@ -67,7 +76,16 @@ except ImportError:
         configured_merge_tweet_threshold,
         parse_config_bool,
     )
-    from delivery import MergedSendOutcome, SendOutcome, TweetSender
+    from delivery import MergedSendOutcome, SendOutcome
+    from delivery.outcomes import (
+        ChunkDeliveryReceipt,
+        TweetDeliveryReceipt,
+        build_chunk_receipt,
+        delivery_history_error,
+        delivery_history_ids,
+        delivery_history_status,
+        delivery_is_complete,
+    )
     from rendering import TweetMessageRenderer
     from scheduler.config import ScheduleGroup
     from scheduler.formatting import (
@@ -128,7 +146,7 @@ class SchedulerSendMixin:
             )
             raise PushStopped("push_storage_failed") from exc
         check.pending_submission_ids.clear()
-        completed = {}
+        completed: dict[str, TweetDeliveryReceipt] = {}
         items_by_id = {item[2].status_id: item for item in items}
 
         async def record_submitting(chunk_ids):
@@ -142,17 +160,17 @@ class SchedulerSendMixin:
                 )
                 raise PushStopped("push_storage_failed") from exc
 
-        async def record_completed(chunk_ids, outcome):
-            self._track_chunk_delivery_rows(completed, chunk_ids, outcome)
+        async def record_completed(receipt: ChunkDeliveryReceipt):
+            self._track_chunk_receipt(completed, receipt)
             await self._settle_scheduled_target(
                 group_id,
                 target,
-                [completed[sid] for sid in chunk_ids if sid in completed],
+                [completed[sid] for sid in receipt.status_ids if sid in completed],
                 scope=scope,
                 count_outcomes=False,
             )
             # A later checkpoint can submit the same tweet again.
-            check.pending_submission_ids.difference_update(chunk_ids)
+            check.pending_submission_ids.difference_update(receipt.status_ids)
 
         ids_token = platform_tweet_ids.set(tuple(ids))
         completed_token = platform_chunk_completed.set(record_completed)
@@ -174,41 +192,32 @@ class SchedulerSendMixin:
             platform_submitting.reset(submitting_token)
             platform_chunk_completed.reset(completed_token)
             platform_tweet_ids.reset(ids_token)
-        rows = self._delivery_rows(ids, outcome)
+        receipt = build_chunk_receipt(ids, outcome)
         await self._settle_scheduled_target(
-            group_id, target, [completed.get(row[0], row) for row in rows], scope=scope
+            group_id,
+            target,
+            [completed.get(row.status_id, row) for row in receipt.tweets],
+            scope=scope,
         )
         return outcome
 
-    def _delivery_rows(self, ids, outcome):
-        attempted = getattr(outcome, "attempted_status_ids", None)
-        if attempted is not None:
-            attempted = set(attempted)
-            ids = [sid for sid in ids if sid in attempted]
-        history_ids = set(self._delivery_history_ids(outcome, ids))
-        status = self._delivery_history_status(outcome)
-        error = self._delivery_history_error(outcome)
-        if getattr(outcome, "rejected", False) and not outcome.success:
-            return [
-                (sid, status if sid in history_ids else "failed", error, True)
-                for sid in ids
-            ]
-        return [(sid, status, error, sid in history_ids) for sid in ids]
-
-    def _track_chunk_delivery_rows(self, completed, ids, outcome) -> None:
-        # A replay aggregate can include tweets with different receipts.
-        aggregate = getattr(outcome, "attempted_status_ids", None) is not None
-        for row in self._delivery_rows(ids, outcome):
-            status_id, status, _, record_history = row
-            previous = completed.get(status_id)
+    @staticmethod
+    def _track_chunk_receipt(
+        completed: dict[str, TweetDeliveryReceipt], receipt: ChunkDeliveryReceipt
+    ) -> None:
+        for row in receipt.tweets:
+            previous = completed.get(row.status_id)
             # A later retry can resolve a failure. Keep a confirmed split receipt
             # when an enclosing chunk only reports the aggregate outcome.
             if previous is None or (
-                record_history
-                and status in {"success", "partial_failed", "uncertain"}
-                and (not previous[3] or (previous[1] == "failed" and not aggregate))
+                row.record_history
+                and row.status in {"success", "partial_failed", "uncertain"}
+                and (
+                    not previous.record_history
+                    or (previous.status == "failed" and not receipt.aggregate)
+                )
             ):
-                completed[status_id] = row
+                completed[row.status_id] = row
 
     async def _settle_interrupted_target(
         self, group_id, target, ids, completed, scope, *, error=None
@@ -217,14 +226,18 @@ class SchedulerSendMixin:
         unsent = []
         for sid in ids:
             row = completed.get(sid)
-            if row and row[3] and row[1] != "failed":
+            if row and row.record_history and row.status != "failed":
                 rows.append(row)
             elif sid in self._active_push.pending_submission_ids:
-                rows.append((sid, "uncertain", "发送中断，平台投递结果待核实", True))
+                rows.append(
+                    TweetDeliveryReceipt(
+                        sid, "uncertain", "发送中断，平台投递结果待核实", True
+                    )
+                )
             elif row is not None:
                 rows.append(row)
             elif error is not None:
-                rows.append((sid, "failed", str(error), True))
+                rows.append(TweetDeliveryReceipt(sid, "failed", str(error), True))
             else:
                 unsent.append(sid)
         await self._settle_scheduled_target(group_id, target, rows, unsent, scope=scope)
@@ -242,7 +255,7 @@ class SchedulerSendMixin:
         result = self._active_push.result
         if count_outcomes:
             result.delivery_outcomes.update(
-                state for _, state, _, written in rows if written
+                row.status for row in rows if row.record_history
             )
         result.cleared_delivery_intents += len(unsent)
 
@@ -632,7 +645,7 @@ class SchedulerSendMixin:
                 omit_status_url=omit_status_url,
                 hide_original_when_translated=hide_original_when_translated,
             )
-        completed = {}
+        completed: dict[str, TweetDeliveryReceipt] = {}
         submitted = set()
 
         async def record_submitting(chunk_ids):
@@ -644,9 +657,7 @@ class SchedulerSendMixin:
         ids_token = platform_tweet_ids.set(tweet_ids)
         submitting_token = platform_submitting.set(record_submitting)
         completed_token = platform_chunk_completed.set(
-            lambda chunk_ids, outcome: self._track_chunk_delivery_rows(
-                completed, chunk_ids, outcome
-            )
+            lambda receipt: self._track_chunk_receipt(completed, receipt)
         )
         try:
             outcome = await self.sender.send_merged_to_umo(
@@ -670,14 +681,17 @@ class SchedulerSendMixin:
             platform_chunk_completed.reset(completed_token)
             platform_submitting.reset(submitting_token)
             platform_tweet_ids.reset(ids_token)
-        rows = {row[0]: row for row in self._delivery_rows(tweet_ids, outcome)}
-        rows.update({status_id: row for status_id, row in completed.items() if row[3]})
+        receipt = build_chunk_receipt(tweet_ids, outcome)
+        rows = {row.status_id: row for row in receipt.tweets}
+        rows.update(
+            {row.status_id: row for row in completed.values() if row.record_history}
+        )
         for batch in batches:
             for tweet in batch.tweets:
                 row = rows.get(str(tweet.status_id or ""))
-                if row and row[3]:
+                if row and row.record_history:
                     await self._record_tweet_push_history(
-                        group_id, batch, tweet, umo, "replay", row[1], row[2]
+                        group_id, batch, tweet, umo, "replay", row.status, row.error
                     )
         return outcome
 
@@ -1172,24 +1186,7 @@ class SchedulerSendMixin:
     @classmethod
     def _delivery_history_status_ids(cls, outcome, tweets) -> tuple[str, ...]:
         """Return the tweet IDs that should be persisted for this outcome."""
-        return cls._delivery_history_ids(outcome, cls._status_ids_for_history(tweets))
-
-    @classmethod
-    def _delivery_history_ids(cls, outcome, available) -> tuple[str, ...]:
-        available = tuple(available)
-        if cls._delivery_is_complete(outcome):
-            return available
-        status = str(getattr(outcome, "delivery_status", "") or "").strip().lower()
-        if status != "partial_failed":
-            return available
-        delivered = {
-            str(status_id or "")
-            for status_id in getattr(outcome, "delivered_status_ids", ()) or ()
-            if str(status_id or "")
-        }
-        if not delivered:
-            return available
-        return tuple(status_id for status_id in available if status_id in delivered)
+        return delivery_history_ids(outcome, cls._status_ids_for_history(tweets))
 
     @staticmethod
     def _status_ids_for_history(tweets) -> tuple[str, ...]:
@@ -1199,74 +1196,9 @@ class SchedulerSendMixin:
             if str(getattr(tweet, "status_id", "") or "")
         )
 
-    @staticmethod
-    def _delivery_uncertain(outcome) -> bool:
-        if (
-            getattr(outcome, "uncertain", False)
-            or str(getattr(outcome, "delivery_status", "") or "").strip().lower()
-            == "uncertain"
-            or getattr(outcome, "mode", "") == "uncertain_delivery"
-        ):
-            return True
-        try:
-            warning = getattr(outcome, "warning", "")
-        except Exception:
-            # Optional diagnostic text cannot invalidate the platform receipt.
-            return False
-        return TweetSender.UNCERTAIN_DELIVERY_WARNING in str(warning or "")
-
-    @staticmethod
-    def _delivery_history_status(outcome) -> str:
-        status = str(getattr(outcome, "delivery_status", "") or "").strip().lower()
-        if SchedulerSendMixin._delivery_uncertain(outcome):
-            return "uncertain"
-        if status == "partial_failed":
-            if not SchedulerSendMixin._delivery_is_complete(outcome) and not getattr(
-                outcome, "delivered_status_ids", ()
-            ):
-                return "failed"
-            return status
-        return (
-            "success" if SchedulerSendMixin._delivery_is_complete(outcome) else "failed"
-        )
-
-    @staticmethod
-    def _delivery_history_error(outcome) -> str:
-        status = str(getattr(outcome, "delivery_status", "") or "").strip().lower()
-        if SchedulerSendMixin._delivery_history_status(outcome) == "uncertain":
-            return str(
-                getattr(outcome, "warning", "")
-                or getattr(outcome, "error", "")
-                or "平台回执待核实"
-            )
-        if (
-            SchedulerSendMixin._delivery_is_complete(outcome)
-            and status != "partial_failed"
-        ):
-            return ""
-        if status == "partial_failed":
-            return str(
-                getattr(outcome, "delivery_error", "")
-                or getattr(outcome, "error", "")
-                or ""
-            )
-        return str(
-            getattr(outcome, "delivery_error", "")
-            or getattr(outcome, "error", "")
-            or "send failed"
-        )
-
-    @staticmethod
-    def _delivery_is_complete(outcome) -> bool:
-        """Return whether an outcome counts as a successful delivery."""
-        return (
-            bool(getattr(outcome, "success", False))
-            and not SchedulerSendMixin._delivery_uncertain(outcome)
-            and str(getattr(outcome, "delivery_status", "success") or "success")
-            .strip()
-            .lower()
-            != "failed"
-        )
+    _delivery_history_status = staticmethod(delivery_history_status)
+    _delivery_history_error = staticmethod(delivery_history_error)
+    _delivery_is_complete = staticmethod(delivery_is_complete)
 
     @staticmethod
     def _all_targets_delivered(targets: list[str], batch: PendingTweetBatch) -> bool:

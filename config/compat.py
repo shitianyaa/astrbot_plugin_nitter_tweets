@@ -192,6 +192,9 @@ MIGRATABLE_CONFIG_KEYS = {
     "tweet_groups",
 }
 
+# 宿主启动时按 schema 保留旧值，迁移后清空，避免下次加载重新补键。
+LEGACY_SUBSCRIPTION_KEYS = ("watch_users", "push_targets")
+
 DEFAULT_GROUP_MIGRATION_KEYS = {
     "interval_check_enabled",
     "daily_check_enabled",
@@ -352,12 +355,10 @@ def sanitize_removed_feature_group(group: dict) -> bool:
 
 def migrate_legacy_grouped_config(config) -> bool:
     changed = sanitize_removed_feature_config(config)
-    for container in (config, _dict_get(config, "push", {})):
-        if isinstance(container, dict):
-            for key in ("watch_users", "push_targets"):
-                if key in container:
-                    del container[key]
-                    changed = True
+    if parse_config_bool(_dict_get(config, DEFAULT_GROUP_CONFIG_MIGRATION_KEY, False)):
+        # 旧迁移会保留原始字段，不能用它们覆盖之后的订阅修改。
+        if _clear_legacy_subscription_keys(config):
+            changed = True
     for raw_groups in (
         _dict_get(config, "tweet_groups", []),
         config_get(config, "tweet_groups", []),
@@ -510,9 +511,7 @@ def _numeric_equals(value, expected: float) -> bool:
 
 
 def migrate_default_group_config(config, *, save: bool = True) -> bool:
-    if parse_config_bool(
-        _dict_get(config, DEFAULT_GROUP_CONFIG_MIGRATION_KEY, False), False
-    ):
+    if parse_config_bool(_dict_get(config, DEFAULT_GROUP_CONFIG_MIGRATION_KEY, False)):
         return ensure_tweet_group_template_keys(config, save=save)
 
     raw_groups = config_get(config, "tweet_groups", []) or []
@@ -550,6 +549,34 @@ def migrate_default_group_config(config, *, save: bool = True) -> bool:
         groups = merged_groups
         changed = True
 
+    legacy_subscriptions = {
+        key: _normalize_list(_dict_get(config, key)) for key in LEGACY_SUBSCRIPTION_KEYS
+    }
+    if any(legacy_subscriptions.values()):
+        if default_group is None:
+            default_group = {
+                TWEET_GROUP_TEMPLATE_KEY_FIELD: TWEET_GROUP_TEMPLATE_KEY_BLOGGER,
+                "name": DEFAULT_GROUP_NAME,
+                "group_id": DEFAULT_GROUP_ID,
+            }
+            groups.insert(0, default_group)
+        subscription_group = default_group
+        if (
+            resolve_tweet_group_template_key(default_group)
+            != TWEET_GROUP_TEMPLATE_KEY_BLOGGER
+        ):
+            subscription_group = {
+                TWEET_GROUP_TEMPLATE_KEY_FIELD: TWEET_GROUP_TEMPLATE_KEY_BLOGGER,
+                "name": "旧版博主订阅",
+            }
+            groups.append(subscription_group)
+        for key, value in legacy_subscriptions.items():
+            if value:
+                subscription_group[key] = _merge_list_values(
+                    subscription_group.get(key, []), value
+                )
+        changed = True
+
     legacy_values = {
         key: config_get(config, key)
         for key in DEFAULT_GROUP_MIGRATION_KEYS
@@ -581,6 +608,9 @@ def migrate_default_group_config(config, *, save: bool = True) -> bool:
     if _ensure_tweet_group_template_keys(groups):
         changed = True
     if _ensure_tweet_group_stable_ids(groups):
+        changed = True
+
+    if _clear_legacy_subscription_keys(config):
         changed = True
 
     if not changed:
@@ -686,6 +716,19 @@ def _has_non_empty_config(config, key: str) -> bool:
         if not isinstance(group, dict) or key not in group:
             return False
     return not _is_empty_value(config_get(config, key))
+
+
+def _clear_legacy_subscription_keys(config) -> bool:
+    changed = False
+    push = _dict_get(config, "push", {})
+    for key in LEGACY_SUBSCRIPTION_KEYS:
+        if _dict_has(config, key) and _dict_get(config, key) != []:
+            config[key] = []
+            changed = True
+        if isinstance(push, dict) and key in push:
+            del push[key]
+            changed = True
+    return changed
 
 
 def _is_empty_value(value) -> bool:

@@ -15,7 +15,7 @@ from astrbot.api.all import MessageChain, Plain
 import delivery.telegram as telegram_delivery_module
 import scheduler as scheduler_module
 from delivery import DefaultDeliveryAdapter, TweetSender
-from delivery.outcomes import SendAttempt, SendOutcome
+from delivery.outcomes import SendAttempt, SendOutcome, send_chunk_with_receipts
 from media_support.client import SchedulerFetchResult
 from media_support.xdown import XdownMediaCandidate
 from rendering import TweetMessageRenderer
@@ -23,7 +23,6 @@ from scheduler import NitterTweetScheduler
 from shared.push_control import (
     before_platform_send,
     platform_tweet_ids,
-    send_platform_chunk,
 )
 from shared import TweetItem, TweetMedia, log_buffer
 from storage import SQLiteStorage, StorageAdapter
@@ -1026,6 +1025,48 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         await restored.run_check()
         self.assertEqual([item[3] for item in sender.sent], [["103"]])
 
+    async def test_pause_coincident_with_media_completion_cleans_without_sending(self):
+        config = {
+            "schedule_enabled": True,
+            "tweet_groups": [
+                {
+                    "group_id": "default",
+                    "watch_users": ["NASA"],
+                    "push_targets": ["telegram:FriendMessage:1"],
+                }
+            ],
+        }
+        nitter = _MultiUserNitter({"NASA": [self._make_tweet("NASA", "101")]})
+        media = _BlockingMedia("", expected_attached=1)
+        sender = _Sender()
+        scheduler = self._create_scheduler(
+            config, nitter=nitter, media=media, sender=sender
+        )
+        await scheduler.run_check()
+        seen_before = await scheduler.storage.get_seen_ids("default", "NASA")
+        nitter.tweets_by_user["NASA"].insert(0, self._make_tweet("NASA", "102"))
+
+        original_prepare = scheduler._prepare_immediate_batch
+        prepared_ids = []
+
+        async def prepare_and_pause(batch, target):
+            prepared = await original_prepare(batch, target)
+            prepared_ids.extend(tweet.status_id for tweet in prepared.batch.tweets)
+            await scheduler.set_push_paused("", True)
+            return prepared
+
+        with patch.object(scheduler, "_prepare_immediate_batch", prepare_and_pause):
+            result = await asyncio.wait_for(scheduler.run_check(), 3)
+
+        self.assertEqual(prepared_ids, ["102"])
+        self.assertEqual(result.skipped_reason, "push_paused")
+        self.assertEqual(result.platform_submissions, 0)
+        self.assertEqual(sender.sent, [])
+        self.assertEqual(
+            await scheduler.storage.get_seen_ids("default", "NASA"), seen_before
+        )
+        self.assertEqual(media.cleaned_ids, ["102"])
+
     async def test_pause_write_failure_leaves_active_check_running(self):
         target = "telegram:FriendMessage:1"
         nitter = _MultiUserNitter({"NASA": [self._make_tweet("NASA", "101")]})
@@ -1182,7 +1223,7 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
                             delivered_status_ids=(ids[0],),
                         )
 
-                    await send_platform_chunk(tuple(ids[:2]), partial)
+                    await send_chunk_with_receipts(tuple(ids[:2]), partial)
                     ids = ids[2:]
                 for sid in ids:
                     if len(self.submitted) == 2 and not next_chunk.is_set():
@@ -1194,7 +1235,7 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
                         self.submitted.append(sid)
                         return SendOutcome(success=True)
 
-                    await send_platform_chunk((sid,), submit)
+                    await send_chunk_with_receipts((sid,), submit)
                 return SendOutcome(success=True, mode="full_forward")
 
         config = {
@@ -1249,7 +1290,7 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
                             await release.wait()
                             return SendOutcome(success=True)
 
-                        await send_platform_chunk((tweet.status_id,), submit)
+                        await send_chunk_with_receipts((tweet.status_id,), submit)
                 return SendOutcome(success=True, mode="full_forward")
 
         nitter = _MultiUserNitter({"NASA": [self._make_tweet("NASA", "101")]})
@@ -1369,9 +1410,9 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
                     fallback_submitted.set()
                     await asyncio.Event().wait()
 
-                await send_platform_chunk(("104",), success)
-                await send_platform_chunk(("103", "102"), failure)
-                await send_platform_chunk(("102",), fallback)
+                await send_chunk_with_receipts(("104",), success)
+                await send_chunk_with_receipts(("103", "102"), failure)
+                await send_chunk_with_receipts(("102",), fallback)
 
         nitter = _MultiUserNitter({"NASA": [self._make_tweet("NASA", "101")]})
         scheduler = self._create_scheduler(

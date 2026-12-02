@@ -629,6 +629,18 @@
       }
     }
   },
+  "watch_users": {
+    "description": "旧版顶层关注账号（升级迁移专用）",
+    "type": "list",
+    "default": [],
+    "invisible": true
+  },
+  "push_targets": {
+    "description": "旧版顶层推送目标（升级迁移专用）",
+    "type": "list",
+    "default": [],
+    "invisible": true
+  },
   "_legacy_grouped_config_migrated": {
     "description": "Legacy grouped config migration completed",
     "type": "bool",

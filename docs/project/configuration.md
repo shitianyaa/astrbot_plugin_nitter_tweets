@@ -119,7 +119,7 @@ Dashboard 实例能力诊断一次检查统一 `instances` 的用户 RSS、用�
 
 新增字段时同步 `_conf_schema.json`、实际读取方、使用说明与测试。全局分组字段在 `CONFIG_GROUP_BY_KEY` 登记，例如 `basic` 的 `http_proxy_scope` 和 `http_proxy_url`。这两项只由抓取客户端读取，默认保留原有网络行为。
 
-新增配置在对应分组声明。旧版顶层字段已从 schema 移除，仅属于 `tweet_groups` 的字段由 `ScheduleGroup` 和 `SchedulerConfigReader` 解析。
+新增配置在对应分组声明。旧版顶层 `watch_users` 和 `push_targets` 以隐藏字段保留，供宿主加载后一次性迁入博主分组。已迁移配置的旧值会清空，订阅以 `tweet_groups` 为准。仅属于 `tweet_groups` 的字段由 `ScheduleGroup` 和 `SchedulerConfigReader` 解析。
 
 ## 媒体传输编码
 
@@ -149,6 +149,6 @@ Base64 单文件上限固定为 8 MB，同时约束图片和视频。旧配置�
 
 ## 2.3.0 与 2.2 升级行为
 
-2.3.0 移除旧版顶层兼容字段声明，升级到 SQLite schema v12；新建分组每轮默认最多推送 20 条，`max_media_per_tweet` 默认改为 `0`（不限）且仅约束订阅推送。完整说明见 [2.3.0 升级行为](../../README.md#230-升级行为)。
+2.3.0 清理已退役的顶层兼容字段，保留旧版顶层订阅的迁移入口，并升级到 SQLite schema v12。新建分组每轮默认最多推送 20 条，`max_media_per_tweet` 默认改为 `0`（不限）且仅约束订阅推送。完整说明见 [2.3.0 升级行为](../../README.md#230-升级行为)。
 
 2.2 版本中分组重新启用基线重建、分组额度改为合计以及六项参数内置说明见 [2.2 升级行为](../../README.md#22-升级行为)。

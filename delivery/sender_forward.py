@@ -10,11 +10,6 @@ from __future__ import annotations
 from astrbot.api import logger
 
 try:
-    from ..shared.push_control import send_platform_chunk
-except ImportError:
-    from shared.push_control import send_platform_chunk
-
-try:
     from astrbot.api.all import MessageChain
 except ImportError:
     from astrbot.api.event import MessageChain
@@ -27,9 +22,10 @@ except ImportError:
 try:
     from ..shared import TweetItem
     from ..shared.observability import sanitize_sensitive_text
-    from .outcomes import SendOutcome
+    from .outcomes import SendOutcome, send_chunk_with_receipts
 except ImportError:
     from delivery import SendOutcome
+    from delivery.outcomes import send_chunk_with_receipts
     from shared import TweetItem
     from shared.observability import sanitize_sensitive_text
 
@@ -462,7 +458,7 @@ class SenderForwardMixin:
         delivered: list[str] = []
         partial_delivery = False
         for item in indexed_chunks:
-            outcome = await send_platform_chunk(
+            outcome = await send_chunk_with_receipts(
                 self._status_ids_from_tweets(item[2]),
                 lambda: self._send_forward_chunk_to_umo(
                     context,
@@ -643,7 +639,7 @@ class SenderForwardMixin:
                 )
                 index = tweet_start_index
                 for offset, part in enumerate(parts):
-                    part_outcome = await send_platform_chunk(
+                    part_outcome = await send_chunk_with_receipts(
                         self._status_ids_from_tweets(part),
                         lambda: self._send_forward_chunk_to_umo(
                             context,

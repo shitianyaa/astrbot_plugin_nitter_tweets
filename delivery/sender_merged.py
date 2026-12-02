@@ -12,11 +12,6 @@ from dataclasses import replace
 from astrbot.api import logger
 
 try:
-    from ..shared.push_control import send_platform_chunk
-except ImportError:
-    from shared.push_control import send_platform_chunk
-
-try:
     from astrbot.api.all import MessageChain
 except ImportError:
     from astrbot.api.event import MessageChain
@@ -29,9 +24,10 @@ except ImportError:
 try:
     from ..rendering import TweetBatch
     from ..shared.observability import sanitize_sensitive_text
-    from .outcomes import MergedSendOutcome, SendAttempt
+    from .outcomes import MergedSendOutcome, SendAttempt, send_chunk_with_receipts
 except ImportError:
     from delivery import MergedSendOutcome, SendAttempt
+    from delivery.outcomes import send_chunk_with_receipts
     from rendering import TweetBatch
     from shared.observability import sanitize_sensitive_text
 
@@ -144,7 +140,7 @@ class SenderMergedForwardMixin:
         rejected_chunk = False
         for indexed_chunk in chunked_batches:
             chunk_ids = self._status_ids_from_batches(indexed_chunk[2])
-            outcome = await send_platform_chunk(
+            outcome = await send_chunk_with_receipts(
                 chunk_ids,
                 lambda: self._send_merged_forward_chunk_to_umo(
                     context,
@@ -453,7 +449,7 @@ class SenderMergedForwardMixin:
                 index = tweet_start_index
                 for offset, part in enumerate(parts):
                     part_ids = self._status_ids_from_batches(part)
-                    part_outcome = await send_platform_chunk(
+                    part_outcome = await send_chunk_with_receipts(
                         part_ids,
                         lambda: self._send_merged_forward_chunk_to_umo(
                             context,
@@ -648,7 +644,7 @@ class SenderMergedForwardMixin:
                 rejected=replay and fallback.rejected,
             )
 
-        fallback = await send_platform_chunk(remaining_ids, send_fallback)
+        fallback = await send_chunk_with_receipts(remaining_ids, send_fallback)
         fallback.delivered_status_ids = self._dedupe_status_ids(
             [*delivered, *fallback.delivered_status_ids]
         )

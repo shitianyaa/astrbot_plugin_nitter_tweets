@@ -36,13 +36,13 @@ async def before_platform_send() -> None:
         checkpoint(submission=True)
 
 
-async def send_platform_chunk(status_ids: tuple[str, ...], send):
+async def send_platform_chunk(status_ids: tuple[str, ...], send, *, receipt):
     """Keep chunk progress available if a later submission is stopped."""
     token = platform_tweet_ids.set(status_ids)
     try:
         outcome = await send()
         if completed := platform_chunk_completed.get():
-            result = completed(status_ids, outcome)
+            result = completed(receipt(status_ids, outcome))
             if inspect.isawaitable(result):
                 await result
         return outcome

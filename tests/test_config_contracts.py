@@ -144,10 +144,14 @@ def test_every_migration_marker_is_declared_invisible():
     assert not wrong_type, f"migration markers must be bool: {wrong_type}"
 
 
-def test_schema_declares_only_config_groups_and_internal_markers():
+def test_schema_declares_only_config_groups_and_migration_fields():
     schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
     groups = {"basic", "schedule", "push", "media", "ai_translation"}
-    assert set(schema) == groups | _migration_keys()
+    legacy_fields = {"watch_users", "push_targets"}
+    assert set(schema) == groups | _migration_keys() | legacy_fields
+    for key in legacy_fields:
+        assert schema[key]["invisible"] is True
+        assert schema[key]["default"] == []
 
 
 def test_grouped_config_survives_host_reload_after_flat_schema_retirement(tmp_path):
@@ -183,6 +187,7 @@ def test_grouped_config_survives_host_reload_after_flat_schema_retirement(tmp_pa
         "default_limit": 2,
         "max_media_per_tweet": 0,
         "watch_users": ["OldAccount"],
+        "push_targets": ["telegram:FriendMessage:2"],
         "tweet_groups": [],
     }
     path = tmp_path / "config.json"
@@ -196,6 +201,7 @@ def test_grouped_config_survives_host_reload_after_flat_schema_retirement(tmp_pa
         saved = json.loads(path.read_text(encoding="utf-8-sig"))
         assert set(saved) == set(schema)
         assert all(saved[key] is True for key in _migration_keys())
+        assert saved["watch_users"] == saved["push_targets"] == []
         for group, values in grouped.items():
             for key, expected in values.items():
                 assert saved[group][key] == expected
@@ -490,24 +496,74 @@ def test_subscription_content_policy_upgrade_is_one_time(tmp_path):
     assert resolve_hide_original_when_translated(config) is True
 
 
-def test_retired_global_subscriptions_do_not_create_or_update_groups():
+@pytest.mark.parametrize(
+    ("group_type", "source_key", "source"),
+    [
+        (None, "", ""),
+        (GROUP_TYPE_BLOGGER, "watch_users", "SpaceX"),
+        (GROUP_TYPE_TAG, "watch_queries", "space"),
+        (GROUP_TYPE_LIST, "watch_lists", "123456"),
+    ],
+)
+def test_legacy_global_subscriptions_survive_host_migration(
+    tmp_path, group_type, source_key, source
+):
+    from astrbot.core.config.astrbot_config import AstrBotConfig
     from config import migrate_default_group_config
 
-    config = _DummyConfig(
-        {
-            "watch_users": ["old"],
-            "push_targets": ["telegram:FriendMessage:1"],
-            "push": {
-                "watch_users": ["old2"],
-                "push_targets": ["telegram:FriendMessage:2"],
-            },
+    schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+    path = tmp_path / "config.json"
+    legacy_target = "telegram:FriendMessage:1"
+    current_target = "telegram:FriendMessage:2"
+    stored = {"watch_users": ["NASA"], "push_targets": [legacy_target]}
+    if group_type:
+        stored["push"] = {
+            "tweet_groups": [
+                {
+                    "__template_key": group_type,
+                    "group_id": "default",
+                    "group_type": group_type,
+                    "name": "现有分组",
+                    source_key: [source],
+                    "push_targets": [current_target],
+                }
+            ]
         }
-    )
+    path.write_text(json.dumps(stored), encoding="utf-8")
+
+    config = AstrBotConfig(str(path), schema=schema)
     migrate_legacy_grouped_config(config)
-    migrate_default_group_config(config)
-    assert SchedulerConfigReader(config, None).schedule_groups() == []
-    assert not {"watch_users", "push_targets"} & config.keys()
-    assert not {"watch_users", "push_targets"} & config["push"].keys()
+    assert migrate_default_group_config(config)
+    saved = json.loads(path.read_text(encoding="utf-8-sig"))
+    assert saved["watch_users"] == saved["push_targets"] == []
+    assert saved[compat.DEFAULT_GROUP_CONFIG_MIGRATION_KEY] is True
+
+    reloaded = AstrBotConfig(str(path), schema=schema)
+    assert not migrate_legacy_grouped_config(reloaded)
+    assert not migrate_default_group_config(reloaded)
+    groups = SchedulerConfigReader(reloaded, None).schedule_groups()
+    default = next(group for group in groups if group.group_id == "default")
+    if group_type in (GROUP_TYPE_TAG, GROUP_TYPE_LIST):
+        assert len(groups) == 2
+        assert default.group_type == group_type
+        assert default.targets == [current_target]
+        assert saved["push"]["tweet_groups"][0][source_key] == [source]
+        blogger = next(
+            group for group in groups if group.group_type == GROUP_TYPE_BLOGGER
+        )
+        assert blogger.group_id != default.group_id
+    else:
+        assert len(groups) == 1
+        blogger = default
+        assert blogger.group_type == GROUP_TYPE_BLOGGER
+    assert blogger.users == (
+        [source, "NASA"] if group_type == GROUP_TYPE_BLOGGER else ["NASA"]
+    )
+    assert blogger.targets == (
+        [current_target, legacy_target]
+        if group_type == GROUP_TYPE_BLOGGER
+        else [legacy_target]
+    )
 
 
 def test_group_send_intervals_only_use_global_config():
