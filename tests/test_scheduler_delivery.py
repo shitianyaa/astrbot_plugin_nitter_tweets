@@ -20,6 +20,7 @@ from media_support.client import SchedulerFetchResult
 from media_support.xdown import XdownMediaCandidate
 from rendering import TweetMessageRenderer
 from scheduler import NitterTweetScheduler
+from scheduler.models import SourceStatus, UserFetchResult
 from shared.push_control import (
     before_platform_send,
     platform_tweet_ids,
@@ -754,6 +755,242 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
             link=f"https://x.com/{username}/status/{status_id}",
             published="",
         )
+
+    async def test_sensitive_filter_is_group_scoped_before_preparation_and_quota(self):
+        for group_type, subscriptions, source in (
+            ("blogger", {"watch_users": ["NASA"]}, "NASA"),
+            ("tag", {"watch_queries": ["#space"]}, "q:#space"),
+            ("list", {"watch_lists": ["12345"]}, "list:12345"),
+        ):
+            with self.subTest(group_type=group_type):
+                groups = [
+                    {
+                        "group_id": f"{group_type}_{mode}",
+                        "group_type": group_type,
+                        "filter_sensitive_enabled": enabled,
+                        "max_tweets_per_check": 2 if enabled else 0,
+                        "push_targets": ["telegram:FriendMessage:1"],
+                        **subscriptions,
+                    }
+                    for mode, enabled in (("filtered", True), ("all", False))
+                ]
+                events = []
+                scheduler = self._create_scheduler(
+                    {
+                        "tweet_groups": groups,
+                        "send_user_interval": 0,
+                        "send_target_interval": 0,
+                    },
+                    media=_RecordingMedia(events),
+                    translator=_RecordingTranslator(events),
+                )
+                fetched = UserFetchResult(
+                    index=0,
+                    username=source,
+                    instance="https://test.example",
+                    tweets=[self._make_tweet("NASA", "100")],
+                    scanned_status_ids=["100"],
+                    anchor_status_ids=["100"],
+                )
+                with patch.object(
+                    scheduler,
+                    "_fetch_group_users",
+                    new=AsyncMock(return_value=[fetched]),
+                ):
+                    for group in groups:
+                        await scheduler.run_check(group_name=group["group_id"])
+                    sensitive = self._make_tweet("NASA", "103")
+                    sensitive.possibly_sensitive = True
+                    ordinary = self._make_tweet("NASA", "102")
+                    ordinary.possibly_sensitive = False
+                    unknown = self._make_tweet("NASA", "101")
+                    fetched.tweets = [sensitive, ordinary, unknown]
+                    fetched.scanned_status_ids = ["103", "102", "101", "100"]
+                    fetched.anchor_status_ids = fetched.scanned_status_ids
+                    result = await scheduler.run_check(group_name=groups[0]["group_id"])
+                    self.assertEqual(
+                        [sid for call in scheduler.sender.sent for sid in call[3]],
+                        ["102", "101"],
+                    )
+                    self.assertEqual(result.sensitive_filtered, 1)
+                    self.assertEqual(result.selected_tweet_count, 2)
+                    self.assertEqual(result.limit_skipped_count, 0)
+                    for sid in ("102", "101"):
+                        self.assertIn(f"translate:{sid}", events)
+                        self.assertIn(f"media:{sid}", events)
+                    self.assertFalse(any("103" in event for event in events))
+                    self.assertIn("filtered_sensitive=1", result.format_log_summary())
+                    self.assertIn(
+                        "过滤敏感推文 1 条", result.format_structured_task_log()
+                    )
+                    self.assertIn("敏感推文过滤: 1 条", result.format_message())
+                    filtered_sends = len(scheduler.sender.sent)
+                    unfiltered = await scheduler.run_check(
+                        group_name=groups[1]["group_id"]
+                    )
+                    self.assertEqual(
+                        [
+                            sid
+                            for call in scheduler.sender.sent[filtered_sends:]
+                            for sid in call[3]
+                        ],
+                        ["103", "102", "101"],
+                    )
+                    self.assertEqual(unfiltered.sensitive_filtered, 0)
+                    history = await scheduler.storage.get_push_history(
+                        groups[1]["group_id"]
+                    )
+                    self.assertIs(
+                        next(
+                            row.tweet for row in history if row.status_id == "103"
+                        ).possibly_sensitive,
+                        True,
+                    )
+                    previous_sends = len(scheduler.sender.sent)
+                    again = await scheduler.run_check(group_name=groups[0]["group_id"])
+                    self.assertEqual(len(scheduler.sender.sent), previous_sends)
+                    self.assertEqual(again.sensitive_filtered, 0)
+
+    async def test_sensitive_filter_uses_marker_from_any_source_in_the_group(self):
+        nitter = _MultiUserNitter(
+            {
+                username: [self._make_tweet(username, "100")]
+                for username in ("NASA", "SpaceX")
+            }
+        )
+        scheduler = self._create_scheduler(
+            {
+                "send_user_interval": 0,
+                "tweet_groups": [
+                    {
+                        "group_id": "shared",
+                        "watch_users": ["NASA", "SpaceX"],
+                        "filter_reposts_enabled": False,
+                        "filter_sensitive_enabled": True,
+                        "push_targets": ["telegram:FriendMessage:1"],
+                    }
+                ],
+            },
+            nitter=nitter,
+        )
+        await scheduler.run_check(group_name="shared")
+        known = self._make_tweet("NASA", "103")
+        known.possibly_sensitive = True
+        nitter.tweets_by_user["NASA"] = [
+            self._make_tweet("NASA", "103"),
+            self._make_tweet("NASA", "102"),
+        ]
+        nitter.tweets_by_user["SpaceX"] = [known]
+        result = await scheduler.run_check(group_name="shared")
+        self.assertEqual(result.sensitive_filtered, 1)
+        self.assertEqual(scheduler.sender.sent[-1][3], ["102"])
+        self.assertEqual(result.filtered_empty_users, ["SpaceX"])
+        seen = await scheduler._get_seen_map("shared")
+        self.assertIn("103", seen["NASA"])
+        self.assertIn("103", seen["SpaceX"])
+
+    async def test_sensitive_filter_finishes_persisted_retry_and_advances_watermark(
+        self,
+    ):
+        sensitive = self._make_tweet("NASA", "110")
+        sensitive.possibly_sensitive = True
+        old_retry = self._make_tweet("NASA", "109")
+        old_retry.possibly_sensitive = True
+        config = {
+            "basic": {"fetch_backend": "nitter"},
+            "tweet_groups": [
+                {
+                    "group_id": "sensitive",
+                    "watch_users": ["NASA"],
+                    "filter_sensitive_enabled": True,
+                    "push_targets": ["telegram:FriendMessage:1"],
+                }
+            ],
+        }
+        nitter = _SchedulerNitter(
+            {
+                "NASA": [
+                    {
+                        "tweets": [self._make_tweet("NASA", "100")],
+                        "scanned_status_ids": ["100"],
+                    },
+                    {
+                        "tweets": [sensitive, self._make_tweet("NASA", "109")],
+                        "scanned_status_ids": ["110", "109", "100"],
+                    },
+                    {
+                        "tweets": [self._make_tweet("NASA", "111")],
+                        "scanned_status_ids": ["111", "110"],
+                    },
+                ]
+            }
+        )
+        scheduler = self._create_scheduler(config, nitter=nitter)
+        await scheduler.run_check(group_name="sensitive")
+        await scheduler.storage.record_prepare_retry(
+            "sensitive",
+            "NASA",
+            old_retry,
+            "https://test.example",
+            ["telegram:FriendMessage:1"],
+            "temporary preparation failure",
+            3,
+        )
+        scheduler.storage.close()
+        restored = self._create_scheduler(config, nitter=nitter)
+        result = await restored.run_check(group_name="sensitive")
+        self.assertEqual(result.sensitive_filtered, 2)
+        self.assertEqual(result.filtered_empty_users, ["NASA"])
+        self.assertEqual(result.source_statuses["NASA"], SourceStatus.FILTERED_EMPTY)
+        self.assertEqual(await restored.storage.get_prepare_retries("sensitive"), {})
+        self.assertEqual(
+            await restored.storage.get_group_scan_watermarks("sensitive"),
+            {"NASA": ["110", "109", "100"]},
+        )
+        self.assertEqual(restored.media.attached, 0)
+        self.assertEqual(restored.sender.sent, [])
+        self.assertEqual(await restored.storage.get_push_history("sensitive"), [])
+        snapshot = await restored.push_control_snapshot()
+        self.assertEqual(snapshot["groups"]["sensitive"]["sensitive_filtered"], 2)
+        await restored.run_check(group_name="sensitive")
+        self.assertEqual(restored.sender.sent[-1][3], ["111"])
+
+    async def test_sensitive_filter_keeps_allowed_preparation_failure_retryable(self):
+        nitter = _MultiUserNitter({"NASA": [self._make_tweet("NASA", "100")]})
+        scheduler = self._create_scheduler(
+            {
+                "tweet_groups": [
+                    {
+                        "group_id": "sensitive",
+                        "watch_users": ["NASA"],
+                        "filter_sensitive_enabled": True,
+                        "push_targets": ["telegram:FriendMessage:1"],
+                    }
+                ]
+            },
+            nitter=nitter,
+        )
+        await scheduler.run_check(group_name="sensitive")
+        sensitive = self._make_tweet("NASA", "103")
+        sensitive.possibly_sensitive = True
+        nitter.tweets_by_user["NASA"][:0] = [sensitive, self._make_tweet("NASA", "102")]
+        with patch.object(
+            scheduler.media,
+            "attach_media",
+            side_effect=RuntimeError("temporary preparation failure"),
+        ):
+            result = await scheduler.run_check(group_name="sensitive")
+        self.assertEqual(result.sensitive_filtered, 1)
+        seen = (await scheduler._get_seen_map("sensitive"))["NASA"]
+        self.assertIn("103", seen)
+        self.assertNotIn("102", seen)
+        self.assertEqual(
+            await scheduler.storage.get_group_scan_watermarks("sensitive"),
+            {"NASA": ["100"]},
+        )
+        self.assertEqual(scheduler.sender.sent, [])
+        await scheduler.run_check(group_name="sensitive")
+        self.assertEqual(scheduler.sender.sent[-1][3], ["102"])
 
     async def test_restart_preserves_receipts_and_only_recovers_submitted_chunks(self):
         class ProcessExit(BaseException):

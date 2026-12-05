@@ -187,6 +187,12 @@
                 "default": true,
                 "hint": "开启后过滤本分组的纯转推，带评论的引用推文仍会保留。"
               },
+              "filter_sensitive_enabled": {
+                "description": "过滤敏感推文",
+                "type": "bool",
+                "default": false,
+                "hint": "仅过滤来源明确标记为敏感的推文；缺少标记时正常推送。"
+              },
               "filter_plain_text_enabled": {
                 "description": "过滤纯文本推文",
                 "type": "bool",
@@ -304,6 +310,12 @@
                 "default": true,
                 "hint": "开启后过滤本分组的纯转推，带评论的引用推文仍会保留。"
               },
+              "filter_sensitive_enabled": {
+                "description": "过滤敏感推文",
+                "type": "bool",
+                "default": false,
+                "hint": "仅过滤来源明确标记为敏感的推文；缺少标记时正常推送。"
+              },
               "filter_plain_text_enabled": {
                 "description": "过滤纯文本推文",
                 "type": "bool",
@@ -419,6 +431,12 @@
                 "type": "bool",
                 "default": true,
                 "hint": "开启后过滤本分组的纯转推，带评论的引用推文仍会保留。"
+              },
+              "filter_sensitive_enabled": {
+                "description": "过滤敏感推文",
+                "type": "bool",
+                "default": false,
+                "hint": "仅过滤来源明确标记为敏感的推文；缺少标记时正常推送。"
               },
               "filter_plain_text_enabled": {
                 "description": "过滤纯文本推文",

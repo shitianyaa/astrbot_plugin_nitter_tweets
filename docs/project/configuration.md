@@ -65,6 +65,7 @@ Dashboard 实例能力诊断一次检查统一 `instances` 的用户 RSS、用�
 - `interval_check_enabled`: 是否参与全局间隔检查。
 - `daily_check_times`: 每日检查时间。
 - `filter_reposts_enabled`: 分组转推过滤，默认 `true`，独立生效。
+- `filter_sensitive_enabled`（默认 `false`）：订阅检查是否跳过来源明确标记 `possibly_sensitive: true` 的推文。缺少标记正常通过，在翻译、媒体准备和推送额度选择前过滤。FxTwitter 提供此标记，当前 Nitter RSS / HTML 缺少标记。
 - `filter_plain_text_enabled`: 是否过滤无作者媒体的纯文本推文。博主 RSS 在转发过滤也开启时改走 `/{user}/media/rss` 相册专线（含合并流），转发过滤关闭时保持主页 RSS 由本地过滤以保留转推；Tag 搜索追加 `filter:media` 服务端过滤并辅以本地兜底；List RSS 仅做本地过滤。手动命令不受影响。
 - `omit_status_url`: 该分组定时发送时是否省略插件附加的原帖入口，默认 `true`。正文和译文中的链接照常显示。关闭后，Telegram 在作者行提供「查看推文」，QQ Official Markdown 提供「查看原推」，纯文本版式会附上原帖 URL。Telegram 发送时关闭网页预览。仅媒体模式不调用翻译。
 - `hide_original_when_translated`: 独立控制订阅推送与历史重推有译文时是否隐藏原文；Dashboard 显示为正向开关「有译文时显示原文」。

@@ -29,6 +29,28 @@ def _make_response(data: bytes, status: int = 200) -> MagicMock:
 
 
 class TestFxTwitterClientRoutesAndGuards:
+    @pytest.mark.parametrize("wrapped", [False, True])
+    @pytest.mark.parametrize(
+        ("marker", "expected"),
+        [
+            (True, True),
+            (False, False),
+            (None, None),
+            ("true", None),
+            ("false", None),
+            (1, None),
+        ],
+    )
+    def test_sensitive_marker_requires_boolean(self, wrapped, marker, expected):
+        payload = {"id": "123", "text": "hello", "author": {"screen_name": "user"}}
+        if marker is not None:
+            payload["possibly_sensitive"] = marker
+        tweet = FxTwitterClient()._tweet_from_payload(
+            {"tweet": payload} if wrapped else payload
+        )
+        assert tweet is not None
+        assert tweet.possibly_sensitive is expected
+
     def test_default_base_url(self):
         client = FxTwitterClient()
         assert client.base_url == DEFAULT_FXTWITTER_BASE_URL

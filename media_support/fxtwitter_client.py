@@ -206,6 +206,11 @@ class FxTwitterClient:
             media=media,
             is_retweet=is_retweet,
             media_candidates=candidates,
+            possibly_sensitive=(
+                tw["possibly_sensitive"]
+                if isinstance(tw.get("possibly_sensitive"), bool)
+                else None
+            ),
         )
 
     def fetch_user_timeline(

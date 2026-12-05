@@ -298,6 +298,9 @@ class SchedulerStatusMixin:
         lines.append(
             f"  转发过滤: {'开启' if group.filter_reposts_enabled else '关闭'}"
         )
+        lines.append(
+            f"  敏感推文过滤: {'开启' if group.filter_sensitive_enabled else '关闭'}"
+        )
         daily_times = group.daily_check_times
         if daily_times:
             formatted_times = ", ".join(

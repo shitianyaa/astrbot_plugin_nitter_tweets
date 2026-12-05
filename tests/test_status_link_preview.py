@@ -31,6 +31,26 @@ from rendering.tweets import TweetMessageRenderer
 from shared.utils import TweetItem, TweetMedia
 
 
+@pytest.mark.parametrize(
+    ("marker", "expected"),
+    [
+        (True, True),
+        (False, False),
+        (None, None),
+        ("true", None),
+        ("false", None),
+        (1, None),
+    ],
+)
+def test_fx_status_preserves_only_boolean_sensitive_marker(marker, expected):
+    link = parse_status_link("https://x.com/user/status/123")
+    assert link is not None
+    payload = {"text": "hello", "possibly_sensitive": marker}
+    tweet = _tweet_from_fx(link, {"tweet": payload})
+    assert tweet is not None
+    assert tweet.possibly_sensitive is expected
+
+
 def test_extract_accepts_common_hosts_and_strips_query():
     text = (
         "see https://x.com/ErroR_eroi/status/2081668333762687236?s=20 "

@@ -636,24 +636,40 @@ def test_renderer_omit_status_url_keeps_restored_localhost_quote():
     assert "Great finding!" in out
 
 
-def test_renderer_keep_status_url_normalizes_quote_link():
+@pytest.mark.parametrize(
+    "source",
+    ["http://localhost:8080", "http://nitter:8080", "https://nitter.example.org"],
+)
+@pytest.mark.parametrize("link_style", ["plain", "telegram_md", "qq_official_md"])
+@pytest.mark.parametrize("omit_status_url", [False, True])
+def test_renderer_normalizes_localhost_quote_links(source, link_style, omit_status_url):
     tw = _tw(
         text="Great finding!\n— http://localhost:8080/someone/status/123#m",
+        translation="Interesting!\n— http://localhost/someone/status/123#m",
         username="nasa",
     )
     out = R.format_tweet(
-        0, "nasa", tw, source="http://localhost:8080", omit_status_url=False
+        0,
+        "nasa",
+        tw,
+        source=source,
+        link_style=link_style,
+        omit_status_url=omit_status_url,
     )
-    assert "http://localhost:8080" not in out
-    assert "https://x.com/someone/status/123" in out
+    assert "localhost" not in out
+    assert out.count("https://x.com/someone/status/123") == 2
     assert "Great finding!" in out
+    assert "Interesting!" in out
 
 
 def test_nitter_fallback_restores_only_known_mirror_paths():
     text = (
         "nitter.net/alice/status/7（引用）；http://[fd00::1]:8080/bob/status/8#m\n"
+        "http://localhost:8080/alice/status/9#m（引用） http://localhost/t.co/Ab9\n"
         "http://[fd00::1]:8080/about http://nitter-brand.example/bob/status/8\n"
+        "http://localhost/about http://localhost/alice/status/9extra\n"
         "https://example.com/go?next=https://nitter.net/cat/status/9\n"
+        "https://example.com/go?next=http://localhost/alice/status/9#m\n"
         "https://nitter.net/cat/status/9extra http://Transitions.dev（6.6k⭐）：43"
     )
     restored = restore_nitter_links(text, "http://[fd00::1]:8080")
@@ -661,9 +677,15 @@ def test_nitter_fallback_restores_only_known_mirror_paths():
     expected = expected.replace(
         "http://[fd00::1]:8080/bob/status/8#m", "https://x.com/bob/status/8"
     )
+    expected = expected.replace(
+        "http://localhost:8080/alice/status/9#m", "https://x.com/alice/status/9"
+    )
+    expected = expected.replace("http://localhost/t.co/Ab9", "https://t.co/Ab9")
 
     assert restored == expected
     assert restore_nitter_links(text, "status-link") == text
+    assert restore_nitter_links(text, "FxTwitter") == text
+    assert restore_nitter_links(text, "") == text
     assert restore_nitter_links(text, "http://[") == text
 
 

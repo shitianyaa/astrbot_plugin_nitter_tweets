@@ -15,6 +15,28 @@ from storage.seen import SeenStore
 
 
 class SQLiteMigrationTest(unittest.IsolatedAsyncioTestCase):
+    def test_sensitive_marker_roundtrip_and_legacy_json(self):
+        for marker in (True, False, None):
+            with self.subTest(marker=marker):
+                tweet = TweetItem(
+                    "post",
+                    "https://x.com/user/status/123",
+                    "",
+                    possibly_sensitive=marker,
+                )
+                restored = SQLiteStorage._deserialize_tweet(
+                    SQLiteStorage._serialize_tweet(tweet)
+                )
+                self.assertIs(restored.possibly_sensitive, marker)
+        for payload in (
+            "{}",
+            '{"possibly_sensitive": "true"}',
+            '{"possibly_sensitive": 1}',
+        ):
+            self.assertIsNone(
+                SQLiteStorage._deserialize_tweet(payload).possibly_sensitive
+            )
+
     async def test_v11_delivery_migration_preserves_inflight_submission(self):
         temp_dir = self.enterContext(TemporaryDirectory())
         path = Path(temp_dir) / "state.db"

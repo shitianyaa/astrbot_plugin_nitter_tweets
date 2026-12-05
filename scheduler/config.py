@@ -133,6 +133,7 @@ class ScheduleGroup:
     filter_reposts_enabled: bool = True
     media_only_mode: str = MEDIA_ONLY_MODES[0]
     baseline_reset_token: str = ""
+    filter_sensitive_enabled: bool = False
 
     @property
     def hide_media_text(self) -> bool:
@@ -455,6 +456,10 @@ class SchedulerConfigReader:
             filter_reposts_enabled=self.parse_bool(
                 raw_group.get("filter_reposts_enabled", True),
                 True,
+            ),
+            filter_sensitive_enabled=self.parse_bool(
+                raw_group.get("filter_sensitive_enabled", False),
+                False,
             ),
         )
 

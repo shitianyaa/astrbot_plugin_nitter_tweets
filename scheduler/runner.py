@@ -1176,6 +1176,37 @@ class NitterTweetScheduler(
             batch.tweets = [
                 tweet for tweet in batch.tweets if tweet.status_id not in handled_set
             ]
+        sensitive_ids = (
+            {
+                tweet.status_id
+                for batch in batches
+                for tweet in batch.tweets
+                if tweet.possibly_sensitive is True
+            }
+            if group.filter_sensitive_enabled
+            else set()
+        )
+        for batch in batches:
+            filtered = [
+                tweet.status_id
+                for tweet in batch.tweets
+                if tweet.status_id in sensitive_ids
+            ]
+            if not filtered:
+                continue
+            await self.storage.mark_schedule_tweets(
+                group.group_id, batch.username, filtered, "sensitive_filtered"
+            )
+            await self._store_incremental_seen_ids(
+                group.group_id, batch.username, filtered, seen_map, handled=True
+            )
+            batch.tweets = [
+                tweet for tweet in batch.tweets if tweet.status_id not in sensitive_ids
+            ]
+            if not batch.tweets:
+                result.filtered_empty_users.append(batch.username)
+                result.source_statuses[batch.username] = SourceStatus.FILTERED_EMPTY
+        result.sensitive_filtered = len(sensitive_ids)
         # The first source owns delivery. Other sources commit their copy only
         # after the owner's selected tweet reaches a terminal send outcome.
         candidates: dict[str, tuple[PendingTweetBatch, int, TweetItem]] = {}
@@ -1511,6 +1542,13 @@ class NitterTweetScheduler(
                 if not isinstance(seen_ids, list):
                     seen_ids = []
                 retry_ids = {tweet.status_id for _, tweet in source_retries}
+                retry_markers = {
+                    tweet.status_id: tweet.possibly_sensitive
+                    for _, tweet in source_retries
+                }
+                for tweet in tweets:
+                    if tweet.possibly_sensitive is None:
+                        tweet.possibly_sensitive = retry_markers.get(tweet.status_id)
                 tweet_ids = {tweet.status_id for tweet in tweets}
                 tweets = [
                     *tweets,
@@ -1762,7 +1800,8 @@ class NitterTweetScheduler(
                 await self._set_scan_watermark(
                     group.group_id, username, anchor_status_ids
                 )
-                result.source_statuses[username] = SourceStatus.UPDATED
+                if username not in result.filtered_empty_users:
+                    result.source_statuses[username] = SourceStatus.UPDATED
 
             if (
                 not recovering
@@ -1779,6 +1818,7 @@ class NitterTweetScheduler(
                 "historical_skipped": result.historical_skipped,
                 "recovery_observed": result.recovery_observed,
                 "limit_skipped": result.limit_skipped_count,
+                "sensitive_filtered": result.sensitive_filtered,
                 "preparation_retries": result.media_only_retrying,
                 "preparation_exhausted": result.prepare_exhausted,
                 "delivery_attempts": result.pushed_target_attempts,

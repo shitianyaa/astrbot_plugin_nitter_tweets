@@ -525,6 +525,11 @@ def _tweet_from_fx(link: StatusLink, data: dict[str, Any]) -> TweetItem | None:
         published=published,
         media=media,
         media_candidates=candidates,
+        possibly_sensitive=(
+            tw["possibly_sensitive"]
+            if isinstance(tw.get("possibly_sensitive"), bool)
+            else None
+        ),
     )
 
 

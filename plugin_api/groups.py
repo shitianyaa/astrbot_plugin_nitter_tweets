@@ -81,6 +81,7 @@ class WebUIGroupEditor:
                 "interval_check_enabled": True,
                 "daily_check_times": [],
                 "filter_reposts_enabled": True,
+                "filter_sensitive_enabled": False,
                 "filter_plain_text_enabled": False,
                 "max_tweets_per_check": 20,
                 "media_only_enabled": MEDIA_ONLY_MODES[0],
@@ -176,6 +177,12 @@ class WebUIGroupEditor:
             data.get(
                 "filter_reposts_enabled",
                 raw_group.get("filter_reposts_enabled", True),
+            )
+        )
+        raw_group["filter_sensitive_enabled"] = self._bool(
+            data.get(
+                "filter_sensitive_enabled",
+                raw_group.get("filter_sensitive_enabled", False),
             )
         )
         raw_group["filter_plain_text_enabled"] = self._bool(

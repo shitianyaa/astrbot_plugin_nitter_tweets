@@ -60,6 +60,7 @@ class TweetItem:
     translation: str = ""
     is_retweet: bool = False
     media_candidates: list[XdownMediaCandidate] = field(default_factory=list)
+    possibly_sensitive: bool | None = None
 
     @property
     def status_id(self) -> str:
@@ -320,7 +321,9 @@ def restore_nitter_links(text: str, instance: str) -> str:
 
     if ":" in host:
         host = f"[{host}]"
-    mirror_hosts = "|".join(re.escape(name) for name in {host, "nitter.net"})
+    mirror_hosts = "|".join(
+        re.escape(name) for name in {host, "nitter.net", "localhost"}
+    )
     mirror_link = re.compile(
         rf"{_LINK_START}(?:https?://)?(?:{mirror_hosts})\.?(?::[0-9]+)?/"
         r"(?:([a-z0-9_]{1,15})/status(?:es)?/([0-9]+)(?:#m(?!\w))?"

@@ -32,6 +32,7 @@ class SQLiteSerdeMixin:
                 "link": tweet.link,
                 "published": tweet.published,
                 "is_retweet": tweet.is_retweet,
+                "possibly_sensitive": tweet.possibly_sensitive,
                 "media_candidates": [
                     asdict(candidate) for candidate in tweet.media_candidates
                 ],
@@ -63,6 +64,11 @@ class SQLiteSerdeMixin:
             link=str(data.get("link") or ""),
             published=str(data.get("published") or ""),
             is_retweet=bool(data.get("is_retweet")),
+            possibly_sensitive=(
+                data["possibly_sensitive"]
+                if isinstance(data.get("possibly_sensitive"), bool)
+                else None
+            ),
             media_candidates=[
                 XdownMediaCandidate(**item)
                 for item in data.get("media_candidates", [])

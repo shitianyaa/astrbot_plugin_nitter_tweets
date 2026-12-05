@@ -593,6 +593,36 @@ def test_group_send_intervals_only_use_global_config():
     assert group.send_user_interval == 8.0
 
 
+def test_group_sensitive_filter_defaults_off_in_all_templates():
+    schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+    templates = schema["push"]["items"]["tweet_groups"]["templates"]
+    reader = SchedulerConfigReader(_DummyConfig({"tweet_groups": []}), context=None)
+    for group_type, subscriptions in (
+        (GROUP_TYPE_BLOGGER, {"watch_users": ["NASA"]}),
+        (GROUP_TYPE_TAG, {"watch_queries": ["#foo"]}),
+        (GROUP_TYPE_LIST, {"watch_lists": ["12345"]}),
+    ):
+        field = templates[group_type]["items"]["filter_sensitive_enabled"]
+        assert field["default"] is False
+        assert field["type"] == "bool"
+        base = {"group_id": "sensitive", "group_type": group_type, **subscriptions}
+        for value, expected in (
+            (None, False),
+            (True, True),
+            (False, False),
+            ("false", False),
+        ):
+            raw = dict(base)
+            if value is not None:
+                raw["filter_sensitive_enabled"] = value
+            group = reader.parse_schedule_group(raw, index=1, log_invalid_targets=False)
+            assert group is not None
+            assert group.filter_sensitive_enabled is expected
+    assert (
+        reader.global_group(log_invalid_targets=False).filter_sensitive_enabled is False
+    )
+
+
 def test_group_repost_filter_defaults_true_and_accepts_explicit_false():
     reader = SchedulerConfigReader(_DummyConfig({"tweet_groups": []}), context=None)
     group_inputs = (
