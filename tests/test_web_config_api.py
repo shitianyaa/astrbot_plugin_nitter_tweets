@@ -62,6 +62,9 @@ def test_schema_renders_groups_only_with_values():
     by_key = {i["key"]: i for i in basic["items"]}
     # 值:分组值优先于 schema default
     assert by_key["default_limit"]["value"] == 7
+    sensitive = by_key["filter_manual_and_preview_sensitive_enabled"]
+    assert sensitive["type"] == "bool"
+    assert sensitive["value"] is True
     # 未配置项回落到 schema default
     assert by_key["request_timeout"]["value"] == _schema_default(
         "basic", "request_timeout"

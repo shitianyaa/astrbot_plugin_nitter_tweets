@@ -116,7 +116,7 @@ seen 按 `group_id + 订阅源 + status_id` 隔离。同一条推文进入不同
 
 ### FxTwitter 线路报 404，实际是什么问题？
 
-FxTwitter 公共 API 对匿名调用有单 IP 频控，超限时常以 HTTP 404 的形式表现而非标准的 429（社区观察约每小时 150 次/IP，非官方承诺数字）。它与 Tag 搜索命中 SafeSearch 的 404 是两类问题：SafeSearch 404 只出现在敏感词/NSFW 搜索场景，且 `mix` 模式会自动回退自建 Nitter HTML 搜索；频控 404 则是整条 FxTwitter 线路持续失败（`fx` 纯模式最明显，`mix` 模式下会整体回退到自建实例）。
+FxTwitter 公共 API 对匿名调用有单 IP 频控，超限时常以 HTTP 404 的形式表现而非标准的 429（社区观察约每小时 150 次/IP，非官方承诺数字）。搜索还可能因上游接口不可用而返回 HTTP 503，普通关键词和标签都可能受影响。`mix` 模式下请求失败会回退到自建 Nitter，`fx` 模式会报告失败。
 
 缓解方式：适当增大检查间隔（`check_interval_minutes`）、减少博主与标签订阅数量以降低单位时间请求数，或将 `fetch_backend` 切为 `nitter` 完全走自建实例。
 

@@ -98,7 +98,7 @@ flowchart TD
 | 页面 | 作用 |
 | --- | --- |
 | `控制台总览` | 分别查看博主订阅、搜索订阅和 List 数量、当前活动检查进度与待恢复订阅源、重复/无效订阅、无效推送目标、全局配置诊断和已配置实例；支持一键暂停或恢复全局订阅推送，「需要关注」诊断条目可一键跳转对应分组；本地媒体缓存指标卡显示磁盘占用与图片/视频构成。 |
-| `分组订阅管理` | 推送分组卡片网格（带健康徽标：存在需注意问题时显示黄点，悬停可见原因），卡片上可直接暂停/恢复推送、启停、删除与查看「最近检查」（含恢复扫描、历史过滤、超额跳过计数及待重建基线提示），点卡片打开右侧抽屉编辑；支持创建博主、标签或列表分组，编辑 `name`、`enabled`、`interval_check_enabled`、`daily_check_times`、`filter_reposts_enabled`、`filter_sensitive_enabled`、`filter_plain_text_enabled`、`push_targets` 和对应的 `watch_users`、`watch_queries`、`watch_lists`。类型创建后不可修改；每个目标下还可维护跨分组共享的作者黑名单。 |
+| `分组订阅管理` | 推送分组卡片网格（带健康徽标：存在需注意问题时显示黄点，悬停可见原因），卡片上可直接暂停/恢复推送、启停、删除与查看「最近检查」（含恢复扫描、历史过滤、超额跳过计数及待重建基线提示），点卡片打开右侧抽屉编辑；支持创建博主、标签或列表分组，编辑 `name`、`enabled`、`interval_check_enabled`、`daily_check_times`、`filter_reposts_enabled`、`filter_plain_text_enabled`、`push_targets` 和对应的 `watch_users`、`watch_queries`、`watch_lists`。类型创建后不可修改。博主分组可设置 `filter_sensitive_enabled`。每个目标下还可维护跨分组共享的作者黑名单。 |
 | `推送历史` | 查看成功、部分送达、投递待核实或发送失败历史；默认每页 20 条，可选 20、50、100 或 150 条，切换条数立即查询并回到第一页；支持按分组、订阅源、投递状态和每页数量筛选，多个推送目标合并展示，可选择当前分组当前推送目标重新推送，也支持多选/全选本页批量重推（见下文）；可手动检测已推送但当前配置不存在的 `group_id`，确认后清理该分组运行数据。 |
 | `实例节点` | 管理员一次检查统一 `instances` 中每个自建 Nitter 的用户 RSS、用户 HTML、搜索和可选 List 能力，各能力附相对耗时条便于横向对比，并提供真实插件日志终端；URL 留空测试全部实例，填写 URL 只测试该站。「已配置」按钮原样显示完整实例地址（含密钥路径），点击可填入测试框。不写入配置或推送记录。 |
 | `存储运维` | 媒体缓存占用分布（图片/视频/其他构成）与「清空全部媒体缓存」；各分组已读去重记录数与「重置推送记录」（重置后下次检查可能重复发送，需二次确认）。清理与重置不会删除关注账号、推送目标或媒体文件。 |
@@ -143,6 +143,7 @@ AstrBot 设置界面分为「抓取与查询」「后台检查」「订阅与发
 | `default_limit` | 手动 `/推文` 和 `/镜像测试` 未填写数量时的默认获取条数；填写数量时不额外截断。 |
 | `cooldown_seconds` | 同一会话同一用户的命令冷却时间。 |
 | `filter_reposts_enabled` | 手动 `/推文`、`/推图` 的转推过滤开关，默认开启。带评论的引用推文仍会保留。订阅推送由各分组独立设置。 |
+| `filter_manual_and_preview_sensitive_enabled` | 链接预览和手动查询共用的敏感过滤开关，默认开启。覆盖自动解析链接、`/推文`、`/推图`、`/推文搜索`、`/推文搜图`。只有 `possibly_sensitive: true` 会被过滤，命中条数写入任务日志。仅 Nitter 时新查到的结果缺少标记，链接解析仍可从 FxTwitter 取得标记。 |
 | `auto_parse_tweet_links_enabled` | 是否被动解析聊天中的公开 X/Twitter status 链接，默认关闭。开启后无需命令；忽略 Bot 自身消息；翻译与「有译文时显示原文」跟随全局；不写 seen/push history；不受订阅、冷却和全局图/视频开关限制。同会话同帖约 60 秒防抖，单条消息最多 3 个不同链接。勿与同类链接解析插件同时开启以免重复回复。 |
 | `link_preview_arbiter_enabled` | 跨 Bot 仲裁，默认开启。OneBot 群聊中多个同类 Bot 只有赢的 Bot 解析回复，避免重复。通过 QQ 表情回应实现（会给消息贴永久表情标记）。单 Bot 环境可关闭以省去约 1s 延迟。协议移植自 [astrbot_plugin_parser](https://github.com/Zhalslar/astrbot_plugin_parser) 的 EmojiLikeArbiter。 |
 
@@ -204,7 +205,7 @@ AstrBot 设置界面分为「抓取与查询」「后台检查」「订阅与发
 | `max_tweets_per_check` | 整个分组单次检查最多推送的推文条数；`0` 表示不限制，范围 0-200。新建分组默认 20，旧分组沿用原值。适用于爆发式更新场景，避免一次推送过多消息。被截断的较旧推文会标记 seen，不会在下轮重新推送；Tag/List 扫描未完整且找不到旧基准时，`0` 会跳过推送并自动重建第一页基准，正数会按上限推送后再重建基准，旧积压可能被跳过。 |
 | `filter_reposts_enabled` | 本分组独立控制转推过滤，默认开启；缺省按开启处理。Blogger 按转推标记及主链接作者过滤，List RSS 按标题标记、HTML 按页面标记过滤。 |
 | `hide_original_when_translated` | 本分组有译文时隐藏原文，默认关闭；Dashboard 显示为「有译文时显示原文」。 |
-| `filter_sensitive_enabled` | 本分组是否过滤敏感推文，默认关闭。仅在来源提供 `possibly_sensitive: true` 时跳过；`false`、缺失或非布尔标记正常通过。适用于订阅检查（含手动触发），在翻译、媒体准备和额度选择前过滤。FxTwitter 支持此标记，当前 Nitter RSS / HTML 缺少标记，正常放行。 |
+| `filter_sensitive_enabled` | 仅博主分组显示，默认关闭。订阅检查（含手动触发）在翻译、媒体准备和额度选择前跳过带 `possibly_sensitive: true` 的推文。`false`、缺失或非布尔标记正常放行。仅 Nitter 或混合模式回退到 Nitter 时，新推文缺少标记。 |
 | `filter_plain_text_enabled` | 是否过滤没有当前作者上传图片、视频或 GIF 的纯文本推文；只影响该分组的后台检查，手动 `/推文`、`/镜像测试` 不受影响。开启后底层自动走云端优化：tag 分组搜索追加 `filter:media`（推特云端过滤），blogger 分组在转发过滤也开启时 RSS 切换为 `/{user}/media/rss` 相册专线（含合并流 `/{user1,user2}/media/rss`），转发过滤关闭时保持主页 RSS 由本地过滤以保留转推；list 分组维持本地过滤（无相册端点）。 |
 | `media_only_enabled` | 「推送内容」下拉：完整推文（默认）/ 仅媒体（保留作者）/ 仅媒体（不含文字）。旧 false/true 自动对应前两项。两种仅媒体模式不发送正文和翻译，受全局媒体类型开关和 `max_media_per_tweet` 控制；保留作者模式在全局媒体不可用时沿用完整内容回退，不含文字模式则不发送。后者只发图片、视频或 GIF，不附加作者、推文时间、链接、概括或无更新提示。QQ 合并转发仍按原阈值执行，节点昵称和时间由客户端显示。Pages 分组抽屉同样提供三档选择，点击页脚保存生效；手动命令和历史重推不受影响。 |
 
@@ -299,7 +300,7 @@ Dashboard 分组的「最近检查」分别显示恢复扫描观察到的推文�
 - 后台检查保存上一轮首屏最多 20 个精确基准 ID，并用最近 300 条 seen ID 做逐条去重。当前首屏未命中基准组中的任意 ID 时才按 `Min-Id` 继续翻页；命中基准前的候选还要通过持久处理记录及历史时间筛选，命中位置及其后的旧内容不参与比较。Tag/List 在页数用尽仍未命中旧基准时，按 `max_tweets_per_check` 处理并在安全条件满足后自动用当前第一页基准重建；发送准备失败、基准无效或基准写入失败时保留旧水位，发送调用失败则按本轮跳过并推进 seen。
 - `watch_users`、`push_targets` 和分组定时设置在 `push.tweet_groups` 中配置。每个分组独立运行并保存自己的推送记录。
 - Blogger、Tag、List 后台检查按各自分组的 `filter_reposts_enabled` 过滤转推，默认开启。
-- 各分组可开启 `filter_sensitive_enabled`，仅跳过来源明确标记的敏感推文。过滤项按本组已处理记录，不占推送额度；缺少标记时放行，不额外查询或识图。手动查询、链接预览和显式历史重推沿用各自现有规则。
+- 博主分组可开启 `filter_sensitive_enabled`，跳过来源明确标记的敏感推文。过滤项按本组已处理记录，不占推送额度。缺少标记时直接放行。手动查询和链接预览使用全局 `filter_manual_and_preview_sensitive_enabled`。显式历史重推沿用历史记录。
 - 手动 `/推文` 与 `/推图` 遵循全局 `filter_reposts_enabled` 开关；`/镜像测试` 始终保留转发，便于完整查看镜像返回内容；`/推文搜索` 保持过滤纯转推，不读取分组开关。
 - 转发过滤无法解析作者时会保留，避免误删；博主自己发布的引用或评论推文会保留。
 - 被过滤的转发不会推送；完整扫描仍会把其 ID 纳入扫描边界，避免下轮重复处理。如果某一页全是转发且存在下一页游标，插件会继续翻页查找更旧原创。
@@ -373,9 +374,9 @@ python scripts\test_video_download.py https://x.com/user/status/123 --media-qual
 
 | 后端模式 | 博主推文（Blogger） | 标签搜索（Tag） | 列表订阅（List） | 适用场景 |
 | --- | --- | --- | --- | --- |
-| `mix`（默认） | FxTwitter 优先，失败增量回退自建 Nitter | FxTwitter 优先，遇 404/限流回退 Nitter HTML 搜索 | 物理隔离，强制自建 Nitter | **生产推荐**：极速响应、推特元数据全、自建 Nitter 负载低，具备完备容灾保底 |
-| `nitter` | 纯自建 Nitter（RSS 优先，HTML 自动后备） | 纯自建 Nitter HTML 搜索 | 纯自建 Nitter（RSS 优先，HTML 翻页后备） | **纯自托管**：不调用任何第三方公共 API，完全私有化自治 |
-| `fx` | 纯 FxTwitter API | 纯 FxTwitter 搜索 API | 物理隔离，强制自建 Nitter | **轻量免运维**：无需本地部署 Nitter 容器即可抓取博主与标签 |
+| `mix`（默认） | FxTwitter 优先，失败增量回退自建 Nitter | FxTwitter 优先，请求失败时回退 Nitter HTML 搜索 | 物理隔离，强制自建 Nitter | **生产推荐**：极速响应、推特元数据全、自建 Nitter 负载低，具备完备容灾保底 |
+| `nitter` | 纯自建 Nitter（RSS 优先，HTML 自动后备） | 纯自建 Nitter HTML 搜索 | 纯自建 Nitter（RSS 优先，HTML 翻页后备） | 博主、标签与 List 订阅均走自建 Nitter |
+| `fx` | 纯 FxTwitter API | 纯 FxTwitter 搜索 API | 物理隔离，强制自建 Nitter | 依赖对应 FxTwitter 接口的可用性 |
 
 ### 1. 三档模式工作原理与优缺点
 
@@ -385,8 +386,7 @@ python scripts\test_video_download.py https://x.com/user/status/123 --media-qual
 - **缺点**：部分依赖上游 FxTwitter 公共服务可用性（但在故障时会自动无缝回退至自建 Nitter）。
 
 #### 纯自建 Nitter 模式（`nitter`）
-- **核心原理**：与历史版本行为完全一致，所有抓取任务纯粹在自建 Nitter 实例的 RSS 与 HTML 搜索管道内执行，完全不调用 FxTwitter API。
-- **优点**：完全自托管与自主可控，无任何外部第三方服务依赖。
+- **核心原理**：博主和标签抓取使用自建 Nitter 的 RSS 和 HTML。链接预览使用独立的解析来源。
 - **缺点**：高频检查或多博主时对自建 Nitter 的 guest accounts / tokens 消耗较快，容易遭遇推特 429 限流。
 
 #### 纯 FxTwitter 模式（`fx`）
@@ -404,10 +404,9 @@ python scripts\test_video_download.py https://x.com/user/status/123 --media-qual
 - **背景**：FxTwitter 提供了 `/media` 相册专线端点，但推特服务端在该端点会直接丢弃所有转推。
 - **守卫逻辑**：当用户通过 `filter_reposts_enabled=false` 配置保留转推时，插件自动触发转推守卫：强制改走 FxTwitter `statuses` 完整时间线端点，并在本地执行纯文本过滤与转推判定。这确保了用户既能利用 FxTwitter 的高速拉取能力，又绝不会因为服务端过滤而丢失转推中的图片与视频媒体。
 
-### 4. Tag 搜索 SafeSearch 404 平滑回退
+### 4. FxTwitter 搜索与 Nitter 回退
 
-- **背景**：FxTwitter 搜索接口默认启用推特 SafeSearch。当检索词或标签涉及敏感、成人向（NSFW）内容时，FxTwitter 接口会直接返回 HTTP 404。
-- **回退机制**：在 `mix` 模式下，调度器与手动搜索会精准识别 SafeSearch 404 与限流异常，自动且平滑地回退至自建 Nitter HTML 搜索，确保敏感/成人向订阅推文不被漏推；所有异常日志严格经过 `sanitize_sensitive_text` 脱敏，防止私有信息泄露。
+2026-12-05 实测 FxTwitter 的 `/2/search` 对普通关键词和标签的最新、热门搜索均返回 HTTP 503，响应提示因当前 API 限制无法搜索。`mix` 模式会回退到自建 Nitter HTML，回退结果缺少敏感标记，照常通过。`fx` 模式直接报告搜索失败。标签订阅与手动搜索适用同一规则。
 
 ### 5. 推送统计摘要与极简纯净模式（`send_batch_summary_enabled`）
 

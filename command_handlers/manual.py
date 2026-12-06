@@ -14,6 +14,7 @@ try:
     from ..config import (
         config_get,
         fetch_proxy_url,
+        parse_config_bool,
         resolve_hide_original_when_translated,
         resolve_manual_send_interval,
     )
@@ -34,6 +35,7 @@ except ImportError:
     from config import (
         config_get,
         fetch_proxy_url,
+        parse_config_bool,
         resolve_hide_original_when_translated,
         resolve_manual_send_interval,
     )
@@ -114,6 +116,7 @@ class ManualCommandMixin:
         tweet_count: int,
         sent_count: int,
         started: float,
+        sensitive_filtered: int = 0,
     ) -> None:
         total = max(0, int(tweet_count))
         sent = max(0, min(total, int(sent_count)))
@@ -128,6 +131,8 @@ class ManualCommandMixin:
             instance=instance,
             tweet_count=total,
             sent_count=sent,
+            filtered_count=sensitive_filtered,
+            filtered_label="过滤敏感推文",
             target_success_ratio=f"{int(fully_sent)}/1",
             result_status=status,
             elapsed_ms=(time.perf_counter() - started) * 1000,
@@ -144,6 +149,7 @@ class ManualCommandMixin:
         instance: str = "",
         error_detail: str = "",
         warning: bool = False,
+        sensitive_filtered: int = 0,
     ) -> None:
         safe_task_log(
             "warning" if warning else "info",
@@ -154,9 +160,20 @@ class ManualCommandMixin:
             instance=instance,
             tweet_count=0,
             sent_count=0,
+            filtered_count=sensitive_filtered,
+            filtered_label="过滤敏感推文",
             result_status=status,
             error_detail=error_detail,
             elapsed_ms=(time.perf_counter() - started) * 1000,
+        )
+
+    @property
+    def _manual_sensitive_filter_enabled(self) -> bool:
+        return parse_config_bool(
+            config_get(
+                self.config, "filter_manual_and_preview_sensitive_enabled", True
+            ),
+            True,
         )
 
     async def _cmd_tweets_impl(
@@ -239,6 +256,7 @@ class ManualCommandMixin:
         instance = ""
         tweets = []
         fx_error: Exception | None = None
+        sensitive_filtered = 0
         op_name = "user_media" if is_media_only else "user_timeline"
 
         fx = self._get_fxtwitter_client()
@@ -275,6 +293,13 @@ class ManualCommandMixin:
                 )
                 instance = "FxTwitter"
                 tweets = fx_tweets
+                if self._manual_sensitive_filter_enabled:
+                    tweets = [
+                        tweet
+                        for tweet in fx_tweets
+                        if getattr(tweet, "possibly_sensitive", None) is not True
+                    ]
+                    sensitive_filtered = len(fx_tweets) - len(tweets)
             except Exception as exc:
                 fx_error = exc
                 if backend == "fx":
@@ -362,8 +387,12 @@ class ManualCommandMixin:
                 source=f"@{username}",
                 instance=instance,
                 started=started,
-                status="无公开推文",
+                status="敏感推文已过滤" if sensitive_filtered else "无公开推文",
+                sensitive_filtered=sensitive_filtered,
             )
+            if sensitive_filtered:
+                await event.send(event.plain_result("本次查询结果均因敏感标记被过滤。"))
+                return
             empty_msg = (
                 f"没有找到 @{username} 的{desc}。"
                 if is_media_only
@@ -391,6 +420,7 @@ class ManualCommandMixin:
             tweet_count=len(tweets),
             sent_count=sent_count,
             started=started,
+            sensitive_filtered=sensitive_filtered,
         )
 
     async def _cmd_tweet_search_impl(
@@ -441,6 +471,8 @@ class ManualCommandMixin:
         query_sort = effective_sort if (sort or effective_sort != "latest") else ""
         query_key = self._search_query_key(effective_query, query_sort)
         buf = store.get_or_create(session_id, query_key)
+        filter_sensitive = self._manual_sensitive_filter_enabled
+        sensitive_filtered = buf.discard_sensitive() if filter_sensitive else 0
 
         sent_progress = [0]
 
@@ -497,6 +529,7 @@ class ManualCommandMixin:
                 tweet_count=len(tweets),
                 sent_count=sent_count,
                 started=search_started,
+                sensitive_filtered=sensitive_filtered,
             )
             return
 
@@ -625,6 +658,16 @@ class ManualCommandMixin:
         # Local fallback: drop pure-text tweets for media-only search.
         if is_media_search:
             fetched_list = [t for t in fetched_list if t.media]
+        if filter_sensitive:
+            # Another search may have restored reserved items during the fetch.
+            sensitive_filtered += buf.discard_sensitive()
+            allowed = [
+                tweet
+                for tweet in fetched_list
+                if getattr(tweet, "possibly_sensitive", None) is not True
+            ]
+            sensitive_filtered += len(fetched_list) - len(allowed)
+            fetched_list = allowed
         added = buf.add_tweets(fetched_list, instance=instance or "")
         logger.info(
             f"[NitterTweets] search buffer session={session_id!r} query={effective_query!r} "
@@ -641,8 +684,15 @@ class ManualCommandMixin:
                 instance=buf.instance or instance or "",
                 started=search_started,
                 status="无新增结果",
+                sensitive_filtered=sensitive_filtered,
             )
-            if had_known or (fetched and added == 0):
+            if sensitive_filtered:
+                await event.send(
+                    event.plain_result(
+                        f"「{query}」暂无可发送的新推文，已过滤敏感推文 {sensitive_filtered} 条。"
+                    )
+                )
+            elif had_known or (fetched and added == 0):
                 await event.send(
                     event.plain_result(
                         f"「{query}」在本会话近期已展示过相近结果，"
@@ -681,6 +731,7 @@ class ManualCommandMixin:
             tweet_count=len(tweets),
             sent_count=sent_count,
             started=search_started,
+            sensitive_filtered=sensitive_filtered,
         )
 
     def _parse_search_args(

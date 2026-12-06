@@ -32,6 +32,11 @@ def test_content_dropdown_preserves_draft_and_payload():
             "function sheetHasDraftChanges("
         )
     ]
+    card = source[
+        source.index("function groupCard(") : source.index(
+            "function groupPushControls("
+        )
+    ]
     harness = r"""
 const assert = require("node:assert/strict");
 let callback;
@@ -43,7 +48,7 @@ function updateDraft(groupId, key, value) { assert.equal(groupId, "group"); writ
 const gid = "group";
 """
     scenarios = r"""
-const d = snapshotGroup({ group_id: gid, media_only_enabled: true,
+const d = snapshotGroup({ group_id: gid, group_type: "blogger", media_only_enabled: true,
   push_targets: ['bot:GroupMessage:1'], invalid_push_targets: ['broken target'],
   watch_users: ['nasa'], invalid_watch_users: ['broken author'],
 });
@@ -75,6 +80,12 @@ const state = { groups: [d], groupDrafts: { [gid]: d } };
 const toggles = new Map();
 let sheet;
 function h(tag, props, children) { return { tag, props, children }; }
+function nodeText(node) {
+  return [node?.props?.text, ...(node?.children || []).map(nodeText)].filter(Boolean).join(" ");
+}
+function isGroupDirty() { return false; }
+function groupHealthInfo() { return { count: 0 }; }
+function replayTargetShortLabel(umo) { return umo; }
 function toggleRow(value, label, onChange) { toggles.set(label, { value, onChange }); return {}; }
 function renderEntities() { return []; }
 function renderTargets() { return []; }
@@ -89,11 +100,36 @@ for (const enabled of [true, false]) {
   assert.equal(d.filter_sensitive_enabled, enabled);
   assert.equal(snapshotGroup(buildGroupPayload(d)).filter_sensitive_enabled, enabled);
 }
+
+const blogger = state.groups[0];
+blogger.group_type = "blogger";
+blogger.filter_sensitive_available = false;
+d.filter_sensitive_enabled = true;
+openGroupSheet(gid);
+assert.match(nodeText(sheet.body), /仅 Nitter 模式下.*不生效/);
+assert.match(nodeText(groupCard(blogger, new Set())), /仅 Nitter.*不生效/);
+assert.equal(buildGroupPayload(d).filter_sensitive_enabled, true);
+
+blogger.filter_sensitive_available = true;
+openGroupSheet(gid);
+assert.match(nodeText(sheet.body), /只过滤 FxTwitter/);
+assert.match(nodeText(groupCard(blogger, new Set())), /敏感推文过滤:\s+已开启/);
+
+for (const groupType of ["tag", "list"]) {
+  const group = { ...d, group_type: groupType, filter_sensitive_available: false };
+  state.groups = [group];
+  state.groupDrafts[gid] = snapshotGroup(group);
+  toggles.clear();
+  openGroupSheet(gid);
+  assert.equal(toggles.has("过滤敏感推文"), false);
+  assert.doesNotMatch(nodeText(sheet.body), /过滤敏感推文/);
+  assert.doesNotMatch(nodeText(groupCard(group, new Set())), /敏感推文过滤/);
+}
 """.replace("SELECTOR", selector)
     result = subprocess.run(
         [node],
-        input=harness + snapshot + payload + editor + scenarios,
-        text=True,
+        input=harness + snapshot + payload + editor + card + scenarios,
+        encoding="utf-8",
         capture_output=True,
         timeout=15,
     )

@@ -565,11 +565,12 @@ def test_status_and_export_render_list_group():
     status = SchedulerStatusMixin.__new__(SchedulerStatusMixin)
     subscriptions = SubscriptionCommandMixin.__new__(SubscriptionCommandMixin)
     lines = []
-    status._append_group_status(lines, group)
+    status._append_group_status(lines, group, backend="mix")
     exported = subscriptions._format_export_group_line(group)
 
     rendered = "\n".join(lines)
     assert "类型 列表" in rendered
     assert "List ID: 12345" in rendered
     assert "转发过滤: 开启" in rendered
+    assert "敏感推文过滤" not in rendered
     assert "(lists1, List, 1 个): 12345" in exported

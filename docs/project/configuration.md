@@ -24,15 +24,16 @@ AstrBot WebUI 的 `tweet_groups` 添加时先选 **博主分组**（`blogger`）
 | 配置键 | 用途 | 说明 |
 | --- | --- | --- |
 | `fetch_backend`（`basic`） | 推文抓取后端策略 | 可选 `mix`（默认）、`nitter`、`fx`。控制博主与标签推文优先从 FxTwitter 还是自建 Nitter 拉取。 |
+| `filter_manual_and_preview_sensitive_enabled`（`basic`） | 链接预览和手动查询过滤敏感推文 | 默认开启。发送前跳过 `possibly_sensitive: true` 的结果。适用于链接预览、手动博主查询和搜索，包括搜图。 |
 | `instances`（`basic`） | RSS、HTML 搜索、List RSS | 仅填写自建 Nitter，可配多个；无默认公共实例 |
 
 ### `fetch_backend` 抓取后端策略
 
-- `mix`（默认，推荐）：博主推文与标签搜索优先调用 FxTwitter API 高速并发拉取；遇超时、429 限流或 404（SafeSearch 拦截）时增量移交自建 Nitter 接盘。
-- `nitter`：完全使用自建 Nitter 实例的 RSS 与 HTML 搜索管道，不依赖第三方公共 API。
+- `mix`（默认，推荐）：博主推文与标签搜索优先调用 FxTwitter API 高速并发拉取；请求失败时由自建 Nitter 补抓。
+- `nitter`：博主和标签抓取使用自建 Nitter 的 RSS 与 HTML。链接预览使用独立的解析来源。
 - `fx`：博主与标签搜索仅走 FxTwitter API，失败时不向自建 Nitter 回退。
 
-> **详细原理与架构约束**（包括 List 物理隔离、转推守卫 Retweet Guard、Tag SafeSearch 回退等细节）：参见 [进阶说明 - 抓取后端策略](../advanced.md#抓取后端策略fetch_backend)。
+> **详细原理与架构约束**（包括 List 物理隔离、转推守卫 Retweet Guard、标签搜索回退等细节）：参见 [进阶说明 - 抓取后端策略](../advanced.md#抓取后端策略fetch_backend)。
 
 同一自建实例同时承担 RSS 和 HTML。旧版 `search_instances`、`blogger_html_instances`、`concurrent_fetch_instances` 已删除，仅在启动日志中提示，不读取、不迁移、不写回。
 
@@ -65,7 +66,7 @@ Dashboard 实例能力诊断一次检查统一 `instances` 的用户 RSS、用�
 - `interval_check_enabled`: 是否参与全局间隔检查。
 - `daily_check_times`: 每日检查时间。
 - `filter_reposts_enabled`: 分组转推过滤，默认 `true`，独立生效。
-- `filter_sensitive_enabled`（默认 `false`）：订阅检查是否跳过来源明确标记 `possibly_sensitive: true` 的推文。缺少标记正常通过，在翻译、媒体准备和推送额度选择前过滤。FxTwitter 提供此标记，当前 Nitter RSS / HTML 缺少标记。
+- `filter_sensitive_enabled`（默认 `false`）：博主分组在翻译、媒体准备和推送额度选择前跳过标记为 `possibly_sensitive: true` 的推文。FxTwitter 提供此标记。仅 Nitter 或混合模式回退到 Nitter 时，新推文缺少标记，正常推送。标签和 List 分组的配置界面省略此项。
 - `filter_plain_text_enabled`: 是否过滤无作者媒体的纯文本推文。博主 RSS 在转发过滤也开启时改走 `/{user}/media/rss` 相册专线（含合并流），转发过滤关闭时保持主页 RSS 由本地过滤以保留转推；Tag 搜索追加 `filter:media` 服务端过滤并辅以本地兜底；List RSS 仅做本地过滤。手动命令不受影响。
 - `omit_status_url`: 该分组定时发送时是否省略插件附加的原帖入口，默认 `true`。正文和译文中的链接照常显示。关闭后，Telegram 在作者行提供「查看推文」，QQ Official Markdown 提供「查看原推」，纯文本版式会附上原帖 URL。Telegram 发送时关闭网页预览。仅媒体模式不调用翻译。
 - `hide_original_when_translated`: 独立控制订阅推送与历史重推有译文时是否隐藏原文；Dashboard 显示为正向开关「有译文时显示原文」。
@@ -108,7 +109,7 @@ Dashboard 实例能力诊断一次检查统一 `instances` 的用户 RSS、用�
 
 后台**博主**检查固定扫描 RSS 首屏约 20 条；首屏未命中上次最多 20 个扫描基准 ID 时按 `Min-Id` 翻页查找基准，按推文 ID 与 seen 做差集收集候选。发送前按整组额度选取最新的不重复推文，超额旧帖标记为已处理；额度为 `0` 时不限制条数。旧配置中的 `scheduled_fetch_limit` 会在迁移时清理，不再作为运行参数。
 
-后台**Tag**检查：每个 `watch_query` 的检索路由由 `fetch_backend` 决定：在 `mix`（默认）或 `fx` 模式下优先使用 FxTwitter 接口搜索，且仅在 `mix` 模式遇到 SafeSearch 404、限流或故障时平滑回退至自建 Nitter HTML 搜索；`nitter` 模式则固定使用 `instances` 的 HTML 搜索。组内串行、订阅源之间按 `send_user_interval` 等待。首轮最多取 20 条建立基准；已有水位时本轮扫描可超过 20 条，并按 `html_max_pages` 翻页到旧水位或游标结束，持久化水位仍最多保存 20 个 ID。达到页数上限仍未命中旧基准时，`max_tweets_per_check=0` 会跳过推送并自动重建当前第一页基准，正数会按上限推送后再重建；首屏没有有效状态 ID、发送准备失败或基准写入失败时保留旧水位，发送调用失败则跳过当前批次并推进 seen。按分组开关决定是否过滤转发，可选纯文本/仅媒体，再与 seen（`q:...`）差集后发送新帖（`max_tweets_per_check > 0` 时按该上限截断）。首次有可用结果只 init 不推历史；真正空首轮不初始化 seen 或扫描水位；有原始结果但全被过滤时记录空扫描水位。
+后台**Tag**检查：每个 `watch_query` 的检索路由由 `fetch_backend` 决定：在 `mix`（默认）或 `fx` 模式下优先使用 FxTwitter 接口搜索，且仅在 `mix` 模式在 FxTwitter 请求失败时回退至自建 Nitter HTML 搜索；`nitter` 模式则固定使用 `instances` 的 HTML 搜索。组内串行、订阅源之间按 `send_user_interval` 等待。首轮最多取 20 条建立基准；已有水位时本轮扫描可超过 20 条，并按 `html_max_pages` 翻页到旧水位或游标结束，持久化水位仍最多保存 20 个 ID。达到页数上限仍未命中旧基准时，`max_tweets_per_check=0` 会跳过推送并自动重建当前第一页基准，正数会按上限推送后再重建；首屏没有有效状态 ID、发送准备失败或基准写入失败时保留旧水位，发送调用失败则跳过当前批次并推进 seen。按分组开关决定是否过滤转发，可选纯文本/仅媒体，再与 seen（`q:...`）差集后发送新帖（`max_tweets_per_check > 0` 时按该上限截断）。首次有可用结果只 init 不推历史；真正空首轮不初始化 seen 或扫描水位；有原始结果但全被过滤时记录空扫描水位。
 
 后台**List**检查：每个 `watch_list` 优先走 `instances` 的 List RSS（`/i/lists/<id>/rss`，单次约 100 条，含 `Min-Id` 增量游标），按 `Min-Id` 分页到旧水位（同 Blogger RSS）；RSS 发生网络/HTTP 异常或扫描未完成时回退 HTML 翻页（同 Tag 的 `html_max_pages` 约束），扫描完成无新推文时不触发回退。其余过滤、纯文本/仅媒体、`max_tweets_per_check` 和首轮初始化行为与 Tag 一致，seen 键为 `list:<id>`。
 

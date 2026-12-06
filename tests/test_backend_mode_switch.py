@@ -671,7 +671,12 @@ async def test_multi_blogger_all_fail_falls_back_to_nitter():
 # 4. Tag search: 404 (SafeSearch) smooth fallback to Nitter HTML
 # ==============================================================================
 @pytest.mark.asyncio
-async def test_tag_search_404_smooth_fallback_to_nitter_html():
+@pytest.mark.parametrize(
+    "error",
+    [FxTwitterNotFoundError("Search 404"), FxTwitterError("Search 503")],
+    ids=["404", "503"],
+)
+async def test_tag_search_mix_falls_back_to_nitter_html(error):
     mock_nitter = MagicMock()
     nitter_tweet = _make_tweet("taguser", "9999")
     mock_nitter.search = MagicMock(
@@ -679,11 +684,7 @@ async def test_tag_search_404_smooth_fallback_to_nitter_html():
     )
 
     mock_fx = MagicMock()
-    mock_fx.search_tweets = MagicMock(
-        side_effect=FxTwitterNotFoundError(
-            "FxTwitter returned code 404: SafeSearch restricted"
-        )
-    )
+    mock_fx.search_tweets = MagicMock(side_effect=error)
 
     runner = DummyRunner({"fetch_backend": "mix"}, mock_nitter, mock_fx)
     group = _tag_group(["#nsfw"])
@@ -1174,16 +1175,19 @@ async def test_main_cmd_tweet_pic_delegates_to_impl():
 # 10. Manual command /推文搜索 and /推文搜图 routing and fallback
 # ==============================================================================
 @pytest.mark.asyncio
-async def test_manual_cmd_tweet_search_mix_fallback():
+@pytest.mark.parametrize(
+    "error",
+    [FxTwitterNotFoundError("Search 404"), FxTwitterError("Search 503")],
+    ids=["404", "503"],
+)
+async def test_manual_cmd_tweet_search_mix_fallback(error):
     mock_nitter = MagicMock()
     mock_nitter.search = MagicMock(
         return_value=("http://nitter.test", [_make_tweet("t", "9001")])
     )
 
     mock_fx = MagicMock()
-    mock_fx.search_tweets = MagicMock(
-        side_effect=FxTwitterNotFoundError("Search 404 SafeSearch")
-    )
+    mock_fx.search_tweets = MagicMock(side_effect=error)
 
     host = DummyManualHost({"fetch_backend": "mix"}, mock_nitter, mock_fx)
     event = MagicMock()
@@ -1196,6 +1200,66 @@ async def test_manual_cmd_tweet_search_mix_fallback():
 
     mock_fx.search_tweets.assert_called_once()
     mock_nitter.search.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_media_only", [False, True])
+@pytest.mark.parametrize("setting", [None, False])
+async def test_manual_timeline_filters_only_explicit_sensitive_marker(
+    is_media_only, setting
+):
+    marked = _make_tweet("nasa", "1001")
+    marked.possibly_sensitive = True
+    safe = _make_tweet("nasa", "1002")
+    safe.possibly_sensitive = False
+    unknown = _make_tweet("nasa", "1003")
+    config = {"fetch_backend": "fx"}
+    if setting is False:
+        config["basic"] = {"filter_manual_and_preview_sensitive_enabled": False}
+    fx = MagicMock()
+    fx.fetch_user_timeline.return_value = ([marked, safe, unknown], None)
+    host = DummyManualHost(config, MagicMock(), fx)
+    host._send_tweets_response = AsyncMock(return_value=3 if setting is False else 2)
+    event = MagicMock(send=AsyncMock())
+
+    await host._cmd_tweets_impl(event, "nasa", "3", is_media_only=is_media_only)
+
+    sent = host._send_tweets_response.await_args.args[3]
+    assert sent == ([marked, safe, unknown] if setting is False else [safe, unknown])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_media_search", [False, True])
+async def test_manual_search_filters_fetched_and_cached_tweets(is_media_search):
+    marked = _make_tweet("nasa", "1001")
+    marked.possibly_sensitive = True
+    cached_marked = _make_tweet("nasa", "1002")
+    cached_marked.possibly_sensitive = True
+    safe = _make_tweet("nasa", "1003")
+    for tweet in (marked, cached_marked, safe):
+        tweet.media = [TweetMedia(kind="image", url="https://img.test/a.jpg")]
+
+    config = {"fetch_backend": "fx"}
+    fx = MagicMock()
+    fx.search_tweets.return_value = ([marked, safe], None)
+    host = DummyManualHost(config, MagicMock(), fx)
+    host._send_tweets_response = AsyncMock(return_value=1)
+    event = MagicMock(send=AsyncMock(), unified_msg_origin="session:sensitive_search")
+    query = "nasa filter:media" if is_media_search else "nasa"
+    buffer = host._search_session_store.get_or_create(
+        event.unified_msg_origin, host._search_query_key(query)
+    )
+    buffer.add_tweets([cached_marked], instance="FxTwitter")
+
+    await host._cmd_tweet_search_impl(event, "nasa 1", is_media_search=is_media_search)
+
+    fx.search_tweets.assert_called_once()
+    assert host._send_tweets_response.await_args.args[3] == [safe]
+    assert not buffer.items
+
+    config["basic"] = {"filter_manual_and_preview_sensitive_enabled": False}
+    await host._cmd_tweet_search_impl(event, "nasa 1", is_media_search=is_media_search)
+    assert host._send_tweets_response.await_args.args[3] == [marked]
 
 
 @pytest.mark.asyncio
@@ -1344,6 +1408,7 @@ async def test_status_summary_displays_fetch_backend():
     status_mix = _DummyStatus(config_mix)
     summary_mix = await status_mix.status_summary()
     assert "抓取策略: mix (FxTwitter 优先 + 自建 Nitter 容灾)" in summary_mix
+    assert "敏感推文过滤: 关闭" in summary_mix
 
     config_fx = dict(config_mix, fetch_backend="fx")
     status_fx = _DummyStatus(config_fx)
@@ -1354,6 +1419,7 @@ async def test_status_summary_displays_fetch_backend():
     status_nitter = _DummyStatus(config_nitter)
     summary_nitter = await status_nitter.status_summary()
     assert "抓取策略: nitter (纯自建 Nitter 实例抓取)" in summary_nitter
+    assert "敏感推文过滤: 仅 Nitter 对新推文不生效" in summary_nitter
 
 
 # ==============================================================================

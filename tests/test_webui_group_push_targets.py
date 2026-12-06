@@ -77,9 +77,6 @@ def _group_raw(config: _FakeConfig) -> dict:
 
 @pytest.mark.parametrize("group_type", ["blogger", "tag", "list"])
 def test_sensitive_filter_create_update_and_partial_save(group_type):
-    from plugin_api.api import NitterWebAPI
-    from scheduler.config import SchedulerConfigReader
-
     config = _FakeConfig({"tweet_groups": []})
     editor = _make_editor(config)
     editor.plugin.scheduler.config_reader = SchedulerConfigReader(config, context=None)
@@ -95,12 +92,14 @@ def test_sensitive_filter_create_update_and_partial_save(group_type):
         assert editor.update_group({"group_id": gid, **payload})["success"] is True
         assert _group_raw(config)["filter_sensitive_enabled"] is expected
         group = SchedulerConfigReader(config, None).schedule_groups()[0]
-        assert (
-            NitterWebAPI(editor.plugin)._serialize_group(group)[
-                "filter_sensitive_enabled"
-            ]
-            is expected
-        )
+        api = NitterWebAPI(editor.plugin)
+        for backend in ("mix", "fx", "nitter"):
+            editor.plugin.scheduler.fetch_backend = backend
+            serialized = api._serialize_group(group)
+            assert serialized["filter_sensitive_enabled"] is expected
+            assert serialized["filter_sensitive_available"] is (
+                group_type == "blogger" and backend != "nitter"
+            )
 
 
 def test_update_group_preserves_invalid_targets_verbatim():
@@ -398,6 +397,7 @@ def _make_group_api(group_type: str = "blogger"):
     plugin = SimpleNamespace(
         config=config,
         scheduler=SimpleNamespace(
+            fetch_backend="mix",
             config_reader=SchedulerConfigReader(config, context=None),
             storage=storage,
             _check_lock=asyncio.Lock(),

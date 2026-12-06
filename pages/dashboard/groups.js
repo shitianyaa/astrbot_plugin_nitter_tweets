@@ -172,6 +172,9 @@ function groupCard(g, expandedChecks) {
   const daily = (d.daily_check_times || []).join(", ");
   const repostFilter = d.filter_reposts_enabled ? "已开启" : "已关闭";
   const plainFilter = d.filter_plain_text_enabled ? "仅媒体" : "全部";
+  const sensitiveFilter = g.filter_sensitive_available === false
+    ? "仅 Nitter 对新推文不生效"
+    : (d.filter_sensitive_enabled ? "已开启" : "已关闭");
   const health = groupHealthInfo(g);
   const preview = sources.slice(0, 8);
   // 无效条目隔离区：tag/list 分组的无效项由后端放在 invalid_watch_queries/lists，
@@ -199,7 +202,10 @@ function groupCard(g, expandedChecks) {
       h("div", {}, [h("span", { text: "转推过滤: " }), h("span", { text: repostFilter })]),
       h("div", {}, [h("span", { text: "每日定时: " }), h("span", { text: daily || "无" })]),
       h("div", {}, [h("span", { text: "纯文本过滤: " }), h("span", { text: plainFilter })]),
-      h("div", {}, [h("span", { text: "敏感推文过滤: " }), h("span", { text: d.filter_sensitive_enabled ? "已开启" : "已关闭" })]),
+      !isTag && !isList ? h("div", {}, [
+        h("span", { text: "敏感推文过滤: " }),
+        h("span", { text: sensitiveFilter }),
+      ]) : null,
     ]),
     h("div", {}, [
       h("div", { class: "gc-chips-header" }, [
@@ -427,6 +433,9 @@ function openGroupSheet(gid) {
   if (!g) return;
   state.selectedGroupId = gid;
   const d = state.groupDrafts[gid] || snapshotGroup(g);
+  const sensitiveFilterHint = g.filter_sensitive_available === false
+    ? "仅 Nitter 模式下，过滤敏感推文对新抓取的推文不生效。Nitter RSS 和 HTML 缺少敏感标记。"
+    : "只过滤 FxTwitter 明确标记为敏感的推文。混合模式回退到 Nitter 后，新抓取的推文会照常推送。";
 
   const contentSelect = createSelect({
     value: d.media_only_enabled,
@@ -479,10 +488,10 @@ function openGroupSheet(gid) {
           toggleRow(d.filter_reposts_enabled, "过滤转推", v => updateDraft(gid, "filter_reposts_enabled", v)),
           h("span", { class: "hint-line", text: "过滤本分组的纯转推，带评论的引用推文仍保留。" }),
         ]),
-        h("div", { class: "vstack-sm" }, [
+        g.group_type === "blogger" ? h("div", { class: "vstack-sm" }, [
           toggleRow(d.filter_sensitive_enabled, "过滤敏感推文", v => updateDraft(gid, "filter_sensitive_enabled", v)),
-          h("span", { class: "hint-line", text: "只过滤来源明确标记为敏感的推文，缺少标记时正常推送。" }),
-        ]),
+          h("span", { class: "hint-line", text: sensitiveFilterHint }),
+        ]) : null,
         h("div", { class: "vstack-sm" }, [
           toggleRow(d.filter_plain_text_enabled, "过滤纯文本推文", v => updateDraft(gid, "filter_plain_text_enabled", v)),
           h("span", { class: "hint-line", text: "开启后跳过纯文字推文，只推送作者自己发了图片、视频或 GIF 的推文。" }),

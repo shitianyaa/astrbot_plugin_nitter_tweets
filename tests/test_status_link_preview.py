@@ -583,6 +583,43 @@ async def test_handler_processes_and_sends(monkeypatch, host):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("setting", "marker", "sent"),
+    [(None, True, False), (None, False, True), (None, None, True), (False, True, True)],
+)
+async def test_handler_applies_global_sensitive_filter(
+    monkeypatch, setting, marker, sent
+):
+    plugin = _FakePlugin()
+    plugin.config["basic"] = {"fetch_backend": "nitter"}
+    if setting is not None:
+        plugin.config["basic"]["filter_manual_and_preview_sensitive_enabled"] = setting
+    url = "https://x.com/u/status/77"
+    resolve = AsyncMock(
+        return_value=TweetItem(
+            text="test", link=url, published="", possibly_sensitive=marker
+        )
+    )
+    log = MagicMock()
+    monkeypatch.setattr(
+        "command_handlers.link_preview.resolve_status_tweet_async", resolve
+    )
+    monkeypatch.setattr("command_handlers.link_preview.safe_task_log", log)
+    event = _make_event(text=url)
+
+    await plugin._cmd_link_preview_impl(event)
+
+    resolve.assert_awaited_once()
+    assert plugin.sender.send.await_count == int(sent)
+    assert plugin.translator.attach_translations.await_count == int(sent)
+    assert plugin.media.attach_media_with_results.await_count == int(sent)
+    if not sent:
+        assert log.call_args.kwargs["filtered_count"] == 1
+        assert not plugin._link_preview_debounce_hit(event.unified_msg_origin, "77")
+        assert plugin._claim_link_preview(event.unified_msg_origin, "77")
+
+
+@pytest.mark.asyncio
 async def test_handler_forwards_media_quality_and_proxy_to_resolver(monkeypatch):
     # status 渠道曾经完全绕过 media_quality，拿到的恒是 pbs 原图。
     plugin = _FakePlugin(enabled=True)

@@ -13,7 +13,7 @@
           "nitter",
           "fx"
         ],
-        "hint": "mix（推荐）：优先走 FxTwitter，失败时回退自建 Nitter；nitter：全程使用自建 Nitter；fx：仅使用 FxTwitter。List 分组固定走自建 Nitter。"
+        "hint": "mix（推荐）：优先走 FxTwitter，失败时回退自建 Nitter；nitter：全程使用自建 Nitter；fx：仅使用 FxTwitter。List 分组固定走自建 Nitter。仅 Nitter 抓取时，新推文缺少敏感标记，无法按敏感标记过滤。"
       },
       "instances": {
         "description": "自建 Nitter 地址",
@@ -54,6 +54,12 @@
         "type": "int",
         "default": 10,
         "hint": "一次手动搜索允许获取的最多条数。"
+      },
+      "filter_manual_and_preview_sensitive_enabled": {
+        "description": "链接预览和手动查询过滤敏感推文",
+        "type": "bool",
+        "default": true,
+        "hint": "适用于自动解析链接、推文、推图、推文搜索和推文搜图。仅跳过明确带敏感标记的推文。仅 Nitter 时，手动查询的新结果缺少标记，链接解析仍使用独立来源。"
       },
       "auto_parse_tweet_links_enabled": {
         "description": "自动解析推文链接",
@@ -191,7 +197,7 @@
                 "description": "过滤敏感推文",
                 "type": "bool",
                 "default": false,
-                "hint": "仅过滤来源明确标记为敏感的推文；缺少标记时正常推送。"
+                "hint": "仅过滤 FxTwitter 明确标记为敏感的推文。仅 Nitter 或混合模式回退到 Nitter 时，新推文缺少标记，正常推送。"
               },
               "filter_plain_text_enabled": {
                 "description": "过滤纯文本推文",
@@ -310,12 +316,6 @@
                 "default": true,
                 "hint": "开启后过滤本分组的纯转推，带评论的引用推文仍会保留。"
               },
-              "filter_sensitive_enabled": {
-                "description": "过滤敏感推文",
-                "type": "bool",
-                "default": false,
-                "hint": "仅过滤来源明确标记为敏感的推文；缺少标记时正常推送。"
-              },
               "filter_plain_text_enabled": {
                 "description": "过滤纯文本推文",
                 "type": "bool",
@@ -431,12 +431,6 @@
                 "type": "bool",
                 "default": true,
                 "hint": "开启后过滤本分组的纯转推，带评论的引用推文仍会保留。"
-              },
-              "filter_sensitive_enabled": {
-                "description": "过滤敏感推文",
-                "type": "bool",
-                "default": false,
-                "hint": "仅过滤来源明确标记为敏感的推文；缺少标记时正常推送。"
               },
               "filter_plain_text_enabled": {
                 "description": "过滤纯文本推文",

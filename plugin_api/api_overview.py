@@ -455,6 +455,9 @@ class WebAPIOverviewMixin:
             "daily_check_times": self._format_times(group.daily_check_times),
             "filter_reposts_enabled": group_filter_reposts_enabled,
             "filter_sensitive_enabled": group.filter_sensitive_enabled,
+            "filter_sensitive_available": (
+                group.is_blogger_group and self.scheduler.fetch_backend != "nitter"
+            ),
             "filter_plain_text_enabled": group.filter_plain_text_enabled,
             "media_only_enabled": group.media_only_mode,
             "omit_status_url": bool(getattr(group, "omit_status_url", True)),
