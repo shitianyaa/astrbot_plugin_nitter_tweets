@@ -149,27 +149,30 @@ def test_omit_status_url_only_hides_generated_status_link(link_style):
 
 @pytest.mark.parametrize("link_style", ["plain", "telegram_md", "qq_official_md"])
 @pytest.mark.parametrize("omit_status_url", [False, True])
-def test_quote_keeps_a_separate_body_and_obeys_link_setting(
+def test_quote_keeps_a_separate_body_and_only_links_to_the_parent_post(
     link_style, omit_status_url
 ):
     tweet = _tw(
         text="My comment https://example.org/info",
-        quote=TweetQuote("quoted", "Quoted text", "https://x.com/quoted/status/2"),
+        quote=TweetQuote(
+            "quoted",
+            "Quoted text https://example.org/quoted",
+            "https://x.com/quoted/status/2",
+        ),
     )
     text = R.format_tweet(
         0, "nasa", tweet, omit_status_url=omit_status_url, link_style=link_style
     )
     assert "My comment https://example.org/info\n\n" in text
     assert "引用 @quoted" in text
-    assert "\nQuoted text" in text
-    assert (tweet.x_url in text) is not omit_status_url
-    assert (tweet.quote.url in text) is not omit_status_url
+    assert "\nQuoted text https://example.org/quoted" in text
+    assert text.count(tweet.x_url) == (0 if omit_status_url else 1)
+    assert tweet.quote.url not in text
     if not omit_status_url:
         if link_style == "plain":
-            assert f"本帖 {tweet.x_url}\n引用原帖 {tweet.quote.url}" in text
+            assert text.endswith(f"本帖 {tweet.x_url}")
         else:
             assert f"[查看本帖]({tweet.x_url})" in text
-            assert f"[查看引用原帖]({tweet.quote.url})" in text
 
 
 @pytest.mark.parametrize("omit_status_url", [False, True])
@@ -199,7 +202,7 @@ def test_onebot_direct_and_raw_merged_messages_use_same_quote_and_repost_layout(
     assert direct.startswith("🔁 @reader 转推了 @original\n\nComment")
     assert "引用 @quoted\nQuoted text" in direct
     assert (tweet.x_url in direct) is not omit_status_url
-    assert (tweet.quote.url in direct) is not omit_status_url
+    assert tweet.quote.url not in direct
 
 
 def test_old_history_without_repost_author_and_quote_metadata_remains_sendable():
@@ -207,6 +210,36 @@ def test_old_history_without_repost_author_and_quote_metadata_remains_sendable()
         '{"text":"Original text","link":"https://x.com/author/status/1","is_retweet":true}'
     )
     assert R.format_tweet(0, "author", tweet) == "🔁 转推 · @author\n\nOriginal text"
+
+
+@pytest.mark.parametrize("link_style", ["plain", "telegram_md", "qq_official_md"])
+@pytest.mark.parametrize("omit_status_url", [False, True])
+def test_repost_header_formats_both_accounts_and_puts_details_on_next_line(
+    link_style, omit_status_url
+):
+    tweet = _tw(
+        username="Yje_02",
+        x_url="https://x.com/Yje_02/status/20",
+        is_retweet=True,
+        reposted_by="Boss_rabbit",
+        published="2026-12-06 07:30:18",
+        text="hello",
+    )
+    text = R.format_tweet(
+        0, "Boss_rabbit", tweet, omit_status_url=omit_status_url, link_style=link_style
+    )
+    relation, details, blank, body, *_ = text.splitlines()
+    if link_style == "plain":
+        assert relation == "🔁 @Boss_rabbit 转推了 @Yje_02"
+    else:
+        assert relation == r"🔁 **@Boss\_rabbit** 转推了 **@Yje\_02**  "
+    if link_style == "plain" or omit_status_url:
+        assert details == tweet.published
+    else:
+        assert details == f"{tweet.published} · [查看原帖]({tweet.x_url})"
+    assert not blank
+    assert body == tweet.text
+    assert (tweet.x_url in text) is not omit_status_url
 
 
 def test_passive_preview_keeps_links_and_adjacent_text_in_onebot_node():

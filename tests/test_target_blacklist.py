@@ -587,6 +587,7 @@ class TargetBlacklistTest(unittest.IsolatedAsyncioTestCase):
                     "group_type": "blogger",
                     "watch_users": ["source"],
                     "push_targets": [target_one, target_two],
+                    "filter_reposts_enabled": False,
                     "enabled": True,
                 }
             ],
@@ -610,7 +611,11 @@ class TargetBlacklistTest(unittest.IsolatedAsyncioTestCase):
                                 "allowed", "https://x.com/source/status/102", ""
                             ),
                             base.TweetItem(
-                                "blocked", "https://x.com/blocked/status/101", ""
+                                "blocked",
+                                "https://x.com/blocked/status/101",
+                                "",
+                                is_retweet=True,
+                                reposted_by="source",
                             ),
                             base.TweetItem(
                                 "seed", "https://x.com/source/status/100", ""

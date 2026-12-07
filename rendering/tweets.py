@@ -1103,56 +1103,42 @@ class TweetMessageRenderer:
         author_label = f"@{author}" if author else "@unknown"
         is_retweet = getattr(tweet, "is_retweet", False)
         quoted_tweet = getattr(tweet, "quote", None)
-        status_label = ""
-        if is_retweet:
-            status_label = "查看原帖"
-        elif quoted_tweet:
-            status_label = "查看本帖"
+        status_label = "查看本帖" if quoted_tweet else ""
         is_qq_official_md = link_style == "qq_official_md"
+        published = (
+            format_tweet_published(str(tweet.published)) if tweet.published else ""
+        )
+        visible_url = "" if omit_status_url else status_url
 
-        # Telegram: keep the author plain and make the status link an explicit action.
-        if is_qq_official_md:
+        if is_retweet:
+            author_line = TweetMessageRenderer._format_repost_header(
+                author_label,
+                getattr(tweet, "reposted_by", ""),
+                published,
+                visible_url,
+                link_style,
+            )
+        elif is_qq_official_md:
             author_line = (
                 f"**{TweetMessageRenderer.qq_official_markdown_text(author_label)}**"
             )
         elif link_style == "telegram_md":
             author_line = TweetMessageRenderer.telegram_tweet_header(
                 author_label,
-                "" if omit_status_url else status_url,
+                visible_url,
                 link_label=status_label or "🔗 查看推文",
             )
         else:
             author_line = author_label
 
-        # Compact header: @user · 2024-07-26 22:30 (Asia/Shanghai)
-        if tweet.published:
-            published = format_tweet_published(str(tweet.published))
+        if not is_retweet:
             if published:
-                if is_qq_official_md:
-                    author_line = " · ".join((author_line, published))
-                else:
-                    author_line = f"{author_line} · {published}"
-
-        if is_qq_official_md and not omit_status_url and status_url:
-            author_line = " · ".join(
-                (
-                    author_line,
-                    TweetMessageRenderer.qq_official_markdown_link(
-                        status_label or "查看原推", status_url
-                    ),
+                author_line += f" · {published}"
+            if is_qq_official_md and visible_url:
+                link = TweetMessageRenderer.qq_official_markdown_link(
+                    status_label or "查看原推", visible_url
                 )
-            )
-
-        if is_retweet:
-            reposter = getattr(tweet, "reposted_by", "")
-            if reposter:
-                if is_qq_official_md:
-                    reposter = TweetMessageRenderer.qq_official_markdown_text(reposter)
-                elif link_style == "telegram_md":
-                    reposter = TweetMessageRenderer.telegram_markdown_text(reposter)
-                author_line = f"🔁 @{reposter} 转推了 {author_line}"
-            else:
-                author_line = f"🔁 转推 · {author_line}"
+                author_line += f" · {link}"
 
         blocks: list[str] = [author_line]
 
@@ -1197,7 +1183,7 @@ class TweetMessageRenderer:
         if quoted_tweet:
             blocks.append(
                 TweetMessageRenderer._format_tweet_quote(
-                    quoted_tweet, omit_status_url=omit_status_url, link_style=link_style
+                    quoted_tweet, link_style=link_style
                 )
             )
 
@@ -1212,20 +1198,14 @@ class TweetMessageRenderer:
             if warns:
                 blocks.append("⚠️\n" + warns)
 
-        # Markdown renderers attach links to the respective headings.
-        if not omit_status_url and link_style not in {"telegram_md", "qq_official_md"}:
-            links = []
-            if status_url:
-                if is_retweet:
-                    links.append(f"原帖 {status_url}")
-                elif quoted_tweet:
-                    links.append(f"本帖 {status_url}")
-                else:
-                    links.append(f"🔗\n{status_url}")
-            if quoted_tweet and quoted_tweet.url:
-                links.append(f"引用原帖 {quoted_tweet.url}")
-            if links:
-                blocks.append("\n".join(links))
+        # Markdown renderers attach the status link to the header.
+        if visible_url and link_style not in {"telegram_md", "qq_official_md"}:
+            if is_retweet:
+                blocks.append(f"原帖 {visible_url}")
+            elif quoted_tweet:
+                blocks.append(f"本帖 {visible_url}")
+            else:
+                blocks.append(f"🔗\n{visible_url}")
 
         if tweet.media_warnings:
             processed_warns = []
@@ -1258,26 +1238,42 @@ class TweetMessageRenderer:
         return "\n\n".join(blocks)
 
     @staticmethod
-    def _format_tweet_quote(
-        quote: TweetQuote, *, omit_status_url: bool, link_style: str
+    def _format_repost_header(
+        author: str, reposted_by: str, published: str, url: str, link_style: str
     ) -> str:
+        reposter = f"@{reposted_by}" if reposted_by else ""
+        escape_text = render_link = None
+        if link_style == "qq_official_md":
+            escape_text = TweetMessageRenderer.qq_official_markdown_text
+            render_link = TweetMessageRenderer.qq_official_markdown_link
+        elif link_style == "telegram_md":
+            escape_text = TweetMessageRenderer.telegram_markdown_text
+            render_link = TweetMessageRenderer.telegram_markdown_link
+
+        details = [published] if published else []
+        if escape_text is not None:
+            author = f"**{escape_text(author)}**"
+            if reposter:
+                reposter = f"**{escape_text(reposter)}**"
+        if url and render_link is not None:
+            details.append(render_link("查看原帖", url))
+
+        header = f"🔁 {reposter} 转推了 {author}" if reposter else f"🔁 转推 · {author}"
+        if details:
+            line_break = "  \n" if escape_text is not None else "\n"
+            header += line_break + " · ".join(details)
+        return header
+
+    @staticmethod
+    def _format_tweet_quote(quote: TweetQuote, *, link_style: str) -> str:
         title = f"引用 @{quote.username}" if quote.username else "引用"
         body = quote.text
-        url = "" if omit_status_url else quote.url
         if link_style == "qq_official_md":
             title = f"**{TweetMessageRenderer.qq_official_markdown_text(title)}**"
             body = TweetMessageRenderer.qq_official_markdown_text(body)
-            if url:
-                title += " · " + TweetMessageRenderer.qq_official_markdown_link(
-                    "查看引用原帖", url
-                )
         elif link_style == "telegram_md":
             title = TweetMessageRenderer.telegram_markdown_text(title)
             body = TweetMessageRenderer.telegram_markdown_text(body)
-            if url:
-                title += " · " + TweetMessageRenderer.telegram_markdown_link(
-                    "查看引用原帖", url
-                )
         return f"{title}\n{body}" if body else title
 
     @staticmethod

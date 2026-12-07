@@ -265,7 +265,7 @@ List 通过配置文件或 WebUI 添加 ID，暂无导入命令。
 ## 致谢
 
 - [astrbot_plugin_parser](https://github.com/Zhalslar/astrbot_plugin_parser)、[Nitter](https://github.com/zedeus/nitter)、[xdown.app](https://xdown.app/)、[AstrBot](https://github.com/Soulter/AstrBot)
-- 字体：WebUI 界面使用 [MiSans](https://hyperos.mi.com/font/)（小米，随插件内置，许可见其官方发布页，`pages/dashboard/fonts/LICENSE-MiSans.txt` 为摘要）、诊断终端使用 [JetBrains Mono](https://www.jetbrains.com/lp/mono/)（SIL OFL 1.1，全文见 `pages/dashboard/fonts/JetBrainsMono-OFL.txt`）
+- 字体：WebUI 正文和诊断终端使用设备自带的界面字体和等宽字体。静态帮助图使用 [MiSans](https://hyperos.mi.com/font/)（小米，许可摘要见 `pages/dashboard/fonts/LICENSE-MiSans.txt`）。
 - [count.getloli.com](https://count.getloli.com/)：提供 README 猫猫计数图片
 - 感谢 [tutianyu101](https://github.com/tutianyu101) 参与新版本测试
 - 图标风格参考 [PeeGayhub 表情包](https://t.me/addstickers/PeeGayhub)；素材由 GPT 生成
