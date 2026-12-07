@@ -45,7 +45,7 @@ def test_format_tweet_telegram_header_has_explicit_link_not_query():
         1, "#tag", tweet, link_style="telegram_md", omit_status_url=False
     )
     assert text.startswith(
-        "@RealUser · [🔗 查看推文](https://x.com/RealUser/status/99)"
+        "@RealUser · [查看原帖](https://x.com/RealUser/status/99)\n\n"
     )
     assert "visible body for link" in text
     assert not text.startswith("[#tag]")

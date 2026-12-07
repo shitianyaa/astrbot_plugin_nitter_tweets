@@ -98,7 +98,7 @@ def test_notice_mentions_risk_control_and_keeps_link():
 
 
 def test_notice_respects_omit_status_url():
-    # 与 video_not_sent_notice 一致：该配置的用途就是不放推文 URL 明文。
+    # 独立的失败提示也不能绕过去除原帖入口的设置。
     renderer = TweetMessageRenderer()
     comps = renderer.build_image_send_failed_notice_components(
         [_tweet_with_image()], rejected=True, omit_status_url=True

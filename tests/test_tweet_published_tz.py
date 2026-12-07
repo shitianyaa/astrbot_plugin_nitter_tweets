@@ -94,4 +94,4 @@ def test_renderer_header_converts_utc_string():
         is_repost=False,
     )
     out = R.format_tweet(0, "nasa", tw, omit_status_url=True, link_style="plain")
-    assert out.startswith("@nasa · 2026-07-28 13:15:34")
+    assert out == "@nasa\n2026-07-28 13:15:34\n\nhi"

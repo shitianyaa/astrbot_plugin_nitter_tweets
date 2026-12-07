@@ -281,7 +281,7 @@ def test_user_status_payloads_keep_media_only_and_text_photo_distinct():
     yurei_output = TweetMessageRenderer.format_tweet(
         0, "yureiyks", yurei, omit_status_url=True
     )
-    assert yurei_output == "@yureiyks · 2026-07-29 15:15:37\n\n📎 视频/GIF 1 个"
+    assert yurei_output == "@yureiyks\n2026-07-29 15:15:37\n\n📎 视频/GIF 1 个"
     assert "Yūrei" not in yurei_output
     assert "启用 HLS 播放" not in yurei_output
 
