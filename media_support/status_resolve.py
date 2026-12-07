@@ -626,12 +626,14 @@ def _tweet_from_syndication(link: StatusLink, data: dict[str, Any]) -> TweetItem
         if username
         else link.canonical_url
     )
+    sensitive = data.get("possibly_sensitive")
     return TweetItem(
         text=text,
         link=status_url,
         published=published,
         media=media,
         media_candidates=candidates,
+        possibly_sensitive=sensitive if isinstance(sensitive, bool) else None,
     )
 
 

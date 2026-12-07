@@ -143,7 +143,7 @@ AstrBot 设置界面分为「抓取与查询」「后台检查」「订阅与发
 | `default_limit` | 手动 `/推文` 和 `/镜像测试` 未填写数量时的默认获取条数；填写数量时不额外截断。 |
 | `cooldown_seconds` | 同一会话同一用户的命令冷却时间。 |
 | `filter_reposts_enabled` | 手动 `/推文`、`/推图` 的转推过滤开关，默认开启。带评论的引用推文仍会保留。订阅推送由各分组独立设置。 |
-| `filter_manual_and_preview_sensitive_enabled` | 链接预览和手动查询共用的敏感过滤开关，默认开启。覆盖自动解析链接、`/推文`、`/推图`、`/推文搜索`、`/推文搜图`。只有 `possibly_sensitive: true` 会被过滤，命中条数写入任务日志。仅 Nitter 时新查到的结果缺少标记，链接解析仍可从 FxTwitter 取得标记。 |
+| `filter_manual_and_preview_sensitive_enabled` | 链接预览和手动查询共用的敏感过滤开关，默认开启。覆盖自动解析链接、`/推文`、`/推图`、`/推文搜索`、`/推文搜图`。只有 `possibly_sensitive: true` 会被过滤，命中条数写入任务日志。仅 Nitter 时手动查询的新结果缺少标记；链接预览使用独立来源，可识别 FxTwitter 或 Syndication 返回的标记。 |
 | `auto_parse_tweet_links_enabled` | 是否被动解析聊天中的公开 X/Twitter status 链接，默认关闭。开启后无需命令；忽略 Bot 自身消息；翻译与「有译文时显示原文」跟随全局；不写 seen/push history；不受订阅、冷却和全局图/视频开关限制。同会话同帖约 60 秒防抖，单条消息最多 3 个不同链接。勿与同类链接解析插件同时开启以免重复回复。 |
 | `link_preview_arbiter_enabled` | 跨 Bot 仲裁，默认开启。OneBot 群聊中多个同类 Bot 只有赢的 Bot 解析回复，避免重复。通过 QQ 表情回应实现（会给消息贴永久表情标记）。单 Bot 环境可关闭以省去约 1s 延迟。协议移植自 [astrbot_plugin_parser](https://github.com/Zhalslar/astrbot_plugin_parser) 的 EmojiLikeArbiter。 |
 

@@ -585,9 +585,16 @@ async def test_handler_processes_and_sends(monkeypatch, host):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("setting", "marker", "sent"),
-    [(None, True, False), (None, False, True), (None, None, True), (False, True, True)],
+    [
+        (None, True, False),
+        (None, False, True),
+        (None, None, True),
+        (None, "true", True),
+        (None, 1, True),
+        (False, True, True),
+    ],
 )
-async def test_handler_applies_global_sensitive_filter(
+async def test_handler_applies_global_sensitive_filter_after_syndication_fallback(
     monkeypatch, setting, marker, sent
 ):
     plugin = _FakePlugin()
@@ -595,25 +602,29 @@ async def test_handler_applies_global_sensitive_filter(
     if setting is not None:
         plugin.config["basic"]["filter_manual_and_preview_sensitive_enabled"] = setting
     url = "https://x.com/u/status/77"
-    resolve = AsyncMock(
-        return_value=TweetItem(
-            text="test", link=url, published="", possibly_sensitive=marker
-        )
+    payload = {"text": "test", "user": {"screen_name": "u"}}
+    if marker is not None:
+        payload["possibly_sensitive"] = marker
+    fetch = MagicMock(
+        side_effect=[TimeoutError("FxTwitter"), TimeoutError("VxTwitter"), payload]
     )
     log = MagicMock()
-    monkeypatch.setattr(
-        "command_handlers.link_preview.resolve_status_tweet_async", resolve
-    )
+    monkeypatch.setattr("media_support.status_resolve._fetch_json", fetch)
     monkeypatch.setattr("command_handlers.link_preview.safe_task_log", log)
     event = _make_event(text=url)
 
     await plugin._cmd_link_preview_impl(event)
 
-    resolve.assert_awaited_once()
+    assert fetch.call_count == 3
+    assert "syndication.twimg.com/tweet-result" in fetch.call_args.args[0]
     assert plugin.sender.send.await_count == int(sent)
     assert plugin.translator.attach_translations.await_count == int(sent)
     assert plugin.media.attach_media_with_results.await_count == int(sent)
-    if not sent:
+    if sent:
+        (tweet,) = plugin.sender.send.await_args.args[3]
+        expected_marker = marker if isinstance(marker, bool) else None
+        assert tweet.possibly_sensitive is expected_marker
+    else:
         assert log.call_args.kwargs["filtered_count"] == 1
         assert not plugin._link_preview_debounce_hit(event.unified_msg_origin, "77")
         assert plugin._claim_link_preview(event.unified_msg_origin, "77")
