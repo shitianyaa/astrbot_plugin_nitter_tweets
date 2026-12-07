@@ -49,6 +49,13 @@ class TweetMedia:
         return self.kind in {"video", "dynamic"}
 
 
+@dataclass(frozen=True, slots=True)
+class TweetQuote:
+    username: str
+    text: str
+    url: str
+
+
 @dataclass(slots=True)
 class TweetItem:
     text: str
@@ -61,6 +68,8 @@ class TweetItem:
     is_retweet: bool = False
     media_candidates: list[XdownMediaCandidate] = field(default_factory=list)
     possibly_sensitive: bool | None = None
+    quote: TweetQuote | None = None
+    reposted_by: str = ""
 
     @property
     def status_id(self) -> str:

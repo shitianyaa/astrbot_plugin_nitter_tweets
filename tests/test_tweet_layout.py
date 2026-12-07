@@ -9,10 +9,13 @@ import pytest
 
 from rendering.tweets import TweetMessageRenderer as R
 from shared.utils import (
+    TweetItem,
+    TweetQuote,
     normalize_external_links,
     restore_nitter_links,
     strip_external_links,
 )
+from storage.sqlite_serde import SQLiteSerdeMixin
 
 
 def _tw(**kw):
@@ -142,6 +145,68 @@ def test_omit_status_url_only_hides_generated_status_link(link_style):
     assert tweet.x_url not in hidden
     assert tweet.text in hidden
     assert tweet.translation in hidden
+
+
+@pytest.mark.parametrize("link_style", ["plain", "telegram_md", "qq_official_md"])
+@pytest.mark.parametrize("omit_status_url", [False, True])
+def test_quote_keeps_a_separate_body_and_obeys_link_setting(
+    link_style, omit_status_url
+):
+    tweet = _tw(
+        text="My comment https://example.org/info",
+        quote=TweetQuote("quoted", "Quoted text", "https://x.com/quoted/status/2"),
+    )
+    text = R.format_tweet(
+        0, "nasa", tweet, omit_status_url=omit_status_url, link_style=link_style
+    )
+    assert "My comment https://example.org/info\n\n" in text
+    assert "引用 @quoted" in text
+    assert "\nQuoted text" in text
+    assert (tweet.x_url in text) is not omit_status_url
+    assert (tweet.quote.url in text) is not omit_status_url
+    if not omit_status_url:
+        if link_style == "plain":
+            assert f"本帖 {tweet.x_url}\n引用原帖 {tweet.quote.url}" in text
+        else:
+            assert f"[查看本帖]({tweet.x_url})" in text
+            assert f"[查看引用原帖]({tweet.quote.url})" in text
+
+
+@pytest.mark.parametrize("omit_status_url", [False, True])
+def test_onebot_direct_and_raw_merged_messages_use_same_quote_and_repost_layout(
+    omit_status_url,
+):
+    tweet = TweetItem(
+        text="Comment",
+        link="https://x.com/original/status/20",
+        published="",
+        is_retweet=True,
+        reposted_by="reader",
+        quote=TweetQuote("quoted", "Quoted text", "https://x.com/quoted/status/2"),
+    )
+    restored = SQLiteSerdeMixin._deserialize_tweet(
+        SQLiteSerdeMixin._serialize_tweet(tweet)
+    )
+    assert restored == tweet
+    renderer = R(send_batch_summary_enabled=False)
+    direct = renderer.build_direct_tweet_components(
+        0, "reader", restored, omit_status_url=omit_status_url
+    )[0].text
+    nodes = renderer.build_merged_onebot_nodes_for_uin(
+        "10001", [("reader", "", [restored])], omit_status_url=omit_status_url
+    )
+    assert direct == nodes[0]["data"]["content"][0]["data"]["text"]
+    assert direct.startswith("🔁 @reader 转推了 @original\n\nComment")
+    assert "引用 @quoted\nQuoted text" in direct
+    assert (tweet.x_url in direct) is not omit_status_url
+    assert (tweet.quote.url in direct) is not omit_status_url
+
+
+def test_old_history_without_repost_author_and_quote_metadata_remains_sendable():
+    tweet = SQLiteSerdeMixin._deserialize_tweet(
+        '{"text":"Original text","link":"https://x.com/author/status/1","is_retweet":true}'
+    )
+    assert R.format_tweet(0, "author", tweet) == "🔁 转推 · @author\n\nOriginal text"
 
 
 def test_passive_preview_keeps_links_and_adjacent_text_in_onebot_node():

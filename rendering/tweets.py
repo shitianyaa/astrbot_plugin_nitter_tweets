@@ -13,6 +13,7 @@ try:
     from ..shared import (
         TweetItem,
         TweetMedia,
+        TweetQuote,
         file_uri,
         format_subscription_count,
         format_subscription_source,
@@ -24,6 +25,7 @@ except ImportError:
     from shared import (
         TweetItem,
         TweetMedia,
+        TweetQuote,
         file_uri,
         format_subscription_count,
         format_subscription_source,
@@ -1099,6 +1101,13 @@ class TweetMessageRenderer:
         status_url = (tweet.x_url or tweet.link or "").strip()
         author = TweetMessageRenderer.display_username(username, tweet)
         author_label = f"@{author}" if author else "@unknown"
+        is_retweet = getattr(tweet, "is_retweet", False)
+        quoted_tweet = getattr(tweet, "quote", None)
+        status_label = ""
+        if is_retweet:
+            status_label = "查看原帖"
+        elif quoted_tweet:
+            status_label = "查看本帖"
         is_qq_official_md = link_style == "qq_official_md"
 
         # Telegram: keep the author plain and make the status link an explicit action.
@@ -1108,7 +1117,9 @@ class TweetMessageRenderer:
             )
         elif link_style == "telegram_md":
             author_line = TweetMessageRenderer.telegram_tweet_header(
-                author_label, "" if omit_status_url else status_url
+                author_label,
+                "" if omit_status_url else status_url,
+                link_label=status_label or "🔗 查看推文",
             )
         else:
             author_line = author_label
@@ -1127,10 +1138,21 @@ class TweetMessageRenderer:
                 (
                     author_line,
                     TweetMessageRenderer.qq_official_markdown_link(
-                        "查看原推", status_url
+                        status_label or "查看原推", status_url
                     ),
                 )
             )
+
+        if is_retweet:
+            reposter = getattr(tweet, "reposted_by", "")
+            if reposter:
+                if is_qq_official_md:
+                    reposter = TweetMessageRenderer.qq_official_markdown_text(reposter)
+                elif link_style == "telegram_md":
+                    reposter = TweetMessageRenderer.telegram_markdown_text(reposter)
+                author_line = f"🔁 @{reposter} 转推了 {author_line}"
+            else:
+                author_line = f"🔁 转推 · {author_line}"
 
         blocks: list[str] = [author_line]
 
@@ -1172,6 +1194,13 @@ class TweetMessageRenderer:
             blocks.append(display_original)
         # else: media-only / empty — omit body placeholder
 
+        if quoted_tweet:
+            blocks.append(
+                TweetMessageRenderer._format_tweet_quote(
+                    quoted_tweet, omit_status_url=omit_status_url, link_style=link_style
+                )
+            )
+
         if tweet.ai_warnings:
             warns = "\n".join(
                 f"- {TweetMessageRenderer.qq_official_markdown_text(w)}"
@@ -1183,13 +1212,20 @@ class TweetMessageRenderer:
             if warns:
                 blocks.append("⚠️\n" + warns)
 
-        # Footer status URL only for non-TG when omit is off (TG has header link).
-        if (
-            not omit_status_url
-            and status_url
-            and link_style not in {"telegram_md", "qq_official_md"}
-        ):
-            blocks.append("🔗\n" + status_url)
+        # Markdown renderers attach links to the respective headings.
+        if not omit_status_url and link_style not in {"telegram_md", "qq_official_md"}:
+            links = []
+            if status_url:
+                if is_retweet:
+                    links.append(f"原帖 {status_url}")
+                elif quoted_tweet:
+                    links.append(f"本帖 {status_url}")
+                else:
+                    links.append(f"🔗\n{status_url}")
+            if quoted_tweet and quoted_tweet.url:
+                links.append(f"引用原帖 {quoted_tweet.url}")
+            if links:
+                blocks.append("\n".join(links))
 
         if tweet.media_warnings:
             processed_warns = []
@@ -1220,6 +1256,29 @@ class TweetMessageRenderer:
                 blocks.append(media_summary)
 
         return "\n\n".join(blocks)
+
+    @staticmethod
+    def _format_tweet_quote(
+        quote: TweetQuote, *, omit_status_url: bool, link_style: str
+    ) -> str:
+        title = f"引用 @{quote.username}" if quote.username else "引用"
+        body = quote.text
+        url = "" if omit_status_url else quote.url
+        if link_style == "qq_official_md":
+            title = f"**{TweetMessageRenderer.qq_official_markdown_text(title)}**"
+            body = TweetMessageRenderer.qq_official_markdown_text(body)
+            if url:
+                title += " · " + TweetMessageRenderer.qq_official_markdown_link(
+                    "查看引用原帖", url
+                )
+        elif link_style == "telegram_md":
+            title = TweetMessageRenderer.telegram_markdown_text(title)
+            body = TweetMessageRenderer.telegram_markdown_text(body)
+            if url:
+                title += " · " + TweetMessageRenderer.telegram_markdown_link(
+                    "查看引用原帖", url
+                )
+        return f"{title}\n{body}" if body else title
 
     @staticmethod
     def video_not_sent_notice(
@@ -1363,13 +1422,15 @@ class TweetMessageRenderer:
         return "[" + safe_label + "](" + safe_url + ")"
 
     @staticmethod
-    def telegram_tweet_header(author_label: str, status_url: str) -> str:
+    def telegram_tweet_header(
+        author_label: str, status_url: str, *, link_label: str = "🔗 查看推文"
+    ) -> str:
         author_name = str(author_label or "").strip().lstrip("@") or "unknown"
         author = f"@{TweetMessageRenderer.telegram_markdown_text(author_name)}"
         if not status_url:
             return author
         status_link = TweetMessageRenderer.telegram_markdown_link(
-            "🔗 查看推文", status_url
+            link_label, status_url
         )
         return f"{author} · {status_link}"
 

@@ -8,18 +8,32 @@ from html import unescape
 from urllib.parse import unquote, urljoin
 
 try:
-    from ...shared.utils import TweetItem, TweetMedia, format_tweet_published
+    from ...shared.utils import (
+        TweetItem,
+        TweetMedia,
+        TweetQuote,
+        format_tweet_published,
+        restore_nitter_links,
+    )
     from ...shared.utils import clean_text as clean_html_text
 except ImportError:  # pragma: no cover
-    from shared.utils import TweetItem, TweetMedia, format_tweet_published
+    from shared.utils import (
+        TweetItem,
+        TweetMedia,
+        TweetQuote,
+        format_tweet_published,
+        restore_nitter_links,
+    )
     from shared.utils import clean_text as clean_html_text
 
 try:
     from ..network import is_safe_http_url
+    from ..status_link import parse_nitter_status_link
     from .query import normalize_query, query_kind
 except ImportError:  # pragma: no cover
     from media_support.html_backend.query import normalize_query, query_kind
     from media_support.network import is_safe_http_url
+    from media_support.status_link import parse_nitter_status_link
 
 
 @dataclass(slots=True)
@@ -287,6 +301,29 @@ def _extract_tweet_text(chunk: str) -> str:
     return ""
 
 
+_QUOTE_LINK_RE = re.compile(
+    r"""<a\b(?=[^>]*\bclass=(?:"[^"]*\bquote-link\b[^"]*"|'[^']*\bquote-link\b[^']*'))"""
+    r"""[^>]*\bhref=(?:"([^"]+)"|'([^']+)')[^>]*>""",
+    re.IGNORECASE,
+)
+_QUOTE_TEXT_RE = re.compile(
+    r"""<div\b[^>]*\bclass=["']quote-text["'][^>]*>(.*?)</div>""",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _extract_quote(chunk: str, instance: str) -> TweetQuote | None:
+    link = _QUOTE_LINK_RE.search(chunk)
+    if link is None:
+        return None
+    status = parse_nitter_status_link(unescape(link[1] or link[2]), instance)
+    if status is None:
+        return None
+    body = _QUOTE_TEXT_RE.search(chunk, link.end())
+    text = restore_nitter_links(clean_html_text(body[1]), instance) if body else ""
+    return TweetQuote(status.username, text, status.canonical_url)
+
+
 def is_pure_retweet_chunk(chunk: str) -> bool:
     """Best-effort pure-retweet detection for Nitter HTML timeline items.
 
@@ -359,6 +396,7 @@ def parse_timeline_html(
                 published=published,
                 media=_extract_media(chunk, instance, quality=quality),
                 is_retweet=is_retweet,
+                quote=_extract_quote(chunk, instance),
             )
         )
     return TimelinePage(

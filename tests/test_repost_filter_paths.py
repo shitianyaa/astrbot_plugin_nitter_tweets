@@ -229,6 +229,26 @@ def _html_row(sid: str, *, author: str = "alice", repost: bool = False) -> str:
     )
 
 
+def test_nitter_html_keeps_quote_separate_and_marks_reposts():
+    html = (
+        '<div class="timeline-item"><a href="/writer/status/20#m"></a>'
+        '<div class="tweet-body"><div class="retweet-header">Reader retweeted</div>'
+        '<div class="tweet-content">My comment</div>'
+        '<div class="quote quote-big"><a class="quote-link" href="/quoted/status/2#m"></a>'
+        '<div class="quote-text" dir="auto">Quoted text</div>'
+        '<div class="quote-media"><img src="/pic/media%2Fquoted.jpg"></div></div>'
+        "</div></div>"
+    )
+    (tweet,) = parse_timeline_html(html, "https://mirror.example").tweets
+    assert tweet.is_retweet
+    assert tweet.quote is not None
+    assert tweet.quote.username == "quoted"
+    assert tweet.quote.text == "Quoted text"
+    assert tweet.quote.url == "https://x.com/quoted/status/2"
+    assert tweet.text == "My comment"
+    assert not tweet.media
+
+
 @pytest.mark.parametrize("kind", ["list", "tag"])
 @pytest.mark.parametrize("across_pages", [False, True])
 def test_html_filtered_repost_does_not_match_watermark(monkeypatch, kind, across_pages):

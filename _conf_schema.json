@@ -226,7 +226,7 @@
                 "description": "去除推文链接",
                 "type": "bool",
                 "default": true,
-                "hint": "开启后不额外附带“原帖链接/查看原推”入口，推文正文和译文自带的链接照常保留。"
+                "hint": "开启后隐藏插件附加的本帖和引用原帖入口。正文和译文自带的链接照常显示。"
               },
               "hide_original_when_translated": {
                 "description": "有译文时隐藏原文",
@@ -343,7 +343,7 @@
                 "description": "去除推文链接",
                 "type": "bool",
                 "default": true,
-                "hint": "开启后不额外附带“原帖链接/查看原推”入口，推文正文和译文自带的链接照常保留。"
+                "hint": "开启后隐藏插件附加的本帖和引用原帖入口。正文和译文自带的链接照常显示。"
               },
               "hide_original_when_translated": {
                 "description": "有译文时隐藏原文",
@@ -459,7 +459,7 @@
                 "description": "去除推文链接",
                 "type": "bool",
                 "default": true,
-                "hint": "开启后不额外附带“原帖链接/查看原推”入口，推文正文和译文自带的链接照常保留。"
+                "hint": "开启后隐藏插件附加的本帖和引用原帖入口。正文和译文自带的链接照常显示。"
               },
               "hide_original_when_translated": {
                 "description": "有译文时隐藏原文",

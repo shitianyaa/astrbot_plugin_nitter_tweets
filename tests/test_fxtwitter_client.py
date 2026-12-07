@@ -15,6 +15,37 @@ from media_support.fxtwitter_client import (
     FxTwitterError,
     FxTwitterNotFoundError,
 )
+from media_support.status_link import StatusLink
+from media_support.status_resolve import _tweet_from_fx
+
+
+def test_fx_timeline_and_status_preserve_quote_and_reposter():
+    payload = {
+        "id": "20",
+        "url": "https://x.com/author/status/20",
+        "author": {"screen_name": "author"},
+        "text": "",
+        "reposted_by": {"screen_name": "reader"},
+        "quote": {
+            "id": "18",
+            "author": {"screen_name": "quoted"},
+            "text": "Quoted text",
+            "media": {"photos": [{"url": "https://pbs.twimg.com/media/quoted.jpg"}]},
+        },
+    }
+    link = StatusLink("reader", "21", "https://x.com/reader/status/21")
+    for tweet in (
+        FxTwitterClient()._tweet_from_payload(payload),
+        _tweet_from_fx(link, {"tweet": payload}),
+    ):
+        assert tweet is not None
+        assert tweet.is_retweet and tweet.reposted_by == "reader"
+        assert tweet.x_url == "https://x.com/author/status/20"
+        assert not tweet.media
+        assert tweet.quote is not None
+        assert tweet.quote.username == "quoted"
+        assert tweet.quote.text == "Quoted text"
+        assert tweet.quote.url == "https://x.com/quoted/status/18"
 
 
 def _make_response(data: bytes, status: int = 200) -> MagicMock:

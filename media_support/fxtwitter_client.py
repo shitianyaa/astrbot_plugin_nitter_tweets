@@ -18,14 +18,20 @@ try:
     from .status_resolve import (
         _candidates_from_fxtwitter,
         _extract_status_text,
+        _fx_username,
+        _is_fxtwitter_repost,
         _media_from_fxtwitter,
+        _quote_from_fxtwitter,
     )
 except ImportError:
     from media_support.network import build_request_headers, safe_urlopen
     from media_support.status_resolve import (
         _candidates_from_fxtwitter,
         _extract_status_text,
+        _fx_username,
+        _is_fxtwitter_repost,
         _media_from_fxtwitter,
+        _quote_from_fxtwitter,
     )
     from shared.utils import (
         TweetItem,
@@ -170,7 +176,8 @@ class FxTwitterClient:
         text = _extract_status_text(tw)
         media = _media_from_fxtwitter(tw)
         candidates = _candidates_from_fxtwitter(tw)
-        if not text and not media and not candidates:
+        quote = _quote_from_fxtwitter(tw)
+        if not text and not media and not candidates and quote is None:
             return None
 
         status_url = str(tw.get("url") or "").strip()
@@ -191,20 +198,14 @@ class FxTwitterClient:
                 raw_time = ""
         published = format_tweet_published(raw_time)
 
-        # Detect retweet
-        is_retweet = bool(
-            tw.get("reposted_by")
-            or tw.get("retweeted_status")
-            or tw.get("is_retweet")
-            or tw.get("retweet")
-        )
-
         return TweetItem(
             text=text,
             link=status_url,
             published=published,
             media=media,
-            is_retweet=is_retweet,
+            is_retweet=_is_fxtwitter_repost(tw),
+            reposted_by=_fx_username(tw.get("reposted_by")),
+            quote=quote,
             media_candidates=candidates,
             possibly_sensitive=(
                 tw["possibly_sensitive"]

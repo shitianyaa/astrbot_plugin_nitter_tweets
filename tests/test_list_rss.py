@@ -81,6 +81,34 @@ def test_list_rss_restores_mirror_links_and_keeps_full_external_urls(mirror):
     )
 
 
+def test_list_rss_separates_nitter_quote_and_records_reposter():
+    instance = "http://nitter:8080"
+    client = _client_with_instance(instance)
+    html = (
+        '<p>My comment <a href="https://example.org/info">example.org/info</a></p>'
+        "<hr/><blockquote><b>Quoted author (@quoted)</b><p><p>Quoted<br>text</p>"
+        '</p><footer>— <cite><a href="http://localhost/quoted/status/3#m">'
+        "http://localhost/quoted/status/3#m</a></footer></blockquote>"
+    )
+    rows = [
+        ("author", "20", html),
+        ("original", "19", "<p>Original text</p>", "RT by @reader: Original text"),
+    ]
+    tweets, _, _, _ = client._parse_rss(
+        _rss_xml(rows), instance, 0, filter_reposts=False
+    )
+    quote, repost = tweets
+    assert quote.text == "My comment https://example.org/info"
+    assert quote.quote is not None
+    assert quote.quote.username == "quoted"
+    assert quote.quote.text == "Quoted\ntext"
+    assert quote.quote.url == "https://x.com/quoted/status/3"
+    assert not quote.is_retweet
+    assert repost.is_retweet and repost.reposted_by == "reader"
+    assert repost.x_url == "https://x.com/original/status/19"
+    assert client._filter_reposts(tweets, "", enabled=True) == ([quote], 1)
+
+
 def test_fetch_list_for_scheduler_initial_scan(monkeypatch):
     """Initial scan (no watermark) fetches first page and seeds."""
     client = _client_with_instance()

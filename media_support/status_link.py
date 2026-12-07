@@ -4,7 +4,12 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
+
+try:
+    from ..shared.utils import restore_nitter_links
+except ImportError:
+    from shared.utils import restore_nitter_links
 
 _ALLOWED_HOSTS = frozenset(
     {
@@ -106,3 +111,13 @@ def parse_status_link(value: str) -> StatusLink | None:
 
     canonical = f"https://x.com/{user}/status/{status_id}"
     return StatusLink(username=user, status_id=status_id, canonical_url=canonical)
+
+
+def parse_nitter_status_link(href: str, instance: str) -> StatusLink | None:
+    if not href.strip():
+        return None
+    try:
+        url = urljoin(instance.rstrip("/") + "/", href.strip())
+    except ValueError:
+        return None
+    return parse_status_link(restore_nitter_links(url, instance))
