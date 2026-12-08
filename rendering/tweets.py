@@ -13,6 +13,7 @@ try:
     from ..shared import (
         TweetItem,
         TweetMedia,
+        TweetQuote,
         file_uri,
         format_subscription_count,
         format_subscription_source,
@@ -24,6 +25,7 @@ except ImportError:
     from shared import (
         TweetItem,
         TweetMedia,
+        TweetQuote,
         file_uri,
         format_subscription_count,
         format_subscription_source,
@@ -591,8 +593,7 @@ class TweetMessageRenderer:
         ``rejected`` 表示命中平台拒收签名（见
         ``TweetSender._is_content_rejected_error``），措辞据此区分。
 
-        链接遵循 ``omit_status_url``，与 ``video_not_sent_notice`` 一致：该
-        配置的用途正是不在消息里放推文 URL 明文，提示不应绕过它。
+        链接遵循 ``omit_status_url``，独立提示也不应绕过该设置。
         """
         lines: list[str] = []
         seen_links: set[str] = set()
@@ -648,39 +649,19 @@ class TweetMessageRenderer:
             omit_status_url=omit_status_url,
             hide_original_when_translated=hide_original_when_translated,
             link_style=link_style,
+            video_notice=self._video_not_sent_notice(
+                tweet,
+                exclude_videos=exclude_videos,
+                video_enabled=self.send_video_attachments,
+            ),
         )
-        status_url = (tweet.x_url or tweet.link or "").strip()
         components = [Plain(text)]
-        video_notice_added = False
         for media in tweet.media:
             if not media.path:
                 continue
-            if media.is_video and exclude_videos:
-                if not video_notice_added:
-                    components.append(
-                        Plain(
-                            TweetMessageRenderer.video_not_sent_notice(
-                                omit_status_url=omit_status_url,
-                                status_url=status_url,
-                                reason="failed",
-                            )
-                        )
-                    )
-                    video_notice_added = True
-                continue
-            if media.is_video and not self.send_video_attachments:
-                if not video_notice_added:
-                    components.append(
-                        Plain(
-                            TweetMessageRenderer.video_not_sent_notice(
-                                omit_status_url=omit_status_url,
-                                status_url=status_url,
-                            )
-                        )
-                    )
-                    video_notice_added = True
-                continue
-            if media.is_video and not include_videos:
+            if media.is_video and (
+                exclude_videos or not self.send_video_attachments or not include_videos
+            ):
                 continue
             if media.is_image and self.send_image_attachments and include_images:
                 components.append(Image.fromFileSystem(str(media.path)))
@@ -871,27 +852,14 @@ class TweetMessageRenderer:
                         omit_status_url=omit_status_url,
                         hide_original_when_translated=hide_original_when_translated,
                         link_style=link_style,
+                        video_notice=self._video_not_sent_notice(
+                            tweet, exclude_videos=exclude_videos
+                        ),
                     )
                 )
             ]
-        video_notice_added = False
         for media in tweet.media:
             if not media.path:
-                continue
-            if media.is_video and exclude_videos:
-                if media_only:
-                    continue
-                if not video_notice_added:
-                    content.append(
-                        self.raw_text(
-                            TweetMessageRenderer.video_not_sent_notice(
-                                omit_status_url=omit_status_url,
-                                status_url=(tweet.x_url or tweet.link or "").strip(),
-                                reason="failed",
-                            )
-                        )
-                    )
-                    video_notice_added = True
                 continue
             if (
                 media.is_image
@@ -1091,48 +1059,24 @@ class TweetMessageRenderer:
         hide_original_when_translated: bool = False,
         link_style: str = "plain",
         send_batch_summary_enabled: bool | None = None,
+        video_notice: str = "",
     ) -> str:
         if send_batch_summary_enabled is None:
             send_batch_summary_enabled = getattr(
                 target, "send_batch_summary_enabled", True
             )
-        status_url = (tweet.x_url or tweet.link or "").strip()
+        visible_url = (
+            "" if omit_status_url else (tweet.x_url or tweet.link or "").strip()
+        )
         author = TweetMessageRenderer.display_username(username, tweet)
         author_label = f"@{author}" if author else "@unknown"
+        quoted_tweet = getattr(tweet, "quote", None)
         is_qq_official_md = link_style == "qq_official_md"
-
-        # Telegram: keep the author plain and make the status link an explicit action.
-        if is_qq_official_md:
-            author_line = (
-                f"**{TweetMessageRenderer.qq_official_markdown_text(author_label)}**"
+        blocks = [
+            TweetMessageRenderer._format_tweet_header(
+                author_label, tweet, visible_url, link_style
             )
-        elif link_style == "telegram_md":
-            author_line = TweetMessageRenderer.telegram_tweet_header(
-                author_label, "" if omit_status_url else status_url
-            )
-        else:
-            author_line = author_label
-
-        # Compact header: @user · 2024-07-26 22:30 (Asia/Shanghai)
-        if tweet.published:
-            published = format_tweet_published(str(tweet.published))
-            if published:
-                if is_qq_official_md:
-                    author_line = " · ".join((author_line, published))
-                else:
-                    author_line = f"{author_line} · {published}"
-
-        if is_qq_official_md and not omit_status_url and status_url:
-            author_line = " · ".join(
-                (
-                    author_line,
-                    TweetMessageRenderer.qq_official_markdown_link(
-                        "查看原推", status_url
-                    ),
-                )
-            )
-
-        blocks: list[str] = [author_line]
+        ]
 
         translation = restore_nitter_links(
             tweet.translation or "", source or ""
@@ -1158,8 +1102,7 @@ class TweetMessageRenderer:
 
         # Body layout (R1, all platforms including Telegram):
         # translation as main text; original as '>' quoted block; no "翻译"/"原文"
-        # section titles. Media-only / empty body: header only (+ media summary).
-        # Telegram uses its own author header with an explicit status link.
+        # section titles. Empty body: header only (+ media summary).
         if translation and show_original:
             blocks.append(display_translation)
             if is_qq_official_md:
@@ -1172,6 +1115,13 @@ class TweetMessageRenderer:
             blocks.append(display_original)
         # else: media-only / empty — omit body placeholder
 
+        if quoted_tweet:
+            blocks.append(
+                TweetMessageRenderer._format_tweet_quote(
+                    quoted_tweet, link_style=link_style
+                )
+            )
+
         if tweet.ai_warnings:
             warns = "\n".join(
                 f"- {TweetMessageRenderer.qq_official_markdown_text(w)}"
@@ -1183,27 +1133,10 @@ class TweetMessageRenderer:
             if warns:
                 blocks.append("⚠️\n" + warns)
 
-        # Footer status URL only for non-TG when omit is off (TG has header link).
-        if (
-            not omit_status_url
-            and status_url
-            and link_style not in {"telegram_md", "qq_official_md"}
-        ):
-            blocks.append("🔗\n" + status_url)
-
         if tweet.media_warnings:
             processed_warns = []
-            status_for_warn = "" if omit_status_url else (status_url or "").strip()
             for w in tweet.media_warnings:
                 msg = str(w or "").strip()
-                if (
-                    status_for_warn
-                    and msg
-                    and "视频/GIF" in msg
-                    and status_for_warn not in msg
-                    and "http" not in msg
-                ):
-                    msg = f"{msg} 🔗：{status_for_warn}"
                 if msg:
                     processed_warns.append(
                         TweetMessageRenderer.qq_official_markdown_text(msg)
@@ -1214,29 +1147,84 @@ class TweetMessageRenderer:
                 warns = "\n".join(f"- {w}" for w in processed_warns)
                 blocks.append("⚠️\n" + warns)
 
+        if video_notice:
+            blocks.append(video_notice)
+
         if send_batch_summary_enabled:
             media_summary = TweetMessageRenderer.format_media_summary(tweet)
             if media_summary:
                 blocks.append(media_summary)
 
+        # Markdown places the entry in the header; plain text ends with the URL.
+        if visible_url and link_style not in {"telegram_md", "qq_official_md"}:
+            blocks.append(visible_url)
+
         return "\n\n".join(blocks)
 
     @staticmethod
-    def video_not_sent_notice(
-        *,
-        omit_status_url: bool = True,
-        status_url: str = "",
-        reason: str = "disabled",
+    def _format_tweet_header(
+        author: str, tweet: TweetItem, visible_url: str, link_style: str
     ) -> str:
-        """Skip notice. ``reason="failed"`` separates delivery-degraded from disabled."""
-        if reason == "failed":
-            base = "视频/GIF 附件发送失败，本次已省略。"
+        is_retweet = getattr(tweet, "is_retweet", False)
+        reposted_by = getattr(tweet, "reposted_by", "")
+        reposter = f"@{reposted_by}" if is_retweet and reposted_by else ""
+        escape_text = render_link = None
+        if link_style == "qq_official_md":
+            escape_text = TweetMessageRenderer.qq_official_markdown_text
+            render_link = TweetMessageRenderer.qq_official_markdown_link
+        elif link_style == "telegram_md":
+            escape_text = TweetMessageRenderer.telegram_markdown_text
+            render_link = TweetMessageRenderer.telegram_markdown_link
+
+        if escape_text is not None:
+            author = escape_text(author)
+            if is_retweet or link_style == "qq_official_md":
+                author = f"**{author}**"
+            if reposter:
+                reposter = f"**{escape_text(reposter)}**"
+
+        if reposter:
+            header = f"{reposter} 🔁 {author}"
+        elif is_retweet:
+            header = f"🔁 转推 · {author}"
         else:
-            base = "视频/GIF 发送已关闭，已跳过下载。"
-        url = (status_url or "").strip()
-        if omit_status_url or not url:
-            return base
-        return f"{base} 原文链接：{url}"
+            header = author
+
+        published = format_tweet_published(str(tweet.published or ""))
+        if published:
+            # Markdown needs a hard break to keep the timestamp on its own line.
+            line_break = "  \n" if render_link is not None else "\n"
+            header += line_break + published
+
+        if visible_url and render_link is not None:
+            is_quote = not is_retweet and getattr(tweet, "quote", None) is not None
+            label = "查看本帖" if is_quote else "查看原帖"
+            header += f" · {render_link(label, visible_url)}"
+        return header
+
+    @staticmethod
+    def _format_tweet_quote(quote: TweetQuote, *, link_style: str) -> str:
+        title = f"引用 @{quote.username}" if quote.username else "引用"
+        body = quote.text
+        if link_style == "qq_official_md":
+            title = f"**{TweetMessageRenderer.qq_official_markdown_text(title)}**"
+            body = TweetMessageRenderer.qq_official_markdown_text(body)
+        elif link_style == "telegram_md":
+            title = TweetMessageRenderer.telegram_markdown_text(title)
+            body = TweetMessageRenderer.telegram_markdown_text(body)
+        return f"{title}\n{body}" if body else title
+
+    @staticmethod
+    def _video_not_sent_notice(
+        tweet: TweetItem, *, exclude_videos: bool, video_enabled: bool = True
+    ) -> str:
+        if (not exclude_videos and video_enabled) or not any(
+            media.path and media.is_video for media in tweet.media
+        ):
+            return ""
+        if exclude_videos:
+            return "视频/GIF 附件发送失败，本次已省略。"
+        return "视频/GIF 发送已关闭，已跳过下载。"
 
     @staticmethod
     def _is_blank_tweet_body(text: str) -> bool:
@@ -1363,13 +1351,15 @@ class TweetMessageRenderer:
         return "[" + safe_label + "](" + safe_url + ")"
 
     @staticmethod
-    def telegram_tweet_header(author_label: str, status_url: str) -> str:
+    def telegram_tweet_header(
+        author_label: str, status_url: str, *, link_label: str = "🔗 查看推文"
+    ) -> str:
         author_name = str(author_label or "").strip().lstrip("@") or "unknown"
         author = f"@{TweetMessageRenderer.telegram_markdown_text(author_name)}"
         if not status_url:
             return author
         status_link = TweetMessageRenderer.telegram_markdown_link(
-            "🔗 查看推文", status_url
+            link_label, status_url
         )
         return f"{author} · {status_link}"
 

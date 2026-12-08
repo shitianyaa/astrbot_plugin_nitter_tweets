@@ -8,6 +8,7 @@ import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from functools import partial
+from html import unescape
 from html.parser import HTMLParser
 from itertools import islice
 from typing import TypeVar
@@ -22,9 +23,11 @@ try:
     from ..config import config_get, fetch_proxy_url, parse_config_bool
     from ..shared import (
         TweetItem,
+        TweetQuote,
         clamp_float,
         clean_text,
         load_instances,
+        normalize_username,
         redact_instance_urls,
         restore_nitter_links,
         safe_block_log,
@@ -33,9 +36,11 @@ except ImportError:
     from config import config_get, fetch_proxy_url, parse_config_bool
     from shared import (
         TweetItem,
+        TweetQuote,
         clamp_float,
         clean_text,
         load_instances,
+        normalize_username,
         redact_instance_urls,
         restore_nitter_links,
         safe_block_log,
@@ -46,11 +51,13 @@ try:
     from .host_score import HostScoreBook
     from .network import build_request_headers, compat_urlopen
     from .rss_run_skip import RssRunHostSkip
+    from .status_link import parse_nitter_status_link
 except ImportError:
     from fxtwitter_client import FxTwitterClient
     from host_score import HostScoreBook
     from network import build_request_headers, compat_urlopen
     from rss_run_skip import RssRunHostSkip
+    from media_support.status_link import parse_nitter_status_link
 
 
 class TransientFetchError(RuntimeError):
@@ -73,6 +80,32 @@ _ScanResult = TypeVar("_ScanResult")
 _MEDIA_SRC_RE = re.compile(r"(?i)/pic/(?:media|[a-z0-9_]+_video_thumb)(?:/|%2f)")
 _ARTICLE_LINK_RE = re.compile(r"(?i)/i/article/")
 _RSS_REPOST_PREFIX_RE = re.compile(r"(?:RT by @[A-Za-z0-9_]+:\s*)+")
+_RSS_QUOTE_RE = re.compile(
+    r"<blockquote\b[^>]*>\s*<b>[^<]*\(@[A-Za-z0-9_]+\)</b>(?P<body>.*?)"
+    r"""<footer\b[^>]*>\s*—\s*<cite>\s*<a\s+href=(?:"(?P<href>[^"]+)"|'(?P<single>[^']+)')"""
+    r"[^>]*>[^<]*</a>\s*(?:</cite>\s*)?</footer>\s*</blockquote>\s*$",
+    re.DOTALL | re.IGNORECASE,
+)
+
+
+def _split_rss_quote(description: str, instance: str) -> tuple[str, TweetQuote | None]:
+    match = _RSS_QUOTE_RE.search(description)
+    if match is None:
+        return description, None
+    status = parse_nitter_status_link(
+        unescape(match["href"] or match["single"]), instance
+    )
+    if status is None:
+        return description, None
+    quote_html = re.split(
+        r"<blockquote\b", match["body"], maxsplit=1, flags=re.IGNORECASE
+    )[0]
+    quote_text = restore_nitter_links(clean_text(quote_html), instance)
+    return description[: match.start()], TweetQuote(
+        status.username, quote_text, status.canonical_url
+    )
+
+
 # ElementTree blocks external entities by default but still permits DTD-defined
 # entities; reject both declarations before parsing so the plugin needs no new
 # runtime dependency just to process untrusted RSS responses.
@@ -1491,24 +1524,32 @@ class NitterClient:
             description = self._node_text(item, "description")
             link = self._normalize_link(self._node_text(item, "link"), instance)
             published = self._format_pub_date(self._node_text(item, "pubDate"))
-            text = clean_text(description or title)
-            if not text and not link:
-                continue
             # Nitter prepends the repost marker to the title, leaving the body intact.
             repost_prefix = _RSS_REPOST_PREFIX_RE.match(title)
+            retweeter = ""
+            if repost_prefix and (
+                not description
+                or not " ".join(clean_text(description).split()).startswith(
+                    " ".join(repost_prefix[0].split())
+                )
+            ):
+                retweeter = repost_prefix[0].partition("@")[2].partition(":")[0]
+                title = title[repost_prefix.end() :]
+            body, quoted_tweet = _split_rss_quote(description, instance)
+            text = clean_text(body if description else title)
+            if not text and not link and quoted_tweet is None:
+                continue
+            watched = normalize_username(username)
+            is_retweet = bool(retweeter) or (
+                bool(watched) and self._is_repost_link(link, watched)
+            )
             tweet = TweetItem(
                 text=restore_nitter_links(text, instance) or "(无正文)",
                 link=link,
                 published=published,
-                is_retweet=bool(
-                    repost_prefix
-                    and (
-                        not description
-                        or not " ".join(text.split()).startswith(
-                            " ".join(repost_prefix[0].split())
-                        )
-                    )
-                ),
+                is_retweet=is_retweet,
+                reposted_by=retweeter or (watched if is_retweet else ""),
+                quote=quoted_tweet,
             )
             if use_filter_reposts and self._is_repost(tweet, username):
                 # Keep the row for the repost counter, but never use it as an anchor.

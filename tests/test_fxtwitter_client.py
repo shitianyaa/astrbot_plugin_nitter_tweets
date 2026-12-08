@@ -15,6 +15,37 @@ from media_support.fxtwitter_client import (
     FxTwitterError,
     FxTwitterNotFoundError,
 )
+from media_support.status_link import StatusLink
+from media_support.status_resolve import _tweet_from_fx
+
+
+def test_fx_timeline_and_status_preserve_quote_and_reposter():
+    payload = {
+        "id": "20",
+        "url": "https://x.com/author/status/20",
+        "author": {"screen_name": "author"},
+        "text": "",
+        "reposted_by": {"screen_name": "reader"},
+        "quote": {
+            "id": "18",
+            "author": {"screen_name": "quoted"},
+            "text": "Quoted text",
+            "media": {"photos": [{"url": "https://pbs.twimg.com/media/quoted.jpg"}]},
+        },
+    }
+    link = StatusLink("reader", "21", "https://x.com/reader/status/21")
+    for tweet in (
+        FxTwitterClient()._tweet_from_payload(payload),
+        _tweet_from_fx(link, {"tweet": payload}),
+    ):
+        assert tweet is not None
+        assert tweet.is_retweet and tweet.reposted_by == "reader"
+        assert tweet.x_url == "https://x.com/author/status/20"
+        assert not tweet.media
+        assert tweet.quote is not None
+        assert tweet.quote.username == "quoted"
+        assert tweet.quote.text == "Quoted text"
+        assert tweet.quote.url == "https://x.com/quoted/status/18"
 
 
 def _make_response(data: bytes, status: int = 200) -> MagicMock:
@@ -29,6 +60,28 @@ def _make_response(data: bytes, status: int = 200) -> MagicMock:
 
 
 class TestFxTwitterClientRoutesAndGuards:
+    @pytest.mark.parametrize("wrapped", [False, True])
+    @pytest.mark.parametrize(
+        ("marker", "expected"),
+        [
+            (True, True),
+            (False, False),
+            (None, None),
+            ("true", None),
+            ("false", None),
+            (1, None),
+        ],
+    )
+    def test_sensitive_marker_requires_boolean(self, wrapped, marker, expected):
+        payload = {"id": "123", "text": "hello", "author": {"screen_name": "user"}}
+        if marker is not None:
+            payload["possibly_sensitive"] = marker
+        tweet = FxTwitterClient()._tweet_from_payload(
+            {"tweet": payload} if wrapped else payload
+        )
+        assert tweet is not None
+        assert tweet.possibly_sensitive is expected
+
     def test_default_base_url(self):
         client = FxTwitterClient()
         assert client.base_url == DEFAULT_FXTWITTER_BASE_URL

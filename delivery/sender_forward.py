@@ -22,9 +22,11 @@ except ImportError:
 try:
     from ..shared import TweetItem
     from ..shared.observability import sanitize_sensitive_text
+    from .default import build_message_chain
     from .outcomes import SendOutcome, send_chunk_with_receipts
 except ImportError:
     from delivery import SendOutcome
+    from delivery.default import build_message_chain
     from delivery.outcomes import send_chunk_with_receipts
     from shared import TweetItem
     from shared.observability import sanitize_sensitive_text
@@ -842,7 +844,7 @@ class SenderForwardMixin:
         plain = await self._send_context_message(
             context,
             umo,
-            MessageChain(
+            build_message_chain(
                 [
                     Plain(
                         self.renderer.format_plain(
@@ -859,7 +861,8 @@ class SenderForwardMixin:
                             link_style=link_style,
                         )
                     )
-                ]
+                ],
+                link_style=link_style,
             ),
             "scheduled tweet plain fallback",
         )

@@ -7,7 +7,7 @@
    ========================================================================== */
 const EDITABLE_FIELDS = [
   "name","enabled","interval_check_enabled","daily_check_times",
-  "filter_reposts_enabled","filter_plain_text_enabled","media_only_enabled",
+  "filter_reposts_enabled","filter_sensitive_enabled","filter_plain_text_enabled","media_only_enabled",
   "omit_status_url","hide_original_when_translated","max_tweets_per_check",
   "push_targets","watch_users","watch_queries","watch_lists",
 ];
@@ -28,7 +28,7 @@ function snapshotGroup(group) {
       snap[f] = group[f] ?? 0;
     } else if (f === "media_only_enabled") {
       snap[f] = typeof group[f] === "string" ? group[f] : (group[f] ? "仅媒体（保留作者）" : "完整推文");
-    } else if (["enabled","interval_check_enabled","filter_plain_text_enabled","omit_status_url","hide_original_when_translated"].includes(f)) {
+    } else if (["enabled","interval_check_enabled","filter_sensitive_enabled","filter_plain_text_enabled","omit_status_url","hide_original_when_translated"].includes(f)) {
       snap[f] = !!group[f];
     } else { snap[f] = group[f] || ""; }
   }
@@ -172,6 +172,9 @@ function groupCard(g, expandedChecks) {
   const daily = (d.daily_check_times || []).join(", ");
   const repostFilter = d.filter_reposts_enabled ? "已开启" : "已关闭";
   const plainFilter = d.filter_plain_text_enabled ? "仅媒体" : "全部";
+  const sensitiveFilter = g.filter_sensitive_available === false
+    ? "仅 Nitter 对新推文不生效"
+    : (d.filter_sensitive_enabled ? "已开启" : "已关闭");
   const health = groupHealthInfo(g);
   const preview = sources.slice(0, 8);
   // 无效条目隔离区：tag/list 分组的无效项由后端放在 invalid_watch_queries/lists，
@@ -199,6 +202,10 @@ function groupCard(g, expandedChecks) {
       h("div", {}, [h("span", { text: "转推过滤: " }), h("span", { text: repostFilter })]),
       h("div", {}, [h("span", { text: "每日定时: " }), h("span", { text: daily || "无" })]),
       h("div", {}, [h("span", { text: "纯文本过滤: " }), h("span", { text: plainFilter })]),
+      !isTag && !isList ? h("div", {}, [
+        h("span", { text: "敏感推文过滤: " }),
+        h("span", { text: sensitiveFilter }),
+      ]) : null,
     ]),
     h("div", {}, [
       h("div", { class: "gc-chips-header" }, [
@@ -311,6 +318,7 @@ function groupPushControls(groupId, control, expandedChecks) {
       h("span", { text: `历史过滤 ${control.historical_skipped || 0}` }),
       control.recovery_observed ? h("span", { text: `恢复扫描 ${control.recovery_observed}` }) : null,
       control.limit_skipped ? h("span", { text: `超额跳过 ${control.limit_skipped}` }) : null,
+      control.sensitive_filtered ? h("span", { text: `敏感过滤 ${control.sensitive_filtered}` }) : null,
       h("span", { text: `待重试 ${control.preparation_retries || 0}` }),
       h("span", { text: `重试耗尽 ${control.preparation_exhausted || 0}` }),
     ]),
@@ -425,6 +433,9 @@ function openGroupSheet(gid) {
   if (!g) return;
   state.selectedGroupId = gid;
   const d = state.groupDrafts[gid] || snapshotGroup(g);
+  const sensitiveFilterHint = g.filter_sensitive_available === false
+    ? "仅 Nitter 模式下，过滤敏感推文对新抓取的推文不生效。Nitter RSS 和 HTML 缺少敏感标记。"
+    : "只过滤 FxTwitter 明确标记为敏感的推文。混合模式回退到 Nitter 后，新抓取的推文会照常推送。";
 
   const contentSelect = createSelect({
     value: d.media_only_enabled,
@@ -477,6 +488,10 @@ function openGroupSheet(gid) {
           toggleRow(d.filter_reposts_enabled, "过滤转推", v => updateDraft(gid, "filter_reposts_enabled", v)),
           h("span", { class: "hint-line", text: "过滤本分组的纯转推，带评论的引用推文仍保留。" }),
         ]),
+        g.group_type === "blogger" ? h("div", { class: "vstack-sm" }, [
+          toggleRow(d.filter_sensitive_enabled, "过滤敏感推文", v => updateDraft(gid, "filter_sensitive_enabled", v)),
+          h("span", { class: "hint-line", text: sensitiveFilterHint }),
+        ]) : null,
         h("div", { class: "vstack-sm" }, [
           toggleRow(d.filter_plain_text_enabled, "过滤纯文本推文", v => updateDraft(gid, "filter_plain_text_enabled", v)),
           h("span", { class: "hint-line", text: "开启后跳过纯文字推文，只推送作者自己发了图片、视频或 GIF 的推文。" }),

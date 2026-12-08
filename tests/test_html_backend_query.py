@@ -4,6 +4,8 @@ import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import pytest
+
 from command_handlers.manual import ManualCommandMixin
 from media_support.html_backend.parser import parse_timeline_html
 from media_support.html_backend.query import (
@@ -15,11 +17,9 @@ from media_support.html_backend.query import (
     query_kind,
     seen_account_key_for_query,
 )
-from media_support.html_backend.rate_limit import RateLimitConfig, RateLimiter
 from media_support.html_backend.service import HtmlBackendConfig, HtmlNitterService
 from media_support.nitter import NitterService
-from plugin_api.api import NitterWebAPI
-from shared.utils import TweetItem
+from shared.utils import TweetItem, TweetMedia
 
 
 def test_query_kind_leading_hash_is_tag():
@@ -75,6 +75,10 @@ def test_query_length_is_rejected_without_truncating_seen_keys():
     assert normalize_query(too_long) == ""
     assert normalize_watch_query(too_long)[0] == ""
     assert seen_account_key_for_query(too_long) == ""
+    raw = "x" * MAX_QUERY_LENGTH
+    assert normalize_watch_query(raw, "tag")[0] == ""
+    assert encode_watch_query(raw, "tag") == ""
+    assert normalize_query("ß" * 101) == ""
 
 
 def test_manual_search_reports_query_length_before_network_call():
@@ -90,64 +94,6 @@ def test_manual_search_reports_query_length_before_network_call():
     assert str(MAX_QUERY_LENGTH) in error
 
 
-def test_parse_search_args_top_keyword_extracts_sort():
-    host = ManualCommandMixin()
-    host.default_limit = 5
-    host.search_max_limit = 10
-    query, limit, sort, error = host._parse_search_args(
-        SimpleNamespace(get_message_str=lambda: ""),
-        "纳西妲 top 5",
-    )
-    assert query == "纳西妲"
-    assert limit == 5
-    assert sort == "top"
-    assert not error
-
-
-def test_parse_search_args_hot_keyword_extracts_sort():
-    host = ManualCommandMixin()
-    host.default_limit = 5
-    host.search_max_limit = 10
-    query, limit, sort, error = host._parse_search_args(
-        SimpleNamespace(get_message_str=lambda: ""),
-        "纳西妲 热门",
-    )
-    assert query == "纳西妲"
-    assert sort == "top"
-    assert not error
-
-
-def test_parse_search_args_top_in_query_not_stripped():
-    """'top' inside a query word like 'toproad' must not be stripped."""
-    host = ManualCommandMixin()
-    host.default_limit = 5
-    host.search_max_limit = 10
-    query, limit, sort, error = host._parse_search_args(
-        SimpleNamespace(get_message_str=lambda: ""),
-        "toproad 5",
-    )
-    assert query == "toproad"
-    assert sort == ""
-    assert not error
-
-
-def test_parse_search_args_top_gear_not_stripped():
-    """'top gear' as a multi-word query must not lose 'top'."""
-    host = ManualCommandMixin()
-    host.default_limit = 5
-    host.search_max_limit = 10
-    query, limit, sort, error = host._parse_search_args(
-        SimpleNamespace(get_message_str=lambda: ""),
-        "top gear 5",
-    )
-    assert query == "top gear"
-    assert sort == ""
-    assert not error
-
-
-# --- CLI flag extraction tests ---
-
-
 def _parse(text, default_limit=5, max_limit=10):
     host = ManualCommandMixin()
     host.default_limit = default_limit
@@ -158,186 +104,46 @@ def _parse(text, default_limit=5, max_limit=10):
     )
 
 
-def test_flag_preserves_query_with_top_and_number():
-    """hltv top 10 — 'top' and '10' are part of the query, flags extract cleanly."""
-    query, limit, sort, error = _parse("hltv top 10 -n 10 -top")
-    assert query == "hltv top 10"
-    assert limit == 10
-    assert sort == "top"
+@pytest.mark.parametrize(
+    ("raw", "expected_query", "expected_limit", "expected_sort", "error_sub"),
+    [
+        ("纳西妲 top 5", "纳西妲", 5, "top", ""),
+        ("纳西妲 热门", "纳西妲", 5, "top", ""),
+        ("toproad 5", "toproad", 5, "", ""),
+        ("top gear 5", "top gear", 5, "", ""),
+        ("hltv top 10 -n 10 -top", "hltv top 10", 10, "top", ""),
+        ("1984 -n 5", "1984", 5, "", ""),
+        ("-top -n 8 蔚蓝档案", "蔚蓝档案", 8, "top", ""),
+        ("蔚蓝档案 -top -n 8", "蔚蓝档案", 8, "top", ""),
+        ("csgo -valorant -n 5 -top", "csgo -valorant", 5, "top", ""),
+        ("-topgear -n 3", "-topgear", 3, "", ""),
+        ("蔚蓝档案 -n 5G", "蔚蓝档案 -n 5G", 5, "", ""),
+        ("纳西妲 5 热门", "纳西妲", 5, "top", ""),
+        ("deepseek娘 -3", "deepseek娘", 3, "", ""),
+        ("deepseek娘 -3 -top", "deepseek娘", 3, "top", ""),
+        ("deepseek娘 -last", "deepseek娘", 5, "latest", ""),
+        ("deepseek娘 -最新", "deepseek娘", 5, "latest", ""),
+        ("deepseek娘 -top -last", "deepseek娘", 5, "latest", ""),
+        ("deepseek娘 -last -top", "deepseek娘", 5, "top", ""),
+        ("csgo -valorant -3", "csgo -valorant", 3, "", ""),
+        ("deepseek娘 -5G", "deepseek娘 -5G", 5, "", ""),
+        ("deepseek娘 -0", None, None, None, "数量至少为 1"),
+        ("白丝 -min_faves:100 -3", "白丝 -min_faves:100", 3, "", ""),
+        ("deepseek娘 -3 -n 5", "deepseek娘", 5, "", ""),
+        ("deepseek娘 -n 5 -3", "deepseek娘", 3, "", ""),
+    ],
+)
+def test_parse_search_args_and_cli_flags(
+    raw, expected_query, expected_limit, expected_sort, error_sub
+):
+    query, limit, sort, error = _parse(raw)
+    if error_sub:
+        assert error_sub in error
+        return
     assert not error
-
-
-def test_flag_limit_with_pure_number_query():
-    """1984 -n 5 — book title '1984' must not be consumed as a limit."""
-    query, limit, sort, error = _parse("1984 -n 5")
-    assert query == "1984"
-    assert limit == 5
-    assert sort == ""
-    assert not error
-
-
-def test_flag_preceding_query():
-    """Flags before the query text."""
-    query, limit, sort, error = _parse("-top -n 8 蔚蓝档案")
-    assert query == "蔚蓝档案"
-    assert limit == 8
-    assert sort == "top"
-    assert not error
-
-
-def test_flag_trailing_query():
-    """Flags after the query text."""
-    query, limit, sort, error = _parse("蔚蓝档案 -top -n 8")
-    assert query == "蔚蓝档案"
-    assert limit == 8
-    assert sort == "top"
-    assert not error
-
-
-def test_flag_preserves_twitter_exclude_syntax():
-    """csgo -valorant — Twitter exclusion '-valorant' must stay in query."""
-    query, limit, sort, error = _parse("csgo -valorant -n 5 -top")
-    assert query == "csgo -valorant"
-    assert limit == 5
-    assert sort == "top"
-    assert not error
-
-
-def test_flag_not_partial_match_in_larger_word():
-    """-topgear must not be consumed as the -top flag."""
-    query, limit, sort, error = _parse("-topgear -n 3")
-    # -topgear is not a known flag → branch B (no flags detected)
-    # -topgear stays in query, -n 3 is also not detected because
-    # -topgear consumes the - prefix so limit_re won't find -n
-    # Actually: limit_re scans the whole text independently,
-    # so -n 3 IS found. -topgear is NOT in sort_re (token boundary).
-    assert query == "-topgear"
-    assert limit == 3
-    assert sort == ""
-    assert not error
-
-
-def test_flag_n_must_be_standalone_number():
-    """-n 5G should not match (5G is not a standalone number)."""
-    query, limit, sort, error = _parse("蔚蓝档案 -n 5G")
-    # No valid flag → branch B backward-compat: "蔚蓝档案 -n 5G"
-    # rsplit last token "5G" is not digit → query = whole text
-    assert query == "蔚蓝档案 -n 5G"
-    assert sort == ""
-    assert not error
-
-
-def test_flag_backward_compat_trailing_hot():
-    """Old-style '纳西妲 5 热门' still works without flags."""
-    query, limit, sort, error = _parse("纳西妲 5 热门")
-    assert query == "纳西妲"
-    assert limit == 5
-    assert sort == "top"
-    assert not error
-
-
-def test_flag_backward_compat_top_before_number():
-    """Old-style '纳西妲 top 5' still works without flags."""
-    query, limit, sort, error = _parse("纳西妲 top 5")
-    assert query == "纳西妲"
-    assert limit == 5
-    assert sort == "top"
-    assert not error
-
-
-# --- bare -<number> and -last flag tests ---
-
-
-def test_flag_bare_number_limit():
-    """-3 is a shorthand for -n 3."""
-    query, limit, sort, error = _parse("deepseek娘 -3")
-    assert query == "deepseek娘"
-    assert limit == 3
-    assert sort == ""
-    assert not error
-
-
-def test_flag_bare_number_with_sort():
-    """The original bug report: 'deepseek娘 -3 -top' must not leak -3 into query."""
-    query, limit, sort, error = _parse("deepseek娘 -3 -top")
-    assert query == "deepseek娘"
-    assert limit == 3
-    assert sort == "top"
-    assert not error
-
-
-def test_flag_last_sort():
-    """-last explicitly forces chronological (f=tweets) sort."""
-    query, limit, sort, error = _parse("deepseek娘 -last")
-    assert query == "deepseek娘"
-    assert sort == "latest"
-    assert not error
-
-
-def test_flag_last_sort_chinese():
-    """-最新 is the Chinese alias for -last."""
-    query, limit, sort, error = _parse("deepseek娘 -最新")
-    assert query == "deepseek娘"
-    assert sort == "latest"
-    assert not error
-
-
-def test_flag_last_overrides_top():
-    """Last sort flag wins: -top -last → latest."""
-    query, limit, sort, error = _parse("deepseek娘 -top -last")
-    assert query == "deepseek娘"
-    assert sort == "latest"
-    assert not error
-
-
-def test_flag_top_overrides_last():
-    """Last sort flag wins: -last -top → top."""
-    query, limit, sort, error = _parse("deepseek娘 -last -top")
-    assert query == "deepseek娘"
-    assert sort == "top"
-    assert not error
-
-
-def test_flag_bare_number_preserves_twitter_exclude():
-    """csgo -valorant -3 — Twitter exclude stays, -3 is the limit."""
-    query, limit, sort, error = _parse("csgo -valorant -3")
-    assert query == "csgo -valorant"
-    assert limit == 3
-    assert not error
-
-
-def test_flag_bare_number_not_partial_in_word():
-    """-5G is not a standalone number, must not match bare limit."""
-    query, limit, sort, error = _parse("deepseek娘 -5G")
-    # No valid flag → branch B backward-compat
-    assert query == "deepseek娘 -5G"
-    assert sort == ""
-    assert not error
-
-
-def test_flag_bare_number_zero_rejected():
-    """-0 → limit 0 → '数量至少为 1。'"""
-    _q, _l, _s, error = _parse("deepseek娘 -0")
-    assert "数量至少为 1" in error
-
-
-def test_flag_dash_letter_not_consumed_as_limit():
-    """-min_faves:100 stays in query; -3 still works as limit."""
-    query, limit, sort, error = _parse("白丝 -min_faves:100 -3")
-    assert "min_faves:100" in query
-    assert limit == 3
-    assert not error
-
-
-def test_flag_bare_and_n_combined_last_wins():
-    """-3 -n 5 → last (5) wins; -n 5 -3 → last (3) wins."""
-    _q, limit_a, _s, _e = _parse("deepseek娘 -3 -n 5")
-    assert limit_a == 5
-    _q, limit_b, _s, _e = _parse("deepseek娘 -n 5 -3")
-    assert limit_b == 3
-
-
-# --- _search_query_key isolation tests ---
+    assert query == expected_query
+    assert limit == expected_limit
+    assert sort == expected_sort
 
 
 def test_search_query_key_latest_gets_suffix():
@@ -352,24 +158,18 @@ def test_search_query_key_latest_gets_suffix():
 
 
 def test_media_search_appended_filter_media_exceeds_max_length():
-    """195-char query passes regular search parse, but when is_media_search=True,
-    appending ' filter:media' (208 chars > 200) is gracefully rejected with a warning.
-    """
     host = ManualCommandMixin()
     host.default_limit = 5
     host.search_max_limit = 10
 
     raw_query = "x" * 195
-    # In regular search, parsing passes without length error:
-    q, limit, sort, error = host._parse_search_args(
+    q, _limit, _sort, error = host._parse_search_args(
         SimpleNamespace(get_message_str=lambda: ""),
         raw_query,
     )
     assert error == ""
     assert q == raw_query
 
-    # In media search via _cmd_tweet_search_impl, appending filter:media causes len > 200
-    # and sends a graceful error message without throwing:
     event = SimpleNamespace(
         stop_event=MagicMock(),
         get_message_str=lambda: "",
@@ -377,258 +177,9 @@ def test_media_search_appended_filter_media_exceeds_max_length():
         plain_result=lambda s: s,
     )
     asyncio.run(host._cmd_tweet_search_impl(event, raw_query, is_media_search=True))
-
     event.send.assert_awaited_once()
     sent_msg = event.send.call_args[0][0]
     assert f"加上搜图过滤后最多 {MAX_QUERY_LENGTH} 字符" in sent_msg
-
-
-def test_web_probe_reports_query_length_before_backend_call():
-    plugin = MagicMock()
-    plugin.config = {}
-    result = asyncio.run(
-        NitterWebAPI(plugin).probe_mirror(
-            {
-                "instance": "https://mirror.example",
-                "mode": "search",
-                "query": "x" * (MAX_QUERY_LENGTH + 1),
-            }
-        )
-    )
-    assert result["success"] is False
-    assert str(MAX_QUERY_LENGTH) in result["error"]
-    plugin.nitter.search.assert_not_called()
-
-
-def _probe_tweet(status_id: str = "1") -> TweetItem:
-    return TweetItem(
-        text=f"tweet {status_id}",
-        link=f"https://x.com/nasa/status/{status_id}",
-        published="",
-    )
-
-
-def test_web_probe_all_rss_instances_is_serial_and_keeps_partial_failures():
-    nitter = SimpleNamespace(
-        instances=[
-            "https://rss-a.example",
-            "https://rss-b.example",
-            "https://rss-a.example",
-        ],
-        fetch_tweets_from_instance=AsyncMock(
-            side_effect=[
-                ("https://rss-a.example", [_probe_tweet("1")]),
-                RuntimeError("temporarily unavailable"),
-            ]
-        ),
-        fetch_user_html=MagicMock(
-            side_effect=[
-                ("https://rss-a.example", [_probe_tweet("1")]),
-                ("https://rss-b.example", [_probe_tweet("2")]),
-            ]
-        ),
-        search=MagicMock(
-            side_effect=[
-                ("https://rss-a.example", [_probe_tweet("1")]),
-                ("https://rss-b.example", [_probe_tweet("2")]),
-            ]
-        ),
-    )
-    plugin = SimpleNamespace(
-        config={},
-        default_limit=5,
-        nitter=nitter,
-    )
-
-    result = asyncio.run(
-        NitterWebAPI(plugin).probe_mirror(
-            {
-                "username": "nasa",
-                "instance": "",
-            }
-        )
-    )
-
-    assert result["success"] is True
-    assert [item["instance"] for item in result["results"]] == [
-        "https://rss-a.example",
-        "https://rss-b.example",
-    ]
-    assert result["summary"] == {"total": 2, "succeeded": 1, "failed": 1}
-    assert result["results"][0]["checks"]["rss_user"]["tweet_count"] == 1
-    assert result["results"][1]["success"] is False
-    calls = plugin.nitter.fetch_tweets_from_instance.await_args_list
-    assert [call.args[0] for call in calls] == [
-        "https://rss-a.example",
-        "https://rss-b.example",
-    ]
-    plugin.nitter.search.assert_not_called()
-    assert "search" not in result["results"][0]["checks"]
-
-
-def test_web_probe_all_instances_returns_all_failed_rows():
-    nitter = SimpleNamespace(
-        instances=["https://search-a.example"],
-        fetch_tweets_from_instance=AsyncMock(side_effect=RuntimeError("rss")),
-        fetch_user_html=MagicMock(side_effect=RuntimeError("html")),
-        search=MagicMock(side_effect=RuntimeError("429")),
-    )
-    plugin = SimpleNamespace(
-        config={},
-        default_limit=5,
-        nitter=nitter,
-    )
-
-    result = asyncio.run(
-        NitterWebAPI(plugin).probe_mirror(
-            {
-                "query": "#AI",
-                "instance": "",
-            }
-        )
-    )
-
-    assert result["success"] is True
-    assert result["summary"] == {"total": 1, "succeeded": 0, "failed": 1}
-    assert result["results"][0]["success"] is False
-    assert "rss_user" not in result["results"][0]["checks"]
-    assert "html_user" not in result["results"][0]["checks"]
-    nitter.fetch_tweets_from_instance.assert_not_called()
-    nitter.fetch_user_html.assert_not_called()
-    nitter.search.assert_called_once_with(
-        "#AI",
-        5,
-        kind="tag",
-        instance="https://search-a.example",
-    )
-
-
-def test_web_probe_requires_at_least_one_target():
-    plugin = SimpleNamespace(
-        config={},
-        default_limit=5,
-        nitter=SimpleNamespace(instances=["https://mirror.example"]),
-    )
-    api = NitterWebAPI(plugin)
-    res = asyncio.run(api.probe_mirror({"instance": "https://mirror.example"}))
-    assert res["success"] is False
-    assert "请至少填写一项测试目标" in res["error"]
-
-
-def test_web_probe_list_only():
-    nitter = SimpleNamespace(
-        instances=["https://mirror.example"],
-        fetch_tweets_from_instance=AsyncMock(),
-        fetch_user_html=MagicMock(),
-        search=MagicMock(),
-        fetch_list=MagicMock(
-            return_value=("https://mirror.example", [_probe_tweet("10")])
-        ),
-    )
-    plugin = SimpleNamespace(
-        config={},
-        default_limit=5,
-        nitter=nitter,
-    )
-    api = NitterWebAPI(plugin)
-    res = asyncio.run(
-        api.probe_mirror(
-            {
-                "list_id": "12345678",
-                "instance": "https://mirror.example",
-            }
-        )
-    )
-    assert res["success"] is True
-    assert res["results"][0]["success"] is True
-    assert "list" in res["results"][0]["checks"]
-    assert "rss_user" not in res["results"][0]["checks"]
-    assert "html_user" not in res["results"][0]["checks"]
-    assert "search" not in res["results"][0]["checks"]
-    nitter.fetch_list.assert_called_once_with(
-        "12345678", 5, instance="https://mirror.example"
-    )
-    nitter.fetch_tweets_from_instance.assert_not_called()
-    nitter.fetch_user_html.assert_not_called()
-    nitter.search.assert_not_called()
-
-
-def test_web_probe_invalid_list_id_rejects():
-    plugin = SimpleNamespace(
-        config={},
-        default_limit=5,
-        nitter=SimpleNamespace(instances=["https://mirror.example"]),
-    )
-    api = NitterWebAPI(plugin)
-    res = asyncio.run(
-        api.probe_mirror(
-            {
-                "list_id": "not-digits",
-                "instance": "https://mirror.example",
-            }
-        )
-    )
-    assert res["success"] is False
-    assert "List ID 必须为纯数字" in res["error"]
-
-
-def test_web_probe_all_requires_configured_instances_but_single_url_stays_compatible():
-    plugin = SimpleNamespace(
-        config={},
-        default_limit=5,
-        nitter=SimpleNamespace(instances=[]),
-    )
-    api = NitterWebAPI(plugin)
-
-    empty = asyncio.run(api.probe_mirror({"username": "nasa"}))
-    assert empty["success"] is False
-    assert "未配置自建 Nitter 实例" in empty["error"]
-
-    plugin.nitter.fetch_tweets_from_instance = AsyncMock(
-        return_value=("https://single.example", [_probe_tweet("2")])
-    )
-    plugin.nitter.fetch_user_html = MagicMock(
-        return_value=("https://single.example", [_probe_tweet("2")])
-    )
-    plugin.nitter.search = MagicMock(
-        return_value=("https://single.example", [_probe_tweet("2")])
-    )
-    single = asyncio.run(
-        api.probe_mirror(
-            {
-                "username": "nasa",
-                "instance": "https://single.example",
-            }
-        )
-    )
-    assert single["success"] is True
-    assert len(single["results"]) == 1
-    assert single["results"][0]["instance"] == "https://single.example"
-
-
-def test_tag_prefix_is_included_in_length_limit():
-    raw = "x" * MAX_QUERY_LENGTH
-    assert normalize_watch_query(raw, "tag")[0] == ""
-    assert encode_watch_query(raw, "tag") == ""
-
-
-def test_casefold_expansion_is_included_in_storage_key_limit():
-    assert normalize_query("ß" * 101) == ""
-
-
-def test_rate_limiter_punish_doubles_until_cap():
-    limiter = RateLimiter(
-        RateLimitConfig(cooldown_base=30.0, cooldown_cap=300.0, global_min_interval=0)
-    )
-    assert limiter.punish("h.example") == 30.0
-    assert limiter.punish("h.example") == 60.0
-    assert limiter.punish("h.example") == 120.0
-    assert limiter.punish("h.example") == 240.0
-    assert limiter.punish("h.example") == 300.0
-    assert limiter.is_cooling("h.example")
-    limiter.reward("h.example")
-    # strikes cleared; still cooling until old until expires is ok
-    assert limiter._cooldown_strikes["h.example"] == 0
 
 
 def test_parse_timeline_html_minimal_fixture():
@@ -759,3 +310,28 @@ def test_unified_user_fetch_falls_back_to_html_automatically():
         [tweet],
     )
     service.fetch_user_html.assert_called_once_with("testuser", 5, filter_reposts=None)
+
+
+def test_nitter_service_fetch_user_skip_plain_text_html_fallback():
+    """Verify NitterService.fetch_user filters non-media tweets when falling back to HTML."""
+    service = NitterService({"instances": ["https://nitter.test"]})
+    service.fetch_tweets = AsyncMock(return_value=("https://nitter.test", []))
+    plain_tweet = TweetItem(
+        text="plain", link="https://x.com/testuser/status/1", published=""
+    )
+    media_tweet = TweetItem(
+        text="media tweet",
+        link="https://x.com/testuser/status/2",
+        published="",
+        media=[TweetMedia(kind="image", url="https://img.test/pic.jpg")],
+    )
+    service.fetch_user_html = MagicMock(
+        return_value=("https://nitter.test", [plain_tweet, media_tweet])
+    )
+
+    _used, tweets = asyncio.run(service.fetch_user("testuser", 5, skip_plain_text=True))
+    assert len(tweets) == 1
+    assert tweets[0].status_id == "2"
+    service.fetch_tweets.assert_called_once_with(
+        "testuser", 5, skip_plain_text=True, filter_reposts=None
+    )

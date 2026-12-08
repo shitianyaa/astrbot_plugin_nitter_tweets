@@ -593,6 +593,36 @@ def test_group_send_intervals_only_use_global_config():
     assert group.send_user_interval == 8.0
 
 
+def test_group_sensitive_filter_is_blogger_only():
+    schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+    templates = schema["push"]["items"]["tweet_groups"]["templates"]
+    reader = SchedulerConfigReader(_DummyConfig({"tweet_groups": []}), context=None)
+    for group_type in (GROUP_TYPE_TAG, GROUP_TYPE_LIST):
+        assert "filter_sensitive_enabled" not in templates[group_type]["items"]
+    field = templates[GROUP_TYPE_BLOGGER]["items"]["filter_sensitive_enabled"]
+    assert field["default"] is False
+    assert field["type"] == "bool"
+
+    for group_type, value, expected in (
+        (GROUP_TYPE_BLOGGER, None, False),
+        (GROUP_TYPE_BLOGGER, True, True),
+        (GROUP_TYPE_BLOGGER, False, False),
+        (GROUP_TYPE_BLOGGER, "false", False),
+        (GROUP_TYPE_TAG, True, False),
+        (GROUP_TYPE_LIST, True, False),
+    ):
+        raw = {"group_id": "sensitive", "group_type": group_type}
+        if value is not None:
+            raw["filter_sensitive_enabled"] = value
+        group = reader.parse_schedule_group(raw, index=1, log_invalid_targets=False)
+        assert group is not None
+        assert group.group_type == group_type
+        assert group.filter_sensitive_enabled is expected
+    assert (
+        reader.global_group(log_invalid_targets=False).filter_sensitive_enabled is False
+    )
+
+
 def test_group_repost_filter_defaults_true_and_accepts_explicit_false():
     reader = SchedulerConfigReader(_DummyConfig({"tweet_groups": []}), context=None)
     group_inputs = (

@@ -169,6 +169,7 @@ class SchedulerStatusMixin:
             self._append_group_status(
                 lines,
                 default_group,
+                backend=backend_str,
             )
         if len(groups) > (1 if default_group is not None else 0):
             lines.append("其他分组详情:")
@@ -181,6 +182,7 @@ class SchedulerStatusMixin:
                 self._append_group_status(
                     lines,
                     item,
+                    backend=backend_str,
                 )
         return "\n".join(lines)
 
@@ -254,6 +256,8 @@ class SchedulerStatusMixin:
         self,
         lines: list[str],
         group: ScheduleGroup,
+        *,
+        backend: str,
     ) -> None:
         type_label = (
             "标签" if group.is_tag_group else "列表" if group.is_list_group else "博主"
@@ -298,6 +302,13 @@ class SchedulerStatusMixin:
         lines.append(
             f"  转发过滤: {'开启' if group.filter_reposts_enabled else '关闭'}"
         )
+        if group.is_blogger_group:
+            if backend == "nitter":
+                lines.append("  敏感推文过滤: 仅 Nitter 对新推文不生效")
+            else:
+                lines.append(
+                    f"  敏感推文过滤: {'开启' if group.filter_sensitive_enabled else '关闭'}"
+                )
         daily_times = group.daily_check_times
         if daily_times:
             formatted_times = ", ".join(

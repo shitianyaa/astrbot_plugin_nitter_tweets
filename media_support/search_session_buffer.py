@@ -115,6 +115,19 @@ class SessionSearchBuffer:
         self.touch()
         return added
 
+    def discard_sensitive(self) -> int:
+        """Remove explicitly marked items from the unread pool."""
+        sensitive_keys = [
+            key
+            for key, tweet in self.items.items()
+            if getattr(tweet, "possibly_sensitive", None) is True
+        ]
+        for key in sensitive_keys:
+            del self.items[key]
+            self.known_ids.discard(key)
+            self._item_order.pop(key, None)
+        return len(sensitive_keys)
+
     def take(self, n: int) -> list[Any]:
         """Pop up to n tweets from the front (oldest fetched / next to show)."""
         token, out = self.reserve(n)

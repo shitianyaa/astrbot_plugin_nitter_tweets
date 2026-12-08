@@ -1,25 +1,21 @@
 from __future__ import annotations
 
 import json
-import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 
-_TESTS_DIR = Path(__file__).resolve().parent
-_ROOT = _TESTS_DIR.parent
-if str(_ROOT) not in sys.path:
-    sys.path.insert(0, str(_ROOT))
-if str(_TESTS_DIR) not in sys.path:
-    sys.path.insert(0, str(_TESTS_DIR))
+from astrbot.core.config.astrbot_config import AstrBotConfig
 
-import test_scheduler_delivery as base  # noqa: E402
+import tests.scheduler_test_helpers as base
+from plugin_api.target_blacklist import WebAPITargetBlacklistMixin
+from scheduler import NitterTweetScheduler
+from scheduler.config import SchedulerConfigReader
+from storage import SQLiteStorage, StorageAdapter
 
-from plugin_api.target_blacklist import WebAPITargetBlacklistMixin  # noqa: E402
-from scheduler.config import SchedulerConfigReader  # noqa: E402
-from storage import SQLiteStorage, StorageAdapter  # noqa: E402
+_ROOT = Path(__file__).resolve().parents[1]
 
 
 class _WebAPITargetBlacklist(WebAPITargetBlacklistMixin):
@@ -36,35 +32,6 @@ class _WebAPITargetBlacklist(WebAPITargetBlacklistMixin):
     @staticmethod
     def _error(error):
         return {"success": False, "error": str(error or "操作失败")}
-
-
-def _check_config_integrity(refer_conf: dict, conf: dict) -> bool:
-    """Reproduce AstrBot's config integrity check (prunes unknown keys)."""
-    has_new = False
-    new_conf = {}
-    for key, value in refer_conf.items():
-        if key not in conf:
-            new_conf[key] = value
-            has_new = True
-        elif conf[key] is None:
-            new_conf[key] = value
-            has_new = True
-        elif isinstance(value, dict):
-            if not isinstance(conf[key], dict):
-                new_conf[key] = value
-                has_new = True
-            else:
-                child_has_new = _check_config_integrity(value, conf[key])
-                new_conf[key] = conf[key]
-                has_new |= child_has_new
-        else:
-            new_conf[key] = conf[key]
-    for key in list(conf.keys()):
-        if key not in refer_conf:
-            has_new = True
-    conf.clear()
-    conf.update(new_conf)
-    return has_new
 
 
 class TargetBlacklistTest(unittest.IsolatedAsyncioTestCase):
@@ -86,7 +53,9 @@ class TargetBlacklistTest(unittest.IsolatedAsyncioTestCase):
         self.temp_dir.cleanup()
 
     def _create_scheduler(self, config, nitter, sender):
-        scheduler = base.NitterTweetScheduler(
+        config.setdefault("send_target_interval", 0)
+        config.setdefault("send_user_interval", 0)
+        scheduler = NitterTweetScheduler(
             base._Owner(),
             context=None,
             config=config,
@@ -220,7 +189,7 @@ class TargetBlacklistTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(parsed, blocked)
 
     def test_astrbot_config_integrity_keeps_list_blacklist(self):
-        """Reproduce AstrBot's check_config_integrity on the list shape."""
+        """Real AstrBotConfig integrity check preserves list-shaped target blacklist."""
         reader = SchedulerConfigReader({}, context=None)
         stored = reader.serialize_target_blocked_users(
             {
@@ -228,28 +197,31 @@ class TargetBlacklistTest(unittest.IsolatedAsyncioTestCase):
                 "telegram:FriendMessage:9": ["OpenAI"],
             }
         )
-
-        # Leaf-level check: refer value is the list default ([]), conf is the
-        # stored list. A list is not recursed, so the data must survive.
-        refer = {"target_blocked_users": []}
-        conf = {"target_blocked_users": list(stored)}
-        changed = _check_config_integrity(refer, conf)
-
-        self.assertFalse(changed)
-        self.assertEqual(conf["target_blocked_users"], stored)
+        schema = json.loads((_ROOT / "_conf_schema.json").read_text(encoding="utf-8"))
+        with TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "list_blacklist.json"
+            path.write_text(
+                json.dumps({"push": {"target_blocked_users": stored}}),
+                encoding="utf-8",
+            )
+            config = AstrBotConfig(str(path), schema=schema)
+            self.assertEqual(config["push"]["target_blocked_users"], stored)
 
     def test_astrbot_config_integrity_keeps_legacy_dict_blacklist(self):
-        """A dict value also survives a list-typed schema (no recursion)."""
+        """Real AstrBotConfig integrity check also retains legacy dict shape before migration."""
         stored = {
             "aiocqhttp:GroupMessage:123": ["NASA"],
             "telegram:FriendMessage:9": ["OpenAI"],
         }
-        refer = {"target_blocked_users": []}
-        conf = {"target_blocked_users": dict(stored)}
-        changed = _check_config_integrity(refer, conf)
-
-        self.assertFalse(changed)
-        self.assertEqual(conf["target_blocked_users"], stored)
+        schema = json.loads((_ROOT / "_conf_schema.json").read_text(encoding="utf-8"))
+        with TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "dict_blacklist.json"
+            path.write_text(
+                json.dumps({"push": {"target_blocked_users": stored}}),
+                encoding="utf-8",
+            )
+            config = AstrBotConfig(str(path), schema=schema)
+            self.assertEqual(config["push"]["target_blocked_users"], stored)
 
     def test_migrate_target_blocked_users_converts_dict_to_list(self):
         from config.compat import _migrate_target_blocked_users_to_list
@@ -587,6 +559,7 @@ class TargetBlacklistTest(unittest.IsolatedAsyncioTestCase):
                     "group_type": "blogger",
                     "watch_users": ["source"],
                     "push_targets": [target_one, target_two],
+                    "filter_reposts_enabled": False,
                     "enabled": True,
                 }
             ],
@@ -610,7 +583,11 @@ class TargetBlacklistTest(unittest.IsolatedAsyncioTestCase):
                                 "allowed", "https://x.com/source/status/102", ""
                             ),
                             base.TweetItem(
-                                "blocked", "https://x.com/blocked/status/101", ""
+                                "blocked",
+                                "https://x.com/blocked/status/101",
+                                "",
+                                is_retweet=True,
+                                reposted_by="source",
                             ),
                             base.TweetItem(
                                 "seed", "https://x.com/source/status/100", ""

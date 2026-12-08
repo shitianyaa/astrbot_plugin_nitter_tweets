@@ -153,6 +153,12 @@ class LinkPreviewMixin:
         event.stop_event()
         links = links[:LINK_PREVIEW_MAX_LINKS]
         hide_original = resolve_hide_original_when_translated(self.config)
+        filter_sensitive = parse_config_bool(
+            config_get(
+                self.config, "filter_manual_and_preview_sensitive_enabled", True
+            ),
+            True,
+        )
 
         for link in links:
             if self._link_preview_debounce_hit(umo, link.status_id):
@@ -244,6 +250,21 @@ class LinkPreviewMixin:
                             "[NitterTweets] link preview failure notice send failed: %s",
                             send_exc,
                         )
+                    continue
+
+                if filter_sensitive and tweet.possibly_sensitive is True:
+                    safe_task_log(
+                        "info",
+                        "推文链接解析完成",
+                        operation="link_preview",
+                        trigger="passive_link",
+                        tweet_count=1,
+                        sent_count=0,
+                        filtered_count=1,
+                        filtered_label="过滤敏感推文",
+                        result_status="敏感推文已过滤",
+                        elapsed_ms=(time.perf_counter() - link_started) * 1000,
+                    )
                     continue
 
                 try:

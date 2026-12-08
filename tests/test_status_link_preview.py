@@ -31,6 +31,26 @@ from rendering.tweets import TweetMessageRenderer
 from shared.utils import TweetItem, TweetMedia
 
 
+@pytest.mark.parametrize(
+    ("marker", "expected"),
+    [
+        (True, True),
+        (False, False),
+        (None, None),
+        ("true", None),
+        ("false", None),
+        (1, None),
+    ],
+)
+def test_fx_status_preserves_only_boolean_sensitive_marker(marker, expected):
+    link = parse_status_link("https://x.com/user/status/123")
+    assert link is not None
+    payload = {"text": "hello", "possibly_sensitive": marker}
+    tweet = _tweet_from_fx(link, {"tweet": payload})
+    assert tweet is not None
+    assert tweet.possibly_sensitive is expected
+
+
 def test_extract_accepts_common_hosts_and_strips_query():
     text = (
         "see https://x.com/ErroR_eroi/status/2081668333762687236?s=20 "
@@ -162,6 +182,7 @@ def test_fx_media_only_status_with_video_keeps_empty_body():
                 "display_text_range": [0, 0],
             },
             "url": link.canonical_url,
+            "created_at": "Wed Jul 29 07:15:37 +0000 2026",
             "author": {"screen_name": "yureiyks"},
             "media": {
                 "all": [
@@ -186,93 +207,11 @@ def test_fx_media_only_status_with_video_keeps_empty_body():
     assert tweet is not None
     assert tweet.text == ""
     assert tweet.translation == ""
-    assert len(tweet.media) == 1
-
-
-def test_user_status_payloads_keep_media_only_and_text_photo_distinct():
-    yurei_link = StatusLink(
-        "yureiyks",
-        "2082364407330341030",
-        "https://x.com/yureiyks/status/2082364407330341030",
+    assert [media.kind for media in tweet.media] == ["video"]
+    rendered = TweetMessageRenderer.format_tweet(
+        0, "yureiyks", tweet, omit_status_url=True
     )
-    yurei = _tweet_from_fx(
-        yurei_link,
-        {
-            "tweet": {
-                "text": "",
-                "raw_text": {
-                    "text": "https://t.co/R53nVq6QL8",
-                    "display_text_range": [0, 0],
-                },
-                "url": yurei_link.canonical_url,
-                "created_at": "Wed Jul 29 07:15:37 +0000 2026",
-                "author": {"screen_name": "yureiyks"},
-                "media": {
-                    "all": [
-                        {
-                            "type": "video",
-                            "url": "https://video.twimg.com/video.mp4",
-                            "variants": [
-                                {
-                                    "content_type": "video/mp4",
-                                    "bitrate": 1,
-                                    "url": "https://video.twimg.com/video.mp4",
-                                }
-                            ],
-                        }
-                    ]
-                },
-            }
-        },
-    )
-
-    yoda_link = StatusLink(
-        "Yodachipoi",
-        "2082072289068351718",
-        "https://x.com/Yodachipoi/status/2082072289068351718",
-    )
-    yoda = _tweet_from_fx(
-        yoda_link,
-        {
-            "tweet": {
-                "text": "狼群之名终将响彻大地！",
-                "raw_text": {
-                    "text": "狼群之名终将响彻大地！ https://t.co/0TCaUvtsqi",
-                    "display_text_range": [0, 11],
-                },
-                "url": yoda_link.canonical_url,
-                "created_at": "Tue Jul 28 11:54:51 +0000 2026",
-                "author": {"screen_name": "Yodachipoi"},
-                "media": {
-                    "all": [
-                        {
-                            "type": "photo",
-                            "url": "https://pbs.twimg.com/media/HOOD.jpg?name=orig",
-                        }
-                    ]
-                },
-            }
-        },
-    )
-
-    assert yurei is not None
-    assert yurei.text == ""
-    assert [media.kind for media in yurei.media] == ["video"]
-    yurei_output = TweetMessageRenderer.format_tweet(
-        0, "yureiyks", yurei, omit_status_url=True
-    )
-    assert yurei_output == "@yureiyks · 2026-07-29 15:15:37\n\n📎 视频/GIF 1 个"
-    assert "Yūrei" not in yurei_output
-    assert "启用 HLS 播放" not in yurei_output
-
-    assert yoda is not None
-    assert yoda.text == "狼群之名终将响彻大地！"
-    assert [media.kind for media in yoda.media] == ["image"]
-    yoda_output = TweetMessageRenderer.format_tweet(
-        0, "Yodachipoi", yoda, omit_status_url=True
-    )
-    assert "狼群之名终将响彻大地！" in yoda_output
-    assert "📎 图片 1 张" in yoda_output
+    assert rendered == "@yureiyks\n2026-07-29 15:15:37\n\n📎 视频/GIF 1 个"
 
 
 def test_fx_payload_maps_photo_tweet():
@@ -284,6 +223,10 @@ def test_fx_payload_maps_photo_tweet():
     payload = {
         "tweet": {
             "text": "#ブルアカ",
+            "raw_text": {
+                "text": "#ブルアカ https://t.co/0TCaUvtsqi",
+                "display_text_range": [0, 5],
+            },
             "url": link.canonical_url,
             "created_at": "Mon Jul 27 09:09:40 +0000 2026",
             "author": {"screen_name": "ErroR_eroi"},
@@ -301,8 +244,12 @@ def test_fx_payload_maps_photo_tweet():
     assert tweet is not None
     assert tweet.text == "#ブルアカ"
     assert tweet.username == "ErroR_eroi"
-    assert len(tweet.media) == 1
-    assert tweet.media[0].is_image
+    assert [media.kind for media in tweet.media] == ["image"]
+    rendered = TweetMessageRenderer.format_tweet(
+        0, "ErroR_eroi", tweet, omit_status_url=True
+    )
+    assert "#ブルアカ" in rendered
+    assert "📎 图片 1 张" in rendered
 
 
 @pytest.mark.parametrize("syndication_succeeds", [True, False])
@@ -560,6 +507,54 @@ async def test_handler_processes_and_sends(monkeypatch, host):
     assert send_kwargs.get("force_media") is True
     assert send_kwargs.get("omit_status_url") is True
     plugin.media.cleanup_after_send.assert_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("setting", "marker", "sent"),
+    [
+        (None, True, False),
+        (None, False, True),
+        (None, None, True),
+        (None, "true", True),
+        (None, 1, True),
+        (False, True, True),
+    ],
+)
+async def test_handler_applies_global_sensitive_filter_after_syndication_fallback(
+    monkeypatch, setting, marker, sent
+):
+    plugin = _FakePlugin()
+    plugin.config["basic"] = {"fetch_backend": "nitter"}
+    if setting is not None:
+        plugin.config["basic"]["filter_manual_and_preview_sensitive_enabled"] = setting
+    url = "https://x.com/u/status/77"
+    payload = {"text": "test", "user": {"screen_name": "u"}}
+    if marker is not None:
+        payload["possibly_sensitive"] = marker
+    fetch = MagicMock(
+        side_effect=[TimeoutError("FxTwitter"), TimeoutError("VxTwitter"), payload]
+    )
+    log = MagicMock()
+    monkeypatch.setattr("media_support.status_resolve._fetch_json", fetch)
+    monkeypatch.setattr("command_handlers.link_preview.safe_task_log", log)
+    event = _make_event(text=url)
+
+    await plugin._cmd_link_preview_impl(event)
+
+    assert fetch.call_count == 3
+    assert "syndication.twimg.com/tweet-result" in fetch.call_args.args[0]
+    assert plugin.sender.send.await_count == int(sent)
+    assert plugin.translator.attach_translations.await_count == int(sent)
+    assert plugin.media.attach_media_with_results.await_count == int(sent)
+    if sent:
+        (tweet,) = plugin.sender.send.await_args.args[3]
+        expected_marker = marker if isinstance(marker, bool) else None
+        assert tweet.possibly_sensitive is expected_marker
+    else:
+        assert log.call_args.kwargs["filtered_count"] == 1
+        assert not plugin._link_preview_debounce_hit(event.unified_msg_origin, "77")
+        assert plugin._claim_link_preview(event.unified_msg_origin, "77")
 
 
 @pytest.mark.asyncio

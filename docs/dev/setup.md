@@ -12,7 +12,7 @@ python -m pip check
 python scripts/check.py
 ```
 
-本地门禁默认将产物写到 `Temp/quality-gate/`。本地临时目录用 Git 的本地排除规则忽略，在 `git rev-parse --git-path info/exclude` 返回的文件中加入 `/Temp/`。开发依赖建议安装在独立虚拟环境。插件的 `requirements.txt` 仍为空白占位，开发依赖不进入插件运行安装或发布包。
+本地门禁默认将产物写到 `Temp/quality-gate/`。在 `git rev-parse --git-path info/exclude` 返回的文件中各加一行 `/Temp/` 和 `/Progress/`，排除临时产物和本地任务记录。开发依赖建议安装在独立虚拟环境。插件的 `requirements.txt` 仍为空白占位，开发依赖不进入插件运行安装或发布包。
 
 `requirements-dev.txt` 里的 AstrBot SDK 是经过验证的基线，测试直接依赖它，不再注入备用 SDK 桩；缺少 SDK 时安装开发依赖，不把假接口通过视为兼容验证。升级 SDK 应当作为独立改动并重跑门禁，而不是随手跟随最新版。`pytest.ini` 已设置 `pythonpath = .`，因此从仓库根目录直接跑 `pytest` 或 `python -m pytest` 都可导入插件模块；不需要修改 `PYTHONPATH`。
 

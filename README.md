@@ -1,7 +1,7 @@
 # 推文订阅
 
 <p align="center">
-  <a href="https://github.com/shitianyaa/astrbot_plugin_nitter_tweets/releases"><img alt="Version" src="https://img.shields.io/badge/version-2.3.0-blue?style=for-the-badge" /></a>
+  <a href="https://github.com/shitianyaa/astrbot_plugin_nitter_tweets/releases"><img alt="Version" src="https://img.shields.io/badge/version-2.4.0-blue?style=for-the-badge" /></a>
   <a href="https://github.com/shitianyaa/astrbot_plugin_nitter_tweets/blob/main/LICENSE"><img alt="License" src="https://img.shields.io/badge/license-AGPL--3.0-blue?style=for-the-badge" /></a>
   <a href="https://github.com/Soulter/AstrBot"><img alt="AstrBot" src="https://img.shields.io/badge/AstrBot-plugin-00A86B?style=for-the-badge" /></a>
   <img alt="Python" src="https://img.shields.io/badge/Python-3.12+-3776AB?style=for-the-badge&logo=python&logoColor=white" />
@@ -218,6 +218,8 @@ List 通过配置文件或 WebUI 添加 ID，暂无导入命令。
 | `send_batch_summary_enabled` | 是否发送推送统计与概括摘要（默认开）；关闭后进入极简纯净模式，全链路不再发送批次横幅、合并统计头节点及推文末尾的 📎 附件统计行，仅保留推文核心内容 |
 | `push.target_blocked_users` | 按完整 UMO 保存作者黑名单；命令和 Dashboard 维护，跨分组共享 |
 | `tweet_groups` | 订阅与推送分组 |
+| `filter_manual_and_preview_sensitive_enabled` | 「抓取与查询」中的全局开关，默认开启。自动解析链接、`/推文`、`/推图`、`/推文搜索` 和 `/推文搜图` 跳过明确标记为敏感的推文。 |
+| `filter_sensitive_enabled`（`tweet_groups` 分组字段） | 仅在博主分组生效，默认关闭。开启后跳过 FxTwitter 明确标记为敏感的推文。仅 Nitter 或混合模式回退到 Nitter 时，新推文缺少标记，正常推送。 |
 | `filter_reposts_enabled` | 手动 /推文、/推图 转推过滤（订阅推送由各分组独立设置；/镜像测试保留转推；/推文搜索过滤纯转推） |
 | `auto_parse_tweet_links_enabled` | 被动解析推文链接，默认关；开启后 OneBot 群聊默认带跨 Bot 仲裁（`link_preview_arbiter_enabled` 可关） |
 | `omit_status_url`（`tweet_groups` 分组字段） | 定时推送是否省略插件附加的原帖入口。正文和译文中的链接照常显示。 |
@@ -263,7 +265,7 @@ List 通过配置文件或 WebUI 添加 ID，暂无导入命令。
 ## 致谢
 
 - [astrbot_plugin_parser](https://github.com/Zhalslar/astrbot_plugin_parser)、[Nitter](https://github.com/zedeus/nitter)、[xdown.app](https://xdown.app/)、[AstrBot](https://github.com/Soulter/AstrBot)
-- 字体：WebUI 界面使用 [MiSans](https://hyperos.mi.com/font/)（小米，随插件内置，许可见其官方发布页，`pages/dashboard/fonts/LICENSE-MiSans.txt` 为摘要）、诊断终端使用 [JetBrains Mono](https://www.jetbrains.com/lp/mono/)（SIL OFL 1.1，全文见 `pages/dashboard/fonts/JetBrainsMono-OFL.txt`）
+- 字体：WebUI 正文和诊断终端使用设备自带的界面字体和等宽字体。静态帮助图使用 [MiSans](https://hyperos.mi.com/font/)（小米，许可摘要见 `pages/dashboard/fonts/LICENSE-MiSans.txt`）。
 - [count.getloli.com](https://count.getloli.com/)：提供 README 猫猫计数图片
 - 感谢 [tutianyu101](https://github.com/tutianyu101) 参与新版本测试
 - 图标风格参考 [PeeGayhub 表情包](https://t.me/addstickers/PeeGayhub)；素材由 GPT 生成

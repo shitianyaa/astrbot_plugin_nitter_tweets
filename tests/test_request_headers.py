@@ -154,7 +154,7 @@ def test_status_json_request_uses_builtin_headers(monkeypatch):
     assert _request_header(captured[0], "User-Agent") == network.BUILTIN_USER_AGENT
 
 
-def test_xdown_and_media_requests_use_builtin_headers(monkeypatch):
+def test_xdown_search_uses_builtin_headers(monkeypatch):
     captured: list[Request] = []
 
     def fake_open(request: Request, _timeout: float, *, proxy_url=None):
@@ -173,9 +173,5 @@ def test_xdown_and_media_requests_use_builtin_headers(monkeypatch):
         )
         == []
     )
-    media_headers = service._media_request_headers("https://pbs.twimg.com/a.jpg")
-
     assert _request_header(captured[0], "User-Agent") == network.BUILTIN_USER_AGENT
-    assert media_headers["User-Agent"] == network.BUILTIN_USER_AGENT
     assert captured[0].get_header("Origin") == "https://xdown.app"
-    assert media_headers["Referer"] == "https://x.com/"

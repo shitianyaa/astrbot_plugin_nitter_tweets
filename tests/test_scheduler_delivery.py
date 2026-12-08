@@ -10,9 +10,8 @@ from tempfile import TemporaryDirectory
 from unittest.mock import AsyncMock, Mock, patch
 
 
-from astrbot.api.all import MessageChain, Plain
+from astrbot.api.all import Plain
 
-import delivery.telegram as telegram_delivery_module
 import scheduler as scheduler_module
 from delivery import DefaultDeliveryAdapter, TweetSender
 from delivery.outcomes import SendAttempt, SendOutcome, send_chunk_with_receipts
@@ -20,484 +19,34 @@ from media_support.client import SchedulerFetchResult
 from media_support.xdown import XdownMediaCandidate
 from rendering import TweetMessageRenderer
 from scheduler import NitterTweetScheduler
+from scheduler.models import SourceStatus, UserFetchResult
 from shared.push_control import (
     before_platform_send,
     platform_tweet_ids,
 )
 from shared import TweetItem, TweetMedia, log_buffer
 from storage import SQLiteStorage, StorageAdapter
-
-
-class _Owner:
-    async def get_kv_data(self, key, default):
-        return default
-
-
-class _Nitter:
-    def __init__(self):
-        self.filter_reposts_calls = []
-        self.tweets = [
-            TweetItem(
-                text="old",
-                link="https://x.com/NASA/status/100",
-                published="",
-            ),
-            TweetItem(
-                text="new",
-                link="https://x.com/NASA/status/101",
-                published="",
-            ),
-        ]
-
-    async def fetch_tweets(
-        self,
-        username,
-        limit,
-        skip_plain_text=False,
-        filter_reposts=None,
-    ):
-        self.filter_reposts_calls.append(filter_reposts)
-        return "https://nitter.test", self.tweets[:limit]
-
-    async def fetch_tweets_with_stats(
-        self,
-        username,
-        limit,
-        skip_plain_text=False,
-        filter_reposts=None,
-    ):
-        self.filter_reposts_calls.append(filter_reposts)
-        return "https://nitter.test", self.tweets[:limit], 0
-
-
-class _MultiUserNitter:
-    def __init__(self, tweets_by_user, events=None):
-        self.tweets_by_user = tweets_by_user
-        self.events = events if events is not None else []
-        self.concurrent_calls = []
-        self.filter_reposts_calls = []
-
-    async def fetch_tweets(
-        self,
-        username,
-        limit,
-        skip_plain_text=False,
-        filter_reposts=None,
-    ):
-        self.filter_reposts_calls.append(filter_reposts)
-        self.events.append(f"fetch:{username}")
-        return "https://nitter.test", self.tweets_by_user.get(username, [])[:limit]
-
-    async def fetch_tweets_with_stats(
-        self,
-        username,
-        limit,
-        skip_plain_text=False,
-        filter_reposts=None,
-    ):
-        self.filter_reposts_calls.append(filter_reposts)
-        self.events.append(f"fetch:{username}")
-        return "https://nitter.test", self.tweets_by_user.get(username, [])[:limit], 0
-
-    async def fetch_tweets_with_stats_from_instances(
-        self,
-        username,
-        limit,
-        instances,
-        start_index=0,
-        skip_plain_text=False,
-        retry_attempts=3,
-        filter_reposts=None,
-    ):
-        self.filter_reposts_calls.append(filter_reposts)
-        self.concurrent_calls.append(
-            (username, tuple(instances), start_index, skip_plain_text, retry_attempts)
-        )
-        self.events.append(f"concurrent_fetch:{username}")
-        return (
-            "https://concurrent.test",
-            self.tweets_by_user.get(username, [])[:limit],
-            0,
-        )
-
-
-class _SchedulerNitter:
-    """Fake the dedicated scheduler scan API while preserving RSS ordering."""
-
-    def __init__(self, scans_by_user):
-        self.scans_by_user = {
-            username: list(scans) for username, scans in scans_by_user.items()
-        }
-        self.calls = []
-        self.filter_reposts_calls = []
-        self.path_overrides = []
-
-    async def fetch_tweets_for_scheduler(
-        self,
-        username,
-        watermark,
-        skip_plain_text=False,
-        filter_reposts=None,
-        **kwargs,
-    ):
-        del skip_plain_text
-        self.filter_reposts_calls.append(filter_reposts)
-        self.path_overrides.append(kwargs.get("path_override", ""))
-        self.calls.append((username, watermark))
-        scans = self.scans_by_user[username]
-        scan = scans.pop(0) if len(scans) > 1 else scans[0]
-        return (
-            "https://scheduler.test",
-            SchedulerFetchResult(
-                tweets=list(scan.get("tweets", [])),
-                scanned_status_ids=list(scan.get("scanned_status_ids", [])),
-                anchor_status_ids=list(
-                    scan.get(
-                        "anchor_status_ids",
-                        scan.get("scanned_status_ids", [])[:20],
-                    )
-                ),
-                latest_status_id=str(scan.get("latest_status_id", "")),
-                plain_text_filtered=0,
-                reposts_filtered=scan.get("reposts_filtered", 0),
-                complete=scan.get("complete", True),
-            ),
-        )
-
-
-class _PartiallyFailingNitter(_MultiUserNitter):
-    def __init__(self, tweets_by_user, failures_by_user, events=None):
-        super().__init__(tweets_by_user, events=events)
-        self.failures_by_user = failures_by_user
-
-    async def fetch_tweets(
-        self,
-        username,
-        limit,
-        skip_plain_text=False,
-        filter_reposts=None,
-    ):
-        self.filter_reposts_calls.append(filter_reposts)
-        self.events.append(f"fetch:{username}")
-        if username in self.failures_by_user:
-            raise RuntimeError(self.failures_by_user[username])
-        return "https://nitter.test", self.tweets_by_user.get(username, [])[:limit]
-
-    async def fetch_tweets_with_stats(
-        self,
-        username,
-        limit,
-        skip_plain_text=False,
-        filter_reposts=None,
-    ):
-        self.filter_reposts_calls.append(filter_reposts)
-        self.events.append(f"fetch:{username}")
-        if username in self.failures_by_user:
-            raise RuntimeError(self.failures_by_user[username])
-        return "https://nitter.test", self.tweets_by_user.get(username, [])[:limit], 0
-
-
-class _Media:
-    def __init__(self):
-        self.attached = 0
-        self.cleaned = 0
-
-    async def attach_media(self, tweets, *, apply_media_limit=False):
-        self.attached += len(tweets)
-
-    def cleanup_after_send(self, tweets):
-        self.cleaned += len(tweets)
-
-
-class _RecordingMedia(_Media):
-    def __init__(self, events):
-        super().__init__()
-        self.events = events
-
-    async def attach_media(self, tweets, *, apply_media_limit=False):
-        self.events.append("media:" + ",".join(tweet.status_id for tweet in tweets))
-        for tweet in tweets:
-            for media in tweet.media:
-                if media.path is None:
-                    media.path = Path(f"{tweet.status_id}.jpg")
-        await super().attach_media(tweets, apply_media_limit=apply_media_limit)
-
-    def cleanup_after_send(self, tweets):
-        self.events.append("cleanup:" + ",".join(tweet.status_id for tweet in tweets))
-        super().cleanup_after_send(tweets)
-
-
-class _StatusMedia(_Media):
-    def __init__(self, statuses, events=None):
-        super().__init__()
-        self.statuses = {str(key): value for key, value in statuses.items()}
-        self.events = events if events is not None else []
-
-    async def attach_media_with_results(self, tweets, *, apply_media_limit=False):
-        reports = []
-        for tweet in tweets:
-            status, path = self.statuses.get(str(tweet.status_id), ("ready", None))
-            self.events.append(f"media:{tweet.status_id}:{status}")
-            if path is not None:
-                tweet.media = [
-                    TweetMedia(
-                        "image",
-                        f"https://example.test/{tweet.status_id}.jpg",
-                        path=path,
-                    )
-                ]
-            reports.append(types.SimpleNamespace(status=status, error=""))
-        self.attached += len(tweets)
-        return reports
-
-    def cleanup_after_send(self, tweets):
-        self.events.append("cleanup:" + ",".join(tweet.status_id for tweet in tweets))
-        super().cleanup_after_send(tweets)
-
-
-class _BlockingMedia(_Media):
-    def __init__(self, block_status_id, expected_attached=2):
-        super().__init__()
-        self.block_status_id = str(block_status_id)
-        self.expected_attached = expected_attached
-        self.attached_ids = []
-        self.cleaned_ids = []
-        self.all_attached = asyncio.Event()
-        self.release = asyncio.Event()
-
-    async def attach_media(self, tweets, *, apply_media_limit=False):
-        status_ids = [str(tweet.status_id) for tweet in tweets]
-        self.attached_ids.extend(status_ids)
-        await super().attach_media(tweets, apply_media_limit=apply_media_limit)
-        if len(self.attached_ids) >= self.expected_attached:
-            self.all_attached.set()
-        if self.block_status_id in status_ids:
-            await self.release.wait()
-
-    def cleanup_after_send(self, tweets):
-        self.cleaned_ids.extend(str(tweet.status_id) for tweet in tweets)
-        super().cleanup_after_send(tweets)
-
-
-class _Translator:
-    async def attach_translations(self, tweets, target):
-        for tweet in tweets:
-            tweet.translation = "translated"
-
-
-class _RecordingTranslator(_Translator):
-    def __init__(self, events):
-        self.events = events
-
-    async def attach_translations(self, tweets, target):
-        self.events.append("translate:" + ",".join(tweet.status_id for tweet in tweets))
-        await super().attach_translations(tweets, target)
-
-
-class _Sender:
-    def __init__(
-        self,
-        success=True,
-        failed_targets=None,
-        merge_targets=None,
-        events=None,
-    ):
-        self.sent = []
-        self.merged_sent = []
-        self.group_labels = []
-        self.merged_group_labels = []
-        self.headers = []
-        self.summary_sends = []
-        self.batch_summaries = []
-        self.merged_batch_summaries = []
-        self.media_only_flags = []
-        self.merged_media_only_flags = []
-        self.tweet_start_indexes = []
-        self.success = success
-        self.failed_targets = set(failed_targets or [])
-        self.merge_targets = set(merge_targets or [])
-        self.events = events if events is not None else []
-
-    def supports_merged_forward_for_umo(self, context, umo):
-        return umo in self.merge_targets
-
-    async def send_summary_to_umo(self, context, umo, summary):
-        del context
-        self.summary_sends.append((umo, summary))
-        success = self.success and umo not in self.failed_targets
-        return types.SimpleNamespace(
-            success=success,
-            warning="",
-            error="" if success else "send failed",
-        )
-
-    async def send_to_umo_with_outcome(
-        self,
-        context,
-        umo,
-        username,
-        instance,
-        tweets,
-        group_label="",
-        header_text="",
-        batch_summary="",
-        tweet_start_index=1,
-        media_only=False,
-        omit_status_url=True,
-        hide_original_when_translated=False,
-        link_style="plain",
-        **kwargs,
-    ):
-        del omit_status_url, hide_original_when_translated, link_style, kwargs
-        self.events.append(f"send:{umo}:{username}")
-        self.sent.append(
-            (umo, username, instance, [tweet.status_id for tweet in tweets])
-        )
-        self.group_labels.append((umo, username, group_label))
-        self.headers.append((umo, username, header_text))
-        self.batch_summaries.append((umo, username, batch_summary))
-        self.media_only_flags.append(media_only)
-        self.tweet_start_indexes.append((umo, username, tweet_start_index))
-        success = self.success and umo not in self.failed_targets
-        return types.SimpleNamespace(
-            success=success,
-            warning="",
-            error="" if success else "direct send failed",
-        )
-
-    async def send_merged_to_umo(
-        self,
-        context,
-        umo,
-        batches,
-        group_label="",
-        batch_summary="",
-        media_only=False,
-        **kwargs,
-    ):
-        del kwargs
-        self.events.append(f"merged:{umo}")
-        self.merged_sent.append(
-            (
-                umo,
-                [
-                    (username, instance, [tweet.status_id for tweet in tweets])
-                    for username, instance, tweets in batches
-                ],
-            )
-        )
-        self.merged_group_labels.append((umo, group_label))
-        self.merged_batch_summaries.append((umo, batch_summary))
-        self.merged_media_only_flags.append(media_only)
-        success = self.success and umo not in self.failed_targets
-        return types.SimpleNamespace(
-            success=success,
-            warning="",
-            error="" if success else "send failed",
-            mode="full_forward",
-        )
-
-
-class _FailOnceStatusSender(_Sender):
-    def __init__(self, failed_status_id, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.failed_status_id = str(failed_status_id)
-        self.failed = False
-
-    async def send_to_umo_with_outcome(self, *args, **kwargs):
-        tweets = args[4]
-        status_id = str(tweets[0].status_id) if tweets else ""
-        outcome = await super().send_to_umo_with_outcome(*args, **kwargs)
-        if status_id == self.failed_status_id and not self.failed:
-            self.failed = True
-            outcome.success = False
-            outcome.warning = ""
-            outcome.error = "send failed once"
-        return outcome
-
-
-class _RaisingSender(_Sender):
-    async def send_to_umo_with_outcome(self, *args, **kwargs):
-        del args, kwargs
-        raise RuntimeError("send crashed")
-
-
-class _RaisingMergedSender(_Sender):
-    async def send_merged_to_umo(self, *args, **kwargs):
-        del args, kwargs
-        raise RuntimeError("merge crashed")
-
-
-class _RaisingSummarySender(_Sender):
-    async def send_summary_to_umo(self, *args, **kwargs):
-        del args, kwargs
-        raise RuntimeError("summary crashed")
-
-
-class _RaisingPostSendOutcome:
-    success = True
-    error = ""
-    delivery_status = "success"
-    delivery_error = ""
-    mode = "full_forward"
-
-    @property
-    def warning(self):
-        raise RuntimeError("post-send bookkeeping crashed")
-
-
-class _RaisingPostSendSender(_Sender):
-    async def send_to_umo_with_outcome(self, *args, **kwargs):
-        await super().send_to_umo_with_outcome(*args, **kwargs)
-        return _RaisingPostSendOutcome()
-
-    async def send_merged_to_umo(self, *args, **kwargs):
-        await super().send_merged_to_umo(*args, **kwargs)
-        return _RaisingPostSendOutcome()
-
-
-class _PartialDeliverySender(_Sender):
-    def __init__(self, *args, report_delivered_ids=True, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.report_delivered_ids = report_delivered_ids
-
-    async def send_to_umo_with_outcome(self, *args, **kwargs):
-        outcome = await super().send_to_umo_with_outcome(*args, **kwargs)
-        outcome.success = False
-        outcome.error = "media failed"
-        outcome.warning = "media failed"
-        outcome.delivery_status = "partial_failed"
-        outcome.delivery_error = "media failed"
-        tweets = args[4]
-        outcome.delivered_status_ids = (
-            tuple(tweet.status_id for tweet in tweets if tweet.status_id)
-            if self.report_delivered_ids
-            else ()
-        )
-        return outcome
-
-
-class _SuccessfulPartialDeliverySender(_PartialDeliverySender):
-    async def send_to_umo_with_outcome(self, *args, **kwargs):
-        outcome = await super().send_to_umo_with_outcome(*args, **kwargs)
-        outcome.success = True
-        return outcome
-
-
-class _PartialMergedDeliverySender(_Sender):
-    def __init__(self, delivered_status_ids, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.delivered_status_ids = tuple(delivered_status_ids)
-
-    async def send_merged_to_umo(self, *args, **kwargs):
-        outcome = await super().send_merged_to_umo(*args, **kwargs)
-        outcome.success = False
-        outcome.error = "right split failed"
-        outcome.warning = ""
-        outcome.delivery_status = "partial_failed"
-        outcome.delivery_error = "right split failed"
-        outcome.delivered_status_ids = self.delivered_status_ids
-        return outcome
+from tests.scheduler_test_helpers import (
+    _BlockingMedia,
+    _FailOnceStatusSender,
+    _Media,
+    _MultiUserNitter,
+    _Nitter,
+    _Owner,
+    _PartialDeliverySender,
+    _PartialMergedDeliverySender,
+    _RaisingMergedSender,
+    _RaisingPostSendSender,
+    _RaisingSender,
+    _RaisingSummarySender,
+    _RecordingMedia,
+    _RecordingTranslator,
+    _SchedulerNitter,
+    _Sender,
+    _StatusMedia,
+    _SuccessfulPartialDeliverySender,
+    _Translator,
+)
 
 
 class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
@@ -736,6 +285,9 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         sender=None,
         translator=None,
     ):
+        # Tests that exercise delivery waits can opt in with explicit intervals.
+        config.setdefault("send_target_interval", 0)
+        config.setdefault("send_user_interval", 0)
         scheduler = NitterTweetScheduler(
             _Owner(),
             context=None,
@@ -754,6 +306,229 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
             link=f"https://x.com/{username}/status/{status_id}",
             published="",
         )
+
+    async def test_blogger_sensitive_filter_is_group_scoped_before_preparation_and_quota(
+        self,
+    ):
+        groups = [
+            {
+                "group_id": f"blogger_{mode}",
+                "group_type": "blogger",
+                "filter_sensitive_enabled": enabled,
+                "max_tweets_per_check": 2 if enabled else 0,
+                "push_targets": ["telegram:FriendMessage:1"],
+                "watch_users": ["NASA"],
+            }
+            for mode, enabled in (("filtered", True), ("all", False))
+        ]
+        events = []
+        scheduler = self._create_scheduler(
+            {
+                "tweet_groups": groups,
+            },
+            media=_RecordingMedia(events),
+            translator=_RecordingTranslator(events),
+        )
+        fetched = UserFetchResult(
+            index=0,
+            username="NASA",
+            instance="https://test.example",
+            tweets=[self._make_tweet("NASA", "100")],
+            scanned_status_ids=["100"],
+            anchor_status_ids=["100"],
+        )
+        with patch.object(
+            scheduler,
+            "_fetch_group_users",
+            new=AsyncMock(return_value=[fetched]),
+        ):
+            for group in groups:
+                await scheduler.run_check(group_name=group["group_id"])
+            sensitive = self._make_tweet("NASA", "103")
+            sensitive.possibly_sensitive = True
+            ordinary = self._make_tweet("NASA", "102")
+            ordinary.possibly_sensitive = False
+            unknown = self._make_tweet("NASA", "101")
+            fetched.tweets = [sensitive, ordinary, unknown]
+            fetched.scanned_status_ids = ["103", "102", "101", "100"]
+            fetched.anchor_status_ids = fetched.scanned_status_ids
+            result = await scheduler.run_check(group_name=groups[0]["group_id"])
+            self.assertEqual(
+                [sid for call in scheduler.sender.sent for sid in call[3]],
+                ["102", "101"],
+            )
+            self.assertEqual(result.sensitive_filtered, 1)
+            self.assertEqual(result.selected_tweet_count, 2)
+            self.assertEqual(result.limit_skipped_count, 0)
+            for sid in ("102", "101"):
+                self.assertIn(f"translate:{sid}", events)
+                self.assertIn(f"media:{sid}", events)
+            self.assertFalse(any("103" in event for event in events))
+            self.assertIn("filtered_sensitive=1", result.format_log_summary())
+            self.assertIn("过滤敏感推文 1 条", result.format_structured_task_log())
+            self.assertIn("敏感推文过滤: 1 条", result.format_message())
+            filtered_sends = len(scheduler.sender.sent)
+            unfiltered = await scheduler.run_check(group_name=groups[1]["group_id"])
+            self.assertEqual(
+                [
+                    sid
+                    for call in scheduler.sender.sent[filtered_sends:]
+                    for sid in call[3]
+                ],
+                ["103", "102", "101"],
+            )
+            self.assertEqual(unfiltered.sensitive_filtered, 0)
+            history = await scheduler.storage.get_push_history(groups[1]["group_id"])
+            self.assertIs(
+                next(
+                    row.tweet for row in history if row.status_id == "103"
+                ).possibly_sensitive,
+                True,
+            )
+            previous_sends = len(scheduler.sender.sent)
+            again = await scheduler.run_check(group_name=groups[0]["group_id"])
+            self.assertEqual(len(scheduler.sender.sent), previous_sends)
+            self.assertEqual(again.sensitive_filtered, 0)
+
+    async def test_sensitive_filter_uses_marker_from_any_source_in_the_group(self):
+        nitter = _MultiUserNitter(
+            {
+                username: [self._make_tweet(username, "100")]
+                for username in ("NASA", "SpaceX")
+            }
+        )
+        scheduler = self._create_scheduler(
+            {
+                "tweet_groups": [
+                    {
+                        "group_id": "shared",
+                        "watch_users": ["NASA", "SpaceX"],
+                        "filter_reposts_enabled": False,
+                        "filter_sensitive_enabled": True,
+                        "push_targets": ["telegram:FriendMessage:1"],
+                    }
+                ],
+            },
+            nitter=nitter,
+        )
+        await scheduler.run_check(group_name="shared")
+        known = self._make_tweet("NASA", "103")
+        known.possibly_sensitive = True
+        nitter.tweets_by_user["NASA"] = [
+            self._make_tweet("NASA", "103"),
+            self._make_tweet("NASA", "102"),
+        ]
+        nitter.tweets_by_user["SpaceX"] = [known]
+        result = await scheduler.run_check(group_name="shared")
+        self.assertEqual(result.sensitive_filtered, 1)
+        self.assertEqual(scheduler.sender.sent[-1][3], ["102"])
+        self.assertEqual(result.filtered_empty_users, ["SpaceX"])
+        seen = await scheduler._get_seen_map("shared")
+        self.assertIn("103", seen["NASA"])
+        self.assertIn("103", seen["SpaceX"])
+
+    async def test_sensitive_filter_finishes_persisted_retry_and_advances_watermark(
+        self,
+    ):
+        sensitive = self._make_tweet("NASA", "110")
+        sensitive.possibly_sensitive = True
+        old_retry = self._make_tweet("NASA", "109")
+        old_retry.possibly_sensitive = True
+        config = {
+            "basic": {"fetch_backend": "nitter"},
+            "tweet_groups": [
+                {
+                    "group_id": "sensitive",
+                    "watch_users": ["NASA"],
+                    "filter_sensitive_enabled": True,
+                    "push_targets": ["telegram:FriendMessage:1"],
+                }
+            ],
+        }
+        nitter = _SchedulerNitter(
+            {
+                "NASA": [
+                    {
+                        "tweets": [self._make_tweet("NASA", "100")],
+                        "scanned_status_ids": ["100"],
+                    },
+                    {
+                        "tweets": [sensitive, self._make_tweet("NASA", "109")],
+                        "scanned_status_ids": ["110", "109", "100"],
+                    },
+                    {
+                        "tweets": [self._make_tweet("NASA", "111")],
+                        "scanned_status_ids": ["111", "110"],
+                    },
+                ]
+            }
+        )
+        scheduler = self._create_scheduler(config, nitter=nitter)
+        await scheduler.run_check(group_name="sensitive")
+        await scheduler.storage.record_prepare_retry(
+            "sensitive",
+            "NASA",
+            old_retry,
+            "https://test.example",
+            ["telegram:FriendMessage:1"],
+            "temporary preparation failure",
+            3,
+        )
+        scheduler.storage.close()
+        restored = self._create_scheduler(config, nitter=nitter)
+        result = await restored.run_check(group_name="sensitive")
+        self.assertEqual(result.sensitive_filtered, 2)
+        self.assertEqual(result.filtered_empty_users, ["NASA"])
+        self.assertEqual(result.source_statuses["NASA"], SourceStatus.FILTERED_EMPTY)
+        self.assertEqual(await restored.storage.get_prepare_retries("sensitive"), {})
+        self.assertEqual(
+            await restored.storage.get_group_scan_watermarks("sensitive"),
+            {"NASA": ["110", "109", "100"]},
+        )
+        self.assertEqual(restored.media.attached, 0)
+        self.assertEqual(restored.sender.sent, [])
+        self.assertEqual(await restored.storage.get_push_history("sensitive"), [])
+        snapshot = await restored.push_control_snapshot()
+        self.assertEqual(snapshot["groups"]["sensitive"]["sensitive_filtered"], 2)
+        await restored.run_check(group_name="sensitive")
+        self.assertEqual(restored.sender.sent[-1][3], ["111"])
+
+    async def test_sensitive_filter_keeps_allowed_preparation_failure_retryable(self):
+        nitter = _MultiUserNitter({"NASA": [self._make_tweet("NASA", "100")]})
+        scheduler = self._create_scheduler(
+            {
+                "tweet_groups": [
+                    {
+                        "group_id": "sensitive",
+                        "watch_users": ["NASA"],
+                        "filter_sensitive_enabled": True,
+                        "push_targets": ["telegram:FriendMessage:1"],
+                    }
+                ]
+            },
+            nitter=nitter,
+        )
+        await scheduler.run_check(group_name="sensitive")
+        sensitive = self._make_tweet("NASA", "103")
+        sensitive.possibly_sensitive = True
+        nitter.tweets_by_user["NASA"][:0] = [sensitive, self._make_tweet("NASA", "102")]
+        with patch.object(
+            scheduler.media,
+            "attach_media",
+            side_effect=RuntimeError("temporary preparation failure"),
+        ):
+            result = await scheduler.run_check(group_name="sensitive")
+        self.assertEqual(result.sensitive_filtered, 1)
+        seen = (await scheduler._get_seen_map("sensitive"))["NASA"]
+        self.assertIn("103", seen)
+        self.assertNotIn("102", seen)
+        self.assertEqual(
+            await scheduler.storage.get_group_scan_watermarks("sensitive"),
+            {"NASA": ["100"]},
+        )
+        self.assertEqual(scheduler.sender.sent, [])
+        await scheduler.run_check(group_name="sensitive")
+        self.assertEqual(scheduler.sender.sent[-1][3], ["102"])
 
     async def test_restart_preserves_receipts_and_only_recovers_submitted_chunks(self):
         class ProcessExit(BaseException):
@@ -2162,7 +1937,6 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
                         "media_only_enabled": True,
                     }
                 ],
-                "send_target_interval": 0,
             },
             sender=sender,
             media=media,
@@ -2211,7 +1985,6 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
                         "push_targets": ["telegram:FriendMessage:1"],
                     }
                 ],
-                "send_target_interval": 0,
             },
             sender=sender,
             media=media,
@@ -2249,7 +2022,6 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
                         "push_targets": [target],
                     }
                 ],
-                "send_target_interval": 0,
             },
             sender=_PartialDeliverySender(),
             media=_RecordingMedia([]),
@@ -2310,7 +2082,6 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
                         "push_targets": [tg2],
                     },
                 ],
-                "send_target_interval": 0,
             },
             sender=sender,
             media=media,
@@ -2432,7 +2203,6 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
                         "push_targets": ["telegram:FriendMessage:2"],
                     },
                 ],
-                "send_target_interval": 0,
             },
             sender=sender,
             media=_RecordingMedia([]),
@@ -2484,7 +2254,6 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
                         "push_targets": [target],
                     }
                 ],
-                "send_target_interval": 0,
             },
             sender=_Sender(),
             media=media,
@@ -2551,7 +2320,6 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
                         "push_targets": [target],
                     }
                 ],
-                "send_target_interval": 0,
             },
             sender=_PartialMergedSender(merge_targets={target}),
             media=_RecordingMedia([]),
@@ -2792,7 +2560,6 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
                         "push_targets": [target],
                     }
                 ],
-                "send_target_interval": 0,
             },
             sender=_RaisingMergedSender(merge_targets={target}),
             media=_RecordingMedia([]),
@@ -2848,7 +2615,6 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
                         "push_targets": [target],
                     }
                 ],
-                "send_target_interval": 0,
             },
             sender=sender,
             media=_RecordingMedia([]),
@@ -2891,7 +2657,6 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
                     }
                 ],
                 "merge_tweet_threshold": 1,
-                "send_target_interval": 0,
             },
             sender=sender,
             media=_RecordingMedia([]),
@@ -2940,7 +2705,6 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
                         "push_targets": [target],
                     }
                 ],
-                "send_target_interval": 0,
             },
             sender=sender,
             media=_RecordingMedia([]),
@@ -2979,7 +2743,6 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
                     }
                 ],
                 "merge_tweet_threshold": 1,
-                "send_target_interval": 0,
             },
             sender=sender,
             media=_RecordingMedia([]),
@@ -3035,7 +2798,6 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
                         "push_targets": [target],
                     }
                 ],
-                "send_target_interval": 0,
             },
             sender=sender,
             media=_RecordingMedia([]),
@@ -3194,7 +2956,6 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
                         "push_targets": [target],
                     }
                 ],
-                "send_target_interval": 0,
             },
             sender=sender,
             media=_RecordingMedia([]),
@@ -3250,7 +3011,6 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
                     }
                 ],
                 "merge_tweet_threshold": 1,
-                "send_target_interval": 0,
             },
             sender=_BlockingMergedSender(merge_targets={target}),
             media=_RecordingMedia([]),
@@ -3401,8 +3161,6 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
                         "push_targets": ["telegram:FriendMessage:1"],
                     }
                 ],
-                "send_target_interval": 0,
-                "send_user_interval": 0,
             },
             nitter=nitter,
             sender=sender,
@@ -3590,12 +3348,6 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
                     sender.summary_sends, [(target, summary)] if enabled else []
                 )
                 self.assertEqual(len(sender.sent), 1)
-
-    def test_ordinary_batches_alias_uses_per_user_updates(self):
-        self.assertIs(
-            NitterTweetScheduler._send_ordinary_batches,
-            NitterTweetScheduler._send_per_user_updates,
-        )
 
     def test_send_batch_summary_enabled_property_parsing(self):
         cases = [
@@ -3891,8 +3643,6 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
                 ],
                 "scheduled_fetch_limit": 1,
                 "merge_tweet_threshold": 2,
-                "send_target_interval": 0,
-                "send_user_interval": 0,
             },
             nitter=nitter,
             sender=sender,
@@ -3934,8 +3684,6 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
                 ],
                 "scheduled_fetch_limit": 1,
                 "merge_tweet_threshold": 1,
-                "send_target_interval": 0,
-                "send_user_interval": 0,
             },
             nitter=nitter,
             sender=sender,
@@ -3972,8 +3720,6 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
                 ],
                 "scheduled_fetch_limit": 1,
                 "merge_tweet_threshold": 1,
-                "send_target_interval": 0,
-                "send_user_interval": 0,
             },
             nitter=nitter,
             sender=sender,
@@ -4032,8 +3778,6 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
                 "notify_no_updates": True,
                 "send_batch_summary_enabled": True,
                 "merge_tweet_threshold": 2,
-                "send_target_interval": 0,
-                "send_user_interval": 0,
                 "tweet_groups": [
                     {
                         "group_id": "pure",
@@ -4204,21 +3948,19 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
             {"NASA": ["101", "100"]},
         )
 
-    async def test_media_only_transient_failure_retries_without_advancing_seen(self):
-        await self._assert_media_only_failure_retries("transient_failure", True)
-
-    async def test_pure_media_transient_failure_retries_without_advancing_seen(self):
-        await self._assert_media_only_failure_retries(
-            "transient_failure", "仅媒体（不含文字）"
+    async def test_media_only_non_ready_retries_without_advancing_seen(self):
+        cases = (
+            ("transient_failure", True),
+            ("transient_failure", "仅媒体（不含文字）"),
+            ("no_candidate", True),
+            ("no_candidate", "仅媒体（不含文字）"),
         )
-
-    async def test_media_only_no_candidate_retries_without_advancing_seen(self):
-        await self._assert_media_only_failure_retries("no_candidate", True)
-
-    async def test_pure_media_no_candidate_retries_without_advancing_seen(self):
-        await self._assert_media_only_failure_retries(
-            "no_candidate", "仅媒体（不含文字）"
-        )
+        for index, (status, mode) in enumerate(cases):
+            with self.subTest(status=status, mode=mode):
+                if index > 0:
+                    await self.asyncTearDown()
+                    await self.asyncSetUp()
+                await self._assert_media_only_failure_retries(status, mode)
 
     async def _assert_media_only_failure_retries(self, status, mode):
         class RetrySender(_Sender):
@@ -4294,7 +4036,7 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
             {"NASA": ["101", "100"]},
         )
 
-    async def test_retired_concurrent_prepare_config_uses_serial_order(self):
+    async def test_delivery_prepares_tweets_serially(self):
         target = "telegram:FriendMessage:1"
         nitter = _SchedulerNitter(
             {
@@ -4335,10 +4077,6 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
             {
                 "schedule_enabled": True,
                 "send_image_attachments": True,
-                "concurrent_prepare_enabled": True,
-                "prepare_concurrency": 2,
-                "send_target_interval": 0,
-                "send_user_interval": 0,
                 "tweet_groups": [
                     {
                         "group_id": "media",
@@ -4495,8 +4233,6 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
                     }
                 ],
                 "scheduled_fetch_limit": 5,
-                "send_target_interval": 0,
-                "send_user_interval": 0,
             },
             nitter=nitter,
             sender=sender,
@@ -4547,8 +4283,6 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
                     }
                 ],
                 "scheduled_fetch_limit": 5,
-                "send_target_interval": 0,
-                "send_user_interval": 0,
             },
             nitter=nitter,
             sender=sender,
@@ -4610,8 +4344,6 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
                             }
                         ],
                         "scheduled_fetch_limit": 5,
-                        "send_target_interval": 0,
-                        "send_user_interval": 0,
                     },
                     nitter=nitter,
                     sender=sender,
@@ -4662,8 +4394,6 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
                     }
                 ],
                 "scheduled_fetch_limit": 5,
-                "send_target_interval": 0,
-                "send_user_interval": 0,
             },
             nitter=nitter,
             sender=sender,
@@ -4708,8 +4438,6 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
                     }
                 ],
                 "scheduled_fetch_limit": 5,
-                "send_target_interval": 0,
-                "send_user_interval": 0,
             },
             nitter=nitter,
             sender=sender,
@@ -4785,8 +4513,6 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
                         "push_targets": ["telegram:FriendMessage:1"],
                     }
                 ],
-                "send_target_interval": 0,
-                "send_user_interval": 0,
             },
             nitter=nitter,
             sender=sender,
@@ -4965,8 +4691,6 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
                     }
                 ],
                 "merge_tweet_threshold": 2,
-                "send_target_interval": 0,
-                "send_user_interval": 0,
             },
             nitter=nitter,
             media=media,
@@ -4994,62 +4718,6 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
             await scheduler.storage.get_seen_ids("global", "NASA"),
             ["100"],
         )
-
-    async def test_telegram_flood_control_waits_and_retries_same_message(self):
-        sender = TweetSender({})
-        calls = []
-        sleep_calls = []
-
-        class _Context:
-            async def send_message(self, umo, chain):
-                del chain
-                calls.append(umo)
-                if len(calls) == 1:
-                    raise RuntimeError("Flood control exceeded. Retry in 18 seconds")
-                return True
-
-        async def fake_sleep(seconds):
-            sleep_calls.append(seconds)
-
-        with patch.object(telegram_delivery_module.asyncio, "sleep", fake_sleep):
-            attempt = await sender._send_context_message(
-                _Context(),
-                "telegram:GroupMessage:-1001",
-                MessageChain([Plain("hello")]),
-                "direct scheduled tweets",
-            )
-
-        self.assertTrue(attempt.success)
-        self.assertEqual(calls, ["telegram:GroupMessage:-1001"] * 2)
-        self.assertEqual(sleep_calls, [19.0])
-
-    async def test_telegram_flood_control_retry_failure_skips_fallback(self):
-        sender = TweetSender({})
-        calls = []
-        sleep_calls = []
-
-        class _Context:
-            async def send_message(self, umo, chain):
-                del chain
-                calls.append(umo)
-                raise RuntimeError("Flood control exceeded. Retry in 18 seconds")
-
-        async def fake_sleep(seconds):
-            sleep_calls.append(seconds)
-
-        with patch.object(telegram_delivery_module.asyncio, "sleep", fake_sleep):
-            outcome = await sender._send_direct_to_umo(
-                _Context(),
-                "telegram:GroupMessage:-1001",
-                "NASA",
-                "https://nitter.test",
-                [self._make_tweet("NASA", "110")],
-            )
-
-        self.assertFalse(outcome.success)
-        self.assertIn("Telegram 限流仍未解除", outcome.warning)
-        self.assertEqual(calls, ["telegram:GroupMessage:-1001"] * 2)
-        self.assertEqual(sleep_calls, [19.0])
 
     async def test_partial_target_failure_marks_seen_without_retrying_success(self):
         good_target = "telegram:FriendMessage:1"
@@ -5081,8 +4749,6 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
                         "push_targets": [good_target, failed_target],
                     }
                 ],
-                "send_target_interval": 0,
-                "send_user_interval": 0,
             },
             nitter=nitter,
             sender=sender,

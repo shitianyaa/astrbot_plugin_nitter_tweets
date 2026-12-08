@@ -11,12 +11,12 @@ from dataclasses import asdict
 
 try:
     from ..media_support.xdown import XdownMediaCandidate
-    from ..shared import TweetItem, TweetMedia
+    from ..shared import TweetItem, TweetMedia, TweetQuote
     from .records import PushHistoryRecord
     from .sqlite_schema import PUSH_HISTORY_V6_COLUMN_ADD_STATEMENTS
 except ImportError:
     from media_support.xdown import XdownMediaCandidate
-    from shared import TweetItem, TweetMedia
+    from shared import TweetItem, TweetMedia, TweetQuote
     from storage.records import PushHistoryRecord
     from storage.sqlite_schema import PUSH_HISTORY_V6_COLUMN_ADD_STATEMENTS
 
@@ -32,6 +32,9 @@ class SQLiteSerdeMixin:
                 "link": tweet.link,
                 "published": tweet.published,
                 "is_retweet": tweet.is_retweet,
+                "reposted_by": tweet.reposted_by,
+                "quote": asdict(tweet.quote) if tweet.quote is not None else None,
+                "possibly_sensitive": tweet.possibly_sensitive,
                 "media_candidates": [
                     asdict(candidate) for candidate in tweet.media_candidates
                 ],
@@ -58,11 +61,25 @@ class SQLiteSerdeMixin:
             data = json.loads(raw_data)
         except (TypeError, ValueError):
             data = {}
+        quote = data.get("quote")
         tweet = TweetItem(
             text=str(data.get("text") or ""),
             link=str(data.get("link") or ""),
             published=str(data.get("published") or ""),
             is_retweet=bool(data.get("is_retweet")),
+            reposted_by=str(data.get("reposted_by") or ""),
+            quote=TweetQuote(
+                username=str(quote.get("username") or ""),
+                text=str(quote.get("text") or ""),
+                url=str(quote.get("url") or ""),
+            )
+            if isinstance(quote, dict)
+            else None,
+            possibly_sensitive=(
+                data["possibly_sensitive"]
+                if isinstance(data.get("possibly_sensitive"), bool)
+                else None
+            ),
             media_candidates=[
                 XdownMediaCandidate(**item)
                 for item in data.get("media_candidates", [])

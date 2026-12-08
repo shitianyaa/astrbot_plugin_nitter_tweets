@@ -15,6 +15,28 @@ from storage.seen import SeenStore
 
 
 class SQLiteMigrationTest(unittest.IsolatedAsyncioTestCase):
+    def test_sensitive_marker_roundtrip_and_legacy_json(self):
+        for marker in (True, False, None):
+            with self.subTest(marker=marker):
+                tweet = TweetItem(
+                    "post",
+                    "https://x.com/user/status/123",
+                    "",
+                    possibly_sensitive=marker,
+                )
+                restored = SQLiteStorage._deserialize_tweet(
+                    SQLiteStorage._serialize_tweet(tweet)
+                )
+                self.assertIs(restored.possibly_sensitive, marker)
+        for payload in (
+            "{}",
+            '{"possibly_sensitive": "true"}',
+            '{"possibly_sensitive": 1}',
+        ):
+            self.assertIsNone(
+                SQLiteStorage._deserialize_tweet(payload).possibly_sensitive
+            )
+
     async def test_v11_delivery_migration_preserves_inflight_submission(self):
         temp_dir = self.enterContext(TemporaryDirectory())
         path = Path(temp_dir) / "state.db"
@@ -544,6 +566,33 @@ class SQLiteMigrationTest(unittest.IsolatedAsyncioTestCase):
                 {"NASA": ["100"], "OpenAI": []},
             )
             self.assertEqual(version, "12")
+
+    async def test_seen_count_by_group_is_read_only(self):
+        with TemporaryDirectory() as tmpdir:
+            storage = SQLiteStorage(Path(tmpdir) / "stats.db")
+            await storage.connect()
+            try:
+                rows = [
+                    ("default", "nasa", "101", 1000),
+                    ("default", "nasa", "102", 1001),
+                    ("g2", "spacex", "201", 1002),
+                ]
+                storage.conn.executemany(
+                    "INSERT INTO seen_tweets (group_id, username, status_id, seen_at) "
+                    "VALUES (?, ?, ?, ?)",
+                    rows,
+                )
+                storage.conn.commit()
+
+                counts = storage.count_seen_tweets_by_group()
+                self.assertEqual(counts, {"default": 2, "g2": 1})
+
+                remaining = storage.conn.execute(
+                    "SELECT COUNT(*) AS count FROM seen_tweets"
+                ).fetchone()
+                self.assertEqual(int(remaining["count"]), 3)
+            finally:
+                storage.close()
 
 
 if __name__ == "__main__":

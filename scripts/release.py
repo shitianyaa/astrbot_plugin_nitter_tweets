@@ -223,7 +223,7 @@ def build_archive(root: Path, output: Path, *, ref: str | None = None) -> Path:
 
 
 def package_smoke(archive: Path, output: Path) -> None:
-    destination = output / "smoke"
+    destination = output.resolve() / "smoke"
     destination.mkdir(exist_ok=False)
     with zipfile.ZipFile(archive) as source:
         for entry in source.infolist():

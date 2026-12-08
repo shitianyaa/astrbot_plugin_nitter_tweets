@@ -9,7 +9,7 @@ import pytest
 from delivery.outcomes import SendAttempt
 from delivery.qq_official import QQOfficialDeliveryAdapter
 from rendering.tweets import TweetMessageRenderer
-from shared import TweetItem, TweetMedia
+from shared import TweetItem, TweetMedia, TweetQuote
 
 
 def _sender(*, images: bool = True, videos: bool = False):
@@ -118,7 +118,7 @@ def test_qq_official_markdown_layout_respects_link_and_translation_policy():
     )
 
     assert rendered.startswith(
-        "**@nasa** · 2026-08-10 12:00:00 · [查看原推](https://x.com/nasa/status/1)"
+        "**@nasa**  \n2026-08-10 12:00:00 · [查看原帖](https://x.com/nasa/status/1)\n\n"
     )
     assert "译文 [也需要转义]" in rendered
     assert "> 原文 \\*需要转义\\*" in rendered
@@ -132,7 +132,8 @@ def test_qq_official_markdown_layout_respects_link_and_translation_policy():
         hide_original_when_translated=True,
         link_style="qq_official_md",
     )
-    assert "查看原推" not in hidden
+    assert hidden.startswith("**@nasa**  \n2026-08-10 12:00:00\n\n")
+    assert "查看原帖" not in hidden
     assert "https://x.com" not in hidden
     assert "原文" not in hidden
 
@@ -260,13 +261,16 @@ async def test_qq_official_umo_markdown_rejection_falls_back_to_plain_text():
         )
     )
     adapter = _official_umo_adapter(sender, api)
+    tweet = _tweet(text="line 1\nline 2")
+    tweet.quote = TweetQuote("quoted", "quoted text", "https://x.com/quoted/status/2")
 
     outcome = await adapter.send_to_umo(
         object(),
         "official:GroupMessage:group-openid",
         "nasa",
         "https://nitter.example",
-        [_tweet(text="line 1\nline 2")],
+        [tweet],
+        omit_status_url=False,
     )
 
     assert outcome.success is True
@@ -274,9 +278,14 @@ async def test_qq_official_umo_markdown_rejection_falls_back_to_plain_text():
     markdown_payload = api.post_group_message.await_args_list[0].kwargs
     plain_payload = api.post_group_message.await_args_list[1].kwargs
     assert markdown_payload["msg_type"] == 2
-    assert "markdown" in markdown_payload
+    assert markdown_payload["markdown"]["content"].startswith(
+        f"**@nasa**  \n{tweet.published} · [查看本帖]({tweet.x_url})\n\n"
+    )
     assert plain_payload["msg_type"] == 0
-    assert plain_payload["content"] == "@nasa · 2026-08-10 12:00:00\n\nline 1\nline 2"
+    assert plain_payload["content"] == (
+        f"@nasa\n{tweet.published}\n\nline 1\nline 2\n\n"
+        f"引用 @quoted\nquoted text\n\n{tweet.x_url}"
+    )
     assert "**" not in plain_payload["content"]
     assert "markdown" not in plain_payload
     assert plain_payload["msg_seq"] == markdown_payload["msg_seq"] + 1

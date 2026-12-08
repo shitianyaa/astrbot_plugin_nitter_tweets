@@ -1,13 +1,11 @@
-"""overview 新增字段测试：推送统计、上次检查时间、全局转推过滤开关。
+"""总览的推送统计和上次检查时间。
 
-这三项是 Hero 卡与指标走廊的数据来源。零记录时成功率必须是 None（前端显示
-占位而不是 0%），读取失败时整块降级为 None 而不是拖垮总览。
+零记录时成功率为 None，读取失败时统计字段降级为 None。
 """
 
 from __future__ import annotations
 
 import asyncio
-import logging
 
 from plugin_api.api_overview import WebAPIOverviewMixin
 
@@ -53,9 +51,8 @@ def test_push_stats_rate_is_none_when_no_records():
     assert stats == {"total": 0, "success": 0, "success_rate": None}
 
 
-def test_push_stats_returns_none_on_storage_failure(caplog):
-    with caplog.at_level(logging.WARNING):
-        assert push_stats(_Storage(total=1, success=1, boom=True)) is None
+def test_push_stats_returns_none_on_storage_failure():
+    assert push_stats(_Storage(total=1, success=1, boom=True)) is None
 
 
 class _Scheduler:

@@ -153,3 +153,53 @@ async def _check_default_marker(plugin):
     await plugin._cmd_tweets_clear_seen_impl(event, GreedyStr)
     assert await plugin.scheduler.storage.get_seen_ids("science", "nasa") == []
     assert await plugin.scheduler.storage.get_seen_ids("other", "nasa") == []
+
+
+def test_clear_cache_command_reports_counts(plugin):
+    plugin.media = SimpleNamespace(
+        clear_cache=lambda: SimpleNamespace(removed=3, failed=1, skipped_dirs=2)
+    )
+    event = _Event("推文缓存清理")
+    asyncio.run(plugin.cmd_tweets_clear_cache(event))
+    assert event.stopped
+    reply = event.sent[-1]
+    assert "已删除文件: 3" in reply
+    assert "删除失败: 1" in reply
+    assert "已跳过目录: 2" in reply
+
+
+def test_pause_and_resume_commands_cover_success_global_hold_and_errors(plugin):
+    calls = []
+
+    async def fake_set_paused(group_name, paused, *, origin):
+        calls.append((group_name, paused, origin))
+        if group_name == "missing":
+            raise ValueError("unknown")
+        if group_name == "boom":
+            raise OSError("disk full")
+        return group_name or "全部订阅"
+
+    plugin.scheduler._push_paused = True
+    plugin.scheduler.set_push_paused = fake_set_paused
+
+    pause_evt = _Event("推文暂停 science")
+    asyncio.run(plugin.cmd_tweets_pause(pause_evt, "science"))
+    assert "已暂停订阅推送：science" in pause_evt.sent[-1]
+
+    resume_group_evt = _Event("推文恢复 science")
+    asyncio.run(plugin.cmd_tweets_resume(resume_group_evt, "science"))
+    assert "全局暂停仍然生效" in resume_group_evt.sent[-1]
+
+    plugin.scheduler._push_paused = False
+    resume_all_evt = _Event("推文恢复")
+    asyncio.run(plugin.cmd_tweets_resume(resume_all_evt, ""))
+    assert "已解除订阅推送暂停：全部订阅" in resume_all_evt.sent[-1]
+
+    missing_evt = _Event("推文暂停 missing")
+    asyncio.run(plugin.cmd_tweets_pause(missing_evt, "missing"))
+    assert "未找到指定分组" in missing_evt.sent[-1]
+
+    boom_evt = _Event("推文恢复 boom")
+    asyncio.run(plugin.cmd_tweets_resume(boom_evt, "boom"))
+    assert "恢复保存失败，暂停状态保持。" in boom_evt.sent[-1]
+    assert calls[0] == ("science", True, "聊天指令")

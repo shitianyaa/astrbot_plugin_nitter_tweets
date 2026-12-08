@@ -178,6 +178,7 @@ class ScheduledCheckResult:
     delivery_warnings: list[str] = field(default_factory=list)
     plain_text_filtered: int = 0
     retweet_filtered: int = 0
+    sensitive_filtered: int = 0
     target_blocked_filtered: int = 0
     media_only_skipped: int = 0
     media_only_retrying: int = 0
@@ -349,6 +350,11 @@ class ScheduledCheckResult:
             if self.target_blocked_filtered
             else ""
         )
+        sensitive_part = (
+            f", filtered_sensitive={self.sensitive_filtered}"
+            if self.sensitive_filtered
+            else ""
+        )
         media_part = (
             f", media_skipped={self.media_only_skipped}, "
             f"media_retrying={self.media_only_retrying}, "
@@ -380,7 +386,7 @@ class ScheduledCheckResult:
             f"qq_merge_threshold={self.merge_tweet_threshold}, "
             f"push_success={self.pushed_target_successes}/{self.pushed_target_attempts}, "
             f"invalid_targets={len(self.invalid_targets)}{warning_part}"
-            f"{filtered_part}{retweet_part}{target_blocked_part}{media_part}"
+            f"{filtered_part}{retweet_part}{sensitive_part}{target_blocked_part}{media_part}"
         )
 
     def format_structured_task_log(self, duration_ms: float | None = None) -> str:
@@ -532,6 +538,8 @@ class ScheduledCheckResult:
             stats.append(f"抓取失败 {len(self.failed_users)} 个源")
         if self.retweet_filtered:
             stats.append(f"过滤转推 {self.retweet_filtered} 条")
+        if self.sensitive_filtered:
+            stats.append(f"过滤敏感推文 {self.sensitive_filtered} 条")
         if self.plain_text_filtered:
             stats.append(f"过滤纯文本 {self.plain_text_filtered} 条")
         if stats:
@@ -705,6 +713,8 @@ class ScheduledCheckResult:
             lines.append(f"后台首屏扫描: {self.fetch_limit} 条")
         if self.target_blocked_filtered:
             lines.append(f"目标黑名单过滤: {self.target_blocked_filtered} 条")
+        if self.sensitive_filtered:
+            lines.append(f"敏感推文过滤: {self.sensitive_filtered} 条")
         if self.merge_tweet_threshold > 0:
             lines.append(f"QQ 合并阈值: {self.merge_tweet_threshold} 条及以上")
         else:

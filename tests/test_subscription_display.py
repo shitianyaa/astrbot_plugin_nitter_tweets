@@ -357,3 +357,46 @@ def test_format_message_redacts_instance_urls_and_sanitizes_failed_and_rebuild()
     assert "secret123" not in msg
     assert "supersecret" not in msg
     assert "实例地址" in msg
+
+
+def test_status_summary_displays_fetch_backend():
+    """Verify /推文状态 summary outputs the configured fetch_backend mode."""
+
+    class _DummyStatus(SchedulerStatusMixin):
+        def __init__(self, config: dict):
+            self.config = config
+            self.is_running = True
+            self.schedule_enabled = True
+
+        def _schedule_groups(self, **kwargs):
+            return SchedulerConfigReader(self.config, context=None).schedule_groups()
+
+        def _merge_tweet_threshold(self) -> int:
+            return 2
+
+    config_mix = {
+        "schedule_enabled": True,
+        "fetch_backend": "mix",
+        "tweet_groups": [
+            {
+                "name": "博主组",
+                "group_id": "bloggers",
+                "group_type": "blogger",
+                "watch_users": ["alice"],
+            }
+        ],
+    }
+    summary_mix = __import__("asyncio").run(_DummyStatus(config_mix).status_summary())
+    assert "抓取策略: mix (FxTwitter 优先 + 自建 Nitter 容灾)" in summary_mix
+    assert "敏感推文过滤: 关闭" in summary_mix
+
+    summary_fx = __import__("asyncio").run(
+        _DummyStatus(dict(config_mix, fetch_backend="fx")).status_summary()
+    )
+    assert "抓取策略: fx (纯 FxTwitter API 抓取)" in summary_fx
+
+    summary_nitter = __import__("asyncio").run(
+        _DummyStatus(dict(config_mix, fetch_backend="nitter")).status_summary()
+    )
+    assert "抓取策略: nitter (纯自建 Nitter 实例抓取)" in summary_nitter
+    assert "敏感推文过滤: 仅 Nitter 对新推文不生效" in summary_nitter

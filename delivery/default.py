@@ -21,14 +21,19 @@ except ImportError:
     from shared.observability import sanitize_sensitive_text
 
 
+def build_message_chain(components, *, link_style: str = "plain") -> MessageChain:
+    """Build a MessageChain and enable Telegram markdown only for telegram_md."""
+    chain = MessageChain(components)
+    # Only enable markdown when caller asked for telegram_md; never override plain.
+    if link_style == "telegram_md" and hasattr(chain, "use_markdown"):
+        chain.use_markdown(True)
+    return chain
+
+
 class DefaultDeliveryAdapter(DeliveryAdapter):
     @staticmethod
     def _message_chain(components, *, link_style: str = "plain") -> MessageChain:
-        chain = MessageChain(components)
-        # Only enable markdown when caller asked for telegram_md; never override plain.
-        if link_style == "telegram_md" and hasattr(chain, "use_markdown"):
-            chain.use_markdown(True)
-        return chain
+        return build_message_chain(components, link_style=link_style)
 
     async def send_event(
         self,

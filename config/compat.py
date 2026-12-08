@@ -110,6 +110,7 @@ CONFIG_GROUP_BY_KEY = {
     "request_timeout": "basic",
     "cooldown_seconds": "basic",
     "filter_reposts_enabled": "basic",
+    "filter_manual_and_preview_sensitive_enabled": "basic",
     "auto_parse_tweet_links_enabled": "basic",
     "link_preview_arbiter_enabled": "basic",
     "search_cooldown_seconds": "basic",

@@ -2,21 +2,14 @@
 
 from __future__ import annotations
 
-import sys
 import unittest
 from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import AsyncMock, patch
 
-_TESTS_DIR = Path(__file__).resolve().parent
-_ROOT = _TESTS_DIR.parent
-if str(_ROOT) not in sys.path:
-    sys.path.insert(0, str(_ROOT))
-if str(_TESTS_DIR) not in sys.path:
-    sys.path.insert(0, str(_TESTS_DIR))
-
-import test_scheduler_delivery as base  # noqa: E402
+import tests.scheduler_test_helpers as base
+from scheduler import NitterTweetScheduler
 
 from media_support.client import SchedulerFetchResult  # noqa: E402
 from media_support.html_backend.pool import HtmlSearchResult  # noqa: E402
@@ -155,7 +148,7 @@ class ListSchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
     def _create_scheduler(self, html_backend, sender=None, nitter=None, config=None):
         nitter = nitter or base._Nitter()
         nitter.fetch_list = html_backend.fetch_list
-        scheduler = base.NitterTweetScheduler(
+        scheduler = NitterTweetScheduler(
             base._Owner(),
             context=None,
             config=config or self._config(),
@@ -196,17 +189,21 @@ class ListSchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(backend.filter_reposts_calls, [True, True])
 
     async def test_filtered_first_scan_writes_empty_watermark_then_pushes(self):
+        config = self._config()
+        config["tweet_groups"][0]["filter_sensitive_enabled"] = True
+        marked = self._tweet("102")
+        marked.possibly_sensitive = True
         backend = _ListBackend(
             [
                 (
                     "https://list.test",
                     HtmlSearchResult([], raw_item_count=1, retweet_filtered=1),
                 ),
-                ("https://list.test", [self._tweet("102")]),
+                ("https://list.test", [marked]),
             ]
         )
         sender = base._Sender()
-        scheduler = self._create_scheduler(backend, sender=sender)
+        scheduler = self._create_scheduler(backend, sender=sender, config=config)
         await scheduler.storage.migrate_and_sync(scheduler._schedule_groups(False))
         key = "list:12345"
 
@@ -215,6 +212,7 @@ class ListSchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(first.initialized_users.get(key), 0)
         self.assertEqual(second.new_tweet_count, 1)
+        self.assertEqual(second.sensitive_filtered, 0)
         self.assertEqual(sender.sent[-1][3], ["102"])
         self.assertIn("102", await scheduler.storage.get_seen_ids("lists1", key))
 

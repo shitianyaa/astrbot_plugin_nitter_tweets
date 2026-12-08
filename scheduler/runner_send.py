@@ -616,8 +616,6 @@ class SchedulerSendMixin:
                 await wait_before_platform_retry(user_interval, asyncio.sleep)
         return total_success
 
-    _send_ordinary_batches = _send_per_user_updates
-
     async def _send_replay_to_umo(
         self,
         umo: str,

@@ -24,7 +24,7 @@ python -m py_compile main.py scheduler/__init__.py scheduler/runner.py scheduler
 
 - 测试直接使用 `requirements-dev.txt` 中的真实 AstrBot SDK，不注入备用 SDK 桩。抓取、发送、存储等外部边界仍按用例模拟。
 - 同一行为优先保留在对应专题文件；按功能归并小文件，不按 PR 编号或单次修复另开文件。跨层测试只验证接线和组合行为，不重复完整输入矩阵。相同准备代码用参数化或 `subTest` 合并，保留必要边界。
-- 翻译显隐由 `test_tweet_layout.py` 覆盖，搜索去重由 `test_search_session_buffer.py` 覆盖，作者解析由 `test_search_display_username.py` 覆盖。
+- 翻译显隐由 `test_tweet_layout.py` 覆盖，手动命令（`/推文`、`/推图`、搜索）由 `test_manual_commands.py` 覆盖，搜索去重由 `test_search_session_buffer.py` 覆盖，作者解析由 `test_search_display_username.py` 覆盖。
 - 历史分页在 Quart 请求上下文中直接调用 `handle_history()`，再经 StorageAdapter 和 SQLite 验证四档条数及 150 条下的状态筛选分支；不覆盖路由注册或请求分发。各状态与重推最新结果语义由同文件的存储/序列化测试覆盖。
 - Dashboard 日志增量去重、切档和重启由 Node 行为测试覆盖；静态断言保留行为测试尚未覆盖的安全、接线和布局约束，不锁定纯展示文案或无行为意义的函数名。
 - 重试测试模拟等待并断言次数与延迟参数；并发、取消和仲裁测试需要真实任务交错时不全局替换 sleep。
@@ -35,14 +35,15 @@ python -m py_compile main.py scheduler/__init__.py scheduler/runner.py scheduler
 
 | 改动类型 | 最小检查 | 关注点 |
 | --- | --- | --- |
-| 调度、seen、私人号 OneBot 合并、QQ Official、Telegram flood | `python -m pytest -q tests/test_delivery_platforms.py tests/test_scheduler_delivery.py tests/test_qq_official_delivery.py` | 独立扫描基准、发送调用失败跳过、准备失败不推进基准、合并顺序、官方 Markdown/纯文本切换、媒体部分成功、限流重试 |
-| 发布版本与工具 | `python -m pytest -q tests/test_release_version.py tests/test_release_tools.py tests/test_workflow_contract.py` | 四处版本一致、首标题/日期/有效说明、tag/SHA、公开版本不可覆盖、草稿续跑与API失败、ZIP内容与包内导入、CI依赖和权限 |
+| 调度、seen、私人号 OneBot 合并、QQ Official、Telegram 链接预览与 flood | `python -m pytest -q tests/test_delivery_platforms.py tests/test_scheduler_delivery.py tests/test_qq_official_delivery.py` | 独立扫描基准、发送调用失败跳过、准备失败不推进基准、合并顺序、官方 Markdown/纯文本切换、链接预览禁用与限流重试 |
+| 仅媒体、纯媒体与 Lark 投递 | `python -m pytest -q tests/test_media_only_delivery.py` | `media_only` 三档部分成功语义、纯媒体不回退文本、Lark post 与媒体参数及空列表不虚成功 |
+| 发布版本、CI 与工具 | `python -m pytest -q tests/test_release_tools.py` | 四处版本一致、首标题/日期/有效说明、tag/SHA、公开版本不可覆盖、草稿续跑与API失败、ZIP内容与包内导入、CI依赖和权限 |
 | 结构化日志、双环与 HTML 页面分类 | `python -m pytest -q tests/test_observability.py tests/test_log_buffer.py tests/test_web_logs_api.py tests/test_html_quiet_log.py tests/test_html_gate_detection.py` | 脱敏字段、摘要统计、主环/DEBUG 独立容量与读取、HTML 过程分流、时间线/空页/登录维护/异常页分类 |
 | WebUI 历史分页与状态筛选 | `python -m pytest -q tests/test_web_history_api.py` | 在 Quart 请求上下文中直接调用 `handle_history()` → StorageAdapter → SQLite，验证五组分页场景；不覆盖路由注册或请求分发。保留四档条数、带状态筛选的分页、双目标合并、总页数、下一页探测与末页完整性，以及独立的各状态筛选和最新投递语义测试 |
-| Dashboard 历史表格与主题 | `python -m pytest -q tests/test_dashboard_history.py` | 需要 Node；来源中文、状态标签、表头、跨页序号、空列表、宿主主题同步与首帧主题。浏览器另检查浅暗配色、表内吸顶、分页/选择/详情和响应式列对齐 |
-| Dashboard 日志档位与轮询 | `python -m pytest -q tests/test_dashboard_log_polling.py tests/test_dashboard_contracts.py` | 需要 Node；快速切档、迟到响应/错误/收尾、重启重拉、去重与暂停恢复，以及乱序游标、旧服务端和安全接线约束 |
+| Dashboard 历史、内容模式与主题 | `python -m pytest -q tests/test_dashboard_history.py` | 需要 Node；来源中文、状态标签、表头、跨页序号、空列表、宿主主题同步、首帧主题、实例脱敏、近期推送独立快照与内容草稿。浏览器另检查浅暗配色、表内吸顶、分页/选择/详情和响应式列对齐 |
+| Dashboard 日志档位与跨文件契约 | `python -m pytest -q tests/test_dashboard_log_polling.py tests/test_dashboard_contracts.py` | 需要 Node；快速切档、迟到响应/错误/收尾、重启重拉、乱序游标、沙箱隔离与总览跳转映射 |
 | 推文版式与订阅显示 | `python -m pytest -q tests/test_tweet_layout.py tests/test_search_display_username.py tests/test_subscription_display.py` | 来源链接清理、正文布局与翻译显隐、搜索作者、分组/实例显示 |
-| 推送进度重置命令 | `python -m pytest -q tests/test_maintenance_commands.py tests/test_scheduler_delivery.py` | 无确认参数、默认全部/指定组、未知分组不清理、推送历史和订阅保留、下次检查重新记录当前推文而不发送 |
+| 维护命令（进度清理/缓存/暂停恢复） | `python -m pytest -q tests/test_maintenance_commands.py tests/test_scheduler_delivery.py` | 无确认参数、默认全部/指定组、未知分组不清理、推送历史和订阅保留、媒体缓存清理与暂停恢复反馈 |
 | 静态推文帮助图 | `python -m pytest -q tests/test_tweet_help.py` | 全部入口与真实注册一致、必填/可选参数、尖括号转义、字体/图标内联及随包 PNG；修改文案后另运行 `scripts/render_tweet_help.py` 并查看实际图片，见 `docs/dev/setup.md` |
 | 媒体传输编码 | `python -m pytest -q tests/test_media_transport.py` | 梯度组成、base64 上限、URL 主机白名单、传输降级先于内容降级、`uncertain` 不推进、编码记忆、非 OneBot 恒 `path` |
 | OneBot 普通直发图文 | `python -m pytest -q tests/test_onebot_direct_images.py` | Event/UMO 图文同消息、多图编码、视频独立发送、传输重试与拆分降级、可能已送达保护、拒收兜底及仅媒体行为 |
@@ -51,7 +52,7 @@ python -m py_compile main.py scheduler/__init__.py scheduler/runner.py scheduler
 | 媒体缓存文件名 | `python -m pytest -q tests/test_media_utilities.py` | 百分号编码尾巴、query `format` 脏值、无扩展名回落 |
 | 合并 RSS 管道、分账号水位与补查 | `python -m pytest -q tests/test_merged_rss.py tests/test_scheduler_delivery.py` | 批次字符分批、三页预算、部分结果补查、转推不会误命中水位、补查未完整时保留旧水位 |
 | Twitter List RSS 优先与增量游标 | `python -m pytest -q tests/test_list_rss.py tests/test_list_support.py` | List RSS 优先拉取、Min-Id 增量游标、Redis 缓存、失败自动回退 HTML 翻页 |
-| 搜索排序与热门流 | `python -m pytest -q tests/test_html_search_rotate.py tests/test_html_backend_query.py tests/test_backend_mode_switch.py tests/test_search_session_buffer.py` | latest 时间序、top 热门度排序、Tag 后台强制时间序、手动 session 缓存隔离 |
+| 搜索排序与热门流 | `python -m pytest -q tests/test_html_search_rotate.py tests/test_html_backend_query.py tests/test_backend_mode_switch.py tests/test_manual_commands.py tests/test_search_session_buffer.py` | latest 时间序、top 热门度排序、Tag 后台强制时间序、手动命令路由与 session 缓存隔离 |
 | 配置契约、类型解析与订阅导入 | `python -m pytest -q tests/test_config_contracts.py` | schema、迁移、空分组与旧混合订阅保留、标签查询可逆存储 |
 | HTTP 抓取代理 | `python -m pytest -q tests/test_http_proxy.py` | 四档路由、HTTP 重定向与 CONNECT、代理拒绝连接、`NO_PROXY` 和错误配置 |
 | WebUI 分组回写契约 | `python -m pytest -q tests/test_webui_group_push_targets.py` | 提交的 `push_targets` / `watch_users` 列表保留无效条目，列表内移除的条目删除；部分更新缺省字段保留原值，批量导入/移除保留隔离条目。真实 `NitterWebAPI` 保存三类分组后返回与查询接口一致的完整对象且不误报序列化警告；配置保存失败恢复原配置并跳过同步，数据库同步失败保留已保存配置并返回单独提示 |

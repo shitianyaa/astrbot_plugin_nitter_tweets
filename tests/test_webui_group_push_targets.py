@@ -58,13 +58,7 @@ class _FakeConfig(dict):
 def _make_editor(config: _FakeConfig) -> WebUIGroupEditor:
     plugin = MagicMock()
     plugin.config = config
-    plugin.scheduler = MagicMock()
-    plugin.scheduler.config_reader.config_list = lambda raw: (
-        list(raw) if isinstance(raw, list) else ([] if raw in (None, "") else [raw])
-    )
-    plugin.scheduler.config_reader.parse_daily_times = lambda values: [
-        (int(v.split(":")[0]), int(v.split(":")[1])) for v in values
-    ]
+    plugin.scheduler.config_reader = SchedulerConfigReader(config, context=None)
     return WebUIGroupEditor(plugin)
 
 
@@ -73,6 +67,33 @@ def _group_raw(config: _FakeConfig) -> dict:
     # 用 config_get 读取与生产一致的解析顺序
     groups = config_get(config, "tweet_groups")
     return groups[0]
+
+
+@pytest.mark.parametrize("group_type", ["blogger", "tag", "list"])
+def test_sensitive_filter_create_update_and_partial_save(group_type):
+    is_blogger = group_type == "blogger"
+    config = _FakeConfig({"tweet_groups": []})
+    editor = _make_editor(config)
+    created = editor.create_group({"name": "sensitive", "group_type": group_type})
+    assert created["success"] is True
+    gid = created["group_id"]
+    assert _group_raw(config)["filter_sensitive_enabled"] is False
+    for payload, expected in (
+        ({"filter_sensitive_enabled": True}, is_blogger),
+        ({"name": "renamed"}, is_blogger),
+        ({"filter_sensitive_enabled": False}, False),
+    ):
+        assert editor.update_group({"group_id": gid, **payload})["success"] is True
+        assert _group_raw(config)["filter_sensitive_enabled"] is expected
+        group = SchedulerConfigReader(config, None).schedule_groups()[0]
+        api = NitterWebAPI(editor.plugin)
+        for backend in ("mix", "fx", "nitter"):
+            editor.plugin.scheduler.fetch_backend = backend
+            serialized = api._serialize_group(group)
+            assert serialized["filter_sensitive_enabled"] is expected
+            assert serialized["filter_sensitive_available"] is (
+                is_blogger and backend != "nitter"
+            )
 
 
 def test_update_group_preserves_invalid_targets_verbatim():
@@ -235,6 +256,7 @@ def test_update_group_partial_payload_preserves_untouched_fields():
     assert raw["name"] == "列表组"
     assert raw["watch_lists"] == ["12345", "not-a-list"]
     assert raw["push_targets"] == ["aiocqhttp:GroupMessage:1"]
+    assert {"interval_check_enabled", "filter_plain_text_enabled"}.isdisjoint(raw)
 
 
 def _partial_update_editor(groups: list[dict]) -> tuple[WebUIGroupEditor, _FakeConfig]:
@@ -370,6 +392,7 @@ def _make_group_api(group_type: str = "blogger"):
     plugin = SimpleNamespace(
         config=config,
         scheduler=SimpleNamespace(
+            fetch_backend="mix",
             config_reader=SchedulerConfigReader(config, context=None),
             storage=storage,
             _check_lock=asyncio.Lock(),
@@ -386,6 +409,7 @@ async def test_update_group_response_carries_serialized_group_without_warning(
 ):
     """真实 API 保存后返回查询接口的完整分组，不给编辑器补序列化桩。"""
     api, config, storage = _make_group_api(group_type)
+    del _group_raw(config)["group_type"]
     with (
         patch.object(config, "save_config", wraps=config.save_config) as save,
         patch("plugin_api.groups.logger.warning") as warning,
@@ -395,6 +419,7 @@ async def test_update_group_response_carries_serialized_group_without_warning(
     assert result["success"] is True
     assert result["group"] == (await api.build_groups())["groups"][0]
     assert result["group"]["group_id"] == "g"
+    assert result["group"]["group_type"] == group_type
     assert result["group"]["enabled"] is False
     assert "attention_items" in result["group"]
     assert _group_raw(config)["enabled"] is False
@@ -527,41 +552,37 @@ async def test_group_write_reports_busy_without_mutation_and_can_retry(
     storage.migrate_and_sync.assert_awaited_once()
 
 
-def test_update_group_saves_url_and_translation_flags():
-    """Saving omit_status_url / hide_original via WebUI must not crash."""
+@pytest.mark.asyncio
+async def test_update_group_preserves_and_parses_boolean_flags():
+    api, config, _ = _make_group_api()
+    flags = {
+        "interval_check_enabled": "disabled",
+        "filter_reposts_enabled": "关",
+        "filter_sensitive_enabled": "disabled",
+        "filter_plain_text_enabled": "disable",
+        "omit_status_url": "关",
+        "hide_original_when_translated": "disabled",
+    }
+    _group_raw(config).update(flags)
 
-    editor, config = _partial_update_editor(
-        [
-            {
-                "name": "默认分组",
-                "group_id": "default",
-                "enabled": True,
-                "group_type": "blogger",
-                "watch_users": ["nasa"],
-                "watch_queries": [],
-                "push_targets": ["aiocqhttp:GroupMessage:1"],
-                "interval_check_enabled": True,
-                "daily_check_times": [],
-                "filter_plain_text_enabled": False,
-                "media_only_enabled": False,
-                "omit_status_url": True,
-                "hide_original_when_translated": False,
-            }
-        ]
-    )
+    toggled = await api.update_group({"group_id": "g", "enabled": False})
+    assert toggled["success"] is True
+    assert {key: _group_raw(config)[key] for key in flags} == flags
+    assert all(toggled["group"][key] is False for key in flags)
 
-    result = editor.update_group(
+    edited = await api.update_group({"group_id": "g", **flags})
+    assert edited["success"] is True
+    assert all(_group_raw(config)[key] is False for key in flags)
+
+    edited = await api.update_group(
         {
-            "group_id": "default",
-            "name": "默认分组",
+            "group_id": "g",
             "omit_status_url": False,
             "hide_original_when_translated": True,
         }
     )
-    assert result.get("success") is True, result
-    groups = config_get(config, "tweet_groups", [])
-    assert groups, config
-    saved = groups[0]
+    assert edited["success"] is True
+    saved = _group_raw(config)
     assert saved["omit_status_url"] is False
     assert saved["hide_original_when_translated"] is True
 
@@ -638,6 +659,11 @@ def test_webui_delete_by_alias_returns_stable_group_id():
             }
         ]
     )
+
+    refused = editor.delete_group(
+        {"group_id": "old_alias", "force": "disabled", "confirm": "DELETE"}
+    )
+    assert refused["success"] is False
 
     result = editor.delete_group(
         {"group_id": "old_alias", "force": True, "confirm": "DELETE"}
