@@ -179,10 +179,13 @@ class WebUIGroupEditor:
                 raw_group.get("filter_reposts_enabled", True),
             )
         )
-        raw_group["filter_sensitive_enabled"] = self._bool(
-            data.get(
-                "filter_sensitive_enabled",
-                raw_group.get("filter_sensitive_enabled", False),
+        raw_group["filter_sensitive_enabled"] = (
+            existing_type == "blogger"
+            and self._bool(
+                data.get(
+                    "filter_sensitive_enabled",
+                    raw_group.get("filter_sensitive_enabled", False),
+                )
             )
         )
         raw_group["filter_plain_text_enabled"] = self._bool(

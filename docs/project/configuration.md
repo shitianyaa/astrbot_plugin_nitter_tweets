@@ -66,7 +66,7 @@ Dashboard 实例能力诊断一次检查统一 `instances` 的用户 RSS、用�
 - `interval_check_enabled`: 是否参与全局间隔检查。
 - `daily_check_times`: 每日检查时间。
 - `filter_reposts_enabled`: 分组转推过滤，默认 `true`，独立生效。
-- `filter_sensitive_enabled`（默认 `false`）：博主分组在翻译、媒体准备和推送额度选择前跳过标记为 `possibly_sensitive: true` 的推文。FxTwitter 提供此标记。仅 Nitter 或混合模式回退到 Nitter 时，新推文缺少标记，正常推送。标签和 List 分组的配置界面省略此项。
+- `filter_sensitive_enabled`（默认 `false`）：仅在博主分组生效。开启后，在翻译、媒体准备和推送额度选择前跳过标记为 `possibly_sensitive: true` 的推文。FxTwitter 提供此标记。仅 Nitter 或混合模式回退到 Nitter 时，新推文缺少标记，正常推送。标签和 List 分组会忽略此字段。
 - `filter_plain_text_enabled`: 是否过滤无作者媒体的纯文本推文。博主 RSS 在转发过滤也开启时改走 `/{user}/media/rss` 相册专线（含合并流），转发过滤关闭时保持主页 RSS 由本地过滤以保留转推；Tag 搜索追加 `filter:media` 服务端过滤并辅以本地兜底；List RSS 仅做本地过滤。手动命令不受影响。
 - `omit_status_url`: 该分组定时发送时是否省略插件附加的原帖入口，默认 `true`。关闭后，完整推文在 Telegram 和 QQ Official 的 Markdown 版式中于发布时间后显示「查看原帖」或「查看本帖」，缺少时间时放在账号行末尾。纯文本版式在正文和引用之后附上 URL。正文、译文和引用中的链接照常显示。Telegram 发送时关闭网页预览。
 - `hide_original_when_translated`: 独立控制订阅推送与历史重推有译文时是否隐藏原文；Dashboard 显示为正向开关「有译文时显示原文」。

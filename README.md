@@ -219,7 +219,7 @@ List 通过配置文件或 WebUI 添加 ID，暂无导入命令。
 | `push.target_blocked_users` | 按完整 UMO 保存作者黑名单；命令和 Dashboard 维护，跨分组共享 |
 | `tweet_groups` | 订阅与推送分组 |
 | `filter_manual_and_preview_sensitive_enabled` | 「抓取与查询」中的全局开关，默认开启。自动解析链接、`/推文`、`/推图`、`/推文搜索` 和 `/推文搜图` 跳过明确标记为敏感的推文。 |
-| `filter_sensitive_enabled`（`tweet_groups` 分组字段） | 仅博主分组显示，默认关闭。跳过 FxTwitter 明确标记为敏感的推文。仅 Nitter 或混合模式回退到 Nitter 时，新推文缺少标记，正常推送。 |
+| `filter_sensitive_enabled`（`tweet_groups` 分组字段） | 仅在博主分组生效，默认关闭。开启后跳过 FxTwitter 明确标记为敏感的推文。仅 Nitter 或混合模式回退到 Nitter 时，新推文缺少标记，正常推送。 |
 | `filter_reposts_enabled` | 手动 /推文、/推图 转推过滤（订阅推送由各分组独立设置；/镜像测试保留转推；/推文搜索过滤纯转推） |
 | `auto_parse_tweet_links_enabled` | 被动解析推文链接，默认关；开启后 OneBot 群聊默认带跨 Bot 仲裁（`link_preview_arbiter_enabled` 可关） |
 | `omit_status_url`（`tweet_groups` 分组字段） | 定时推送是否省略插件附加的原帖入口。正文和译文中的链接照常显示。 |

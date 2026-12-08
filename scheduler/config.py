@@ -457,9 +457,9 @@ class SchedulerConfigReader:
                 raw_group.get("filter_reposts_enabled", True),
                 True,
             ),
-            filter_sensitive_enabled=self.parse_bool(
-                raw_group.get("filter_sensitive_enabled", False),
-                False,
+            filter_sensitive_enabled=(
+                group_type == GROUP_TYPE_BLOGGER
+                and self.parse_bool(raw_group.get("filter_sensitive_enabled"), False)
             ),
         )
 
