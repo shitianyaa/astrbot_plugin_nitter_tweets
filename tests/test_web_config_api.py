@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -409,49 +409,49 @@ def test_web_probe_reports_query_length_before_backend_call():
 
 
 def test_web_probe_all_rss_instances_is_serial_and_keeps_partial_failures():
+    first = "https://rss-a.example"
+    second = "https://rss-b.example"
     nitter = SimpleNamespace(
-        instances=[
-            "https://rss-a.example",
-            "https://rss-b.example",
-            "https://rss-a.example",
-        ],
+        instances=[first, second, first],
         fetch_tweets_from_instance=AsyncMock(
             side_effect=[
-                ("https://rss-a.example", [_probe_tweet("1")]),
+                (first, [_probe_tweet("1")]),
                 RuntimeError("temporarily unavailable"),
             ]
         ),
         fetch_user_html=MagicMock(
             side_effect=[
-                ("https://rss-a.example", [_probe_tweet("1")]),
-                ("https://rss-b.example", [_probe_tweet("2")]),
+                (first, [_probe_tweet("1")]),
+                (second, [_probe_tweet("2")]),
             ]
         ),
-        search=MagicMock(
-            side_effect=[
-                ("https://rss-a.example", [_probe_tweet("1")]),
-                ("https://rss-b.example", [_probe_tweet("2")]),
-            ]
-        ),
+        search=MagicMock(),
     )
     plugin = SimpleNamespace(config={}, default_limit=5, nitter=nitter)
+    api = NitterWebAPI(plugin)
+    probe_instance = api._probe_instance_capabilities
+    events = []
 
-    result = asyncio.run(
-        NitterWebAPI(plugin).probe_mirror({"username": "nasa", "instance": ""})
-    )
+    async def track_probe(instance, **kwargs):
+        events.append(("start", instance))
+        await asyncio.sleep(0)
+        result = await probe_instance(instance, **kwargs)
+        events.append(("finish", instance))
+        return result
+
+    with patch.object(api, "_probe_instance_capabilities", side_effect=track_probe):
+        result = asyncio.run(api.probe_mirror({"username": "nasa", "instance": ""}))
 
     assert result["success"] is True
-    assert [item["instance"] for item in result["results"]] == [
-        "https://rss-a.example",
-        "https://rss-b.example",
-    ]
+    assert [item["instance"] for item in result["results"]] == [first, second]
     assert result["summary"] == {"total": 2, "succeeded": 1, "failed": 1}
     assert result["results"][0]["checks"]["rss_user"]["tweet_count"] == 1
     assert result["results"][1]["success"] is False
-    calls = plugin.nitter.fetch_tweets_from_instance.await_args_list
-    assert [call.args[0] for call in calls] == [
-        "https://rss-a.example",
-        "https://rss-b.example",
+    assert events == [
+        ("start", first),
+        ("finish", first),
+        ("start", second),
+        ("finish", second),
     ]
     plugin.nitter.search.assert_not_called()
     assert "search" not in result["results"][0]["checks"]
@@ -567,3 +567,4 @@ def test_web_probe_all_requires_configured_instances_but_single_url_stays_compat
     assert single["success"] is True
     assert len(single["results"]) == 1
     assert single["results"][0]["instance"] == "https://single.example"
+    assert single["results"][0]["success"] is True

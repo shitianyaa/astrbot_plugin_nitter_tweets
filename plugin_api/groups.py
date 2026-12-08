@@ -63,7 +63,9 @@ class WebUIGroupEditor:
             )
         except ValueError as exc:
             return {"success": False, "error": str(exc)}
-        group_type = self._group_type(data.get("group_type"))
+        group_type = self.scheduler.config_reader.parse_group_type(
+            data.get("group_type")
+        )
         template_key = (
             group_type if group_type in {"tag", "list"} else TWEET_GROUP_TEMPLATE_KEY
         )
@@ -138,9 +140,16 @@ class WebUIGroupEditor:
         except ValueError as exc:
             return {"success": False, "error": str(exc)}
 
-        existing_type = self._group_type(raw_group.get("group_type"))
+        parse_group_type = self.scheduler.config_reader.parse_group_type
+        existing_type = parse_group_type(
+            raw_group.get("group_type"),
+            raw_group.get("watch_users"),
+            raw_group.get("watch_queries"),
+            raw_group.get("watch_lists"),
+            raw_group.get(TWEET_GROUP_TEMPLATE_KEY_FIELD),
+        )
         if "group_type" in data:
-            requested_type = self._group_type(data.get("group_type"))
+            requested_type = parse_group_type(data["group_type"])
             if requested_type != existing_type:
                 return {
                     "success": False,
@@ -164,52 +173,26 @@ class WebUIGroupEditor:
                 return {"success": False, "error": "分组推送上限需要 0–200 的整数"}
             raw_group["max_tweets_per_check"] = limit
         raw_group["group_type"] = existing_type
-        raw_group["interval_check_enabled"] = self._bool(
-            data.get(
-                "interval_check_enabled",
-                raw_group.get("interval_check_enabled", True),
-            )
-        )
         if daily_check_times is not None:
             raw_group["daily_check_times"] = daily_check_times
         raw_group["push_targets"] = push_targets
-        raw_group["filter_reposts_enabled"] = self._bool(
-            data.get(
-                "filter_reposts_enabled",
-                raw_group.get("filter_reposts_enabled", True),
-            )
-        )
-        raw_group["filter_sensitive_enabled"] = (
-            existing_type == "blogger"
-            and self._bool(
-                data.get(
-                    "filter_sensitive_enabled",
-                    raw_group.get("filter_sensitive_enabled", False),
-                )
-            )
-        )
-        raw_group["filter_plain_text_enabled"] = self._bool(
-            data.get(
-                "filter_plain_text_enabled",
-                raw_group.get("filter_plain_text_enabled", False),
-            )
-        )
+        # 卡片启停只提交 enabled。省略的开关保留原值和调度端的缺省行为。
+        for key, default in (
+            ("interval_check_enabled", True),
+            ("filter_reposts_enabled", True),
+            ("filter_sensitive_enabled", False),
+            ("filter_plain_text_enabled", False),
+            ("omit_status_url", True),
+            ("hide_original_when_translated", False),
+        ):
+            if key in data:
+                raw_group[key] = parse_config_bool(data[key], default)
+        if existing_type != "blogger":
+            raw_group["filter_sensitive_enabled"] = False
         raw_group["media_only_enabled"] = resolve_media_only_mode(
             data.get(
                 "media_only_enabled",
                 raw_group.get("media_only_enabled", False),
-            )
-        )
-        raw_group["omit_status_url"] = self._bool(
-            data.get(
-                "omit_status_url",
-                raw_group.get("omit_status_url", True),
-            )
-        )
-        raw_group["hide_original_when_translated"] = self._bool(
-            data.get(
-                "hide_original_when_translated",
-                raw_group.get("hide_original_when_translated", False),
             )
         )
         # 只校验调用方真正提交的订阅源：键缺失 = 保留原值。存量配置里
@@ -265,7 +248,10 @@ class WebUIGroupEditor:
             return {"success": False, "error": "请选择分组"}
         if is_default_group(group_id):
             return {"success": False, "error": "默认分组不能在 WebUI 中删除"}
-        if not self._bool(data.get("force")) or self._text(data, "confirm") != "DELETE":
+        if (
+            not parse_config_bool(data.get("force"))
+            or self._text(data, "confirm") != "DELETE"
+        ):
             return {"success": False, "error": "删除分组需要二次确认"}
 
         previous_groups = self._raw_groups()
@@ -397,15 +383,6 @@ class WebUIGroupEditor:
             values.append(value)
         return values
 
-    @staticmethod
-    def _group_type(value: Any) -> str:
-        text = str(value or "").strip().lower()
-        if text in {"tag", "search", "query", "keyword"}:
-            return "tag"
-        if text in {"list", "lists"}:
-            return "list"
-        return "blogger"
-
     def _normalized_watch_queries(self, raw_values: Any) -> list[str]:
         info = self.scheduler.config_reader.parse_watch_queries(raw_values)
         if info.invalid_entries:
@@ -421,16 +398,6 @@ class WebUIGroupEditor:
         if info.duplicates:
             raise ValueError("List ID 重复：" + ", ".join(info.duplicates[:5]))
         return list(info.list_ids)
-
-    @staticmethod
-    def _bool(value: Any) -> bool:
-        if isinstance(value, str):
-            normalized = value.strip().lower()
-            if normalized in {"false", "0", "off", "no", "否", "关闭"}:
-                return False
-            if normalized in {"true", "1", "on", "yes", "是", "开启"}:
-                return True
-        return bool(value)
 
     def _group_identifier(self, raw_group: dict[str, Any], index: int) -> str:
         raw_group_id = str(raw_group.get("group_id") or "").strip()
