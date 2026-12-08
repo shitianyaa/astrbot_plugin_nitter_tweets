@@ -8,11 +8,6 @@ from __future__ import annotations
 from astrbot.api import logger
 
 try:
-    from astrbot.api.all import MessageChain
-except ImportError:
-    from astrbot.api.event import MessageChain
-
-try:
     from astrbot.api.message_components import Plain
 except ImportError:
     from astrbot.core.message.components import Plain
@@ -20,10 +15,11 @@ except ImportError:
 try:
     from ..rendering import TweetBatch
     from ..shared import TweetItem
-    from .default import DefaultDeliveryAdapter
+    from .default import DefaultDeliveryAdapter, build_message_chain
     from .outcomes import MergedSendOutcome, SendOutcome
 except ImportError:
     from delivery import DefaultDeliveryAdapter, MergedSendOutcome, SendOutcome
+    from delivery.default import build_message_chain
     from rendering import TweetBatch
     from shared import TweetItem
 
@@ -170,7 +166,7 @@ class SenderDirectMixin:
         attempt = await self._send_context_message(
             context,
             umo,
-            MessageChain(
+            build_message_chain(
                 self.renderer.build_merged_direct_components(
                     batches,
                     start_index=tweet_start_index,
@@ -180,7 +176,8 @@ class SenderDirectMixin:
                     omit_status_url=omit_status_url,
                     hide_original_when_translated=hide_original_when_translated,
                     link_style=link_style,
-                )
+                ),
+                link_style=link_style,
             ),
             "direct merged tweets",
         )
@@ -210,7 +207,7 @@ class SenderDirectMixin:
             retry_attempt = await self._send_context_message(
                 context,
                 umo,
-                MessageChain(
+                build_message_chain(
                     self.renderer.build_merged_direct_components(
                         batches,
                         start_index=tweet_start_index,
@@ -221,7 +218,8 @@ class SenderDirectMixin:
                         omit_status_url=omit_status_url,
                         hide_original_when_translated=hide_original_when_translated,
                         link_style=link_style,
-                    )
+                    ),
+                    link_style=link_style,
                 ),
                 "direct merged tweets without videos",
             )
@@ -254,7 +252,7 @@ class SenderDirectMixin:
         fallback = await self._send_context_message(
             context,
             umo,
-            MessageChain(
+            build_message_chain(
                 [
                     Plain(
                         self.renderer.format_merged_plain(
@@ -268,7 +266,8 @@ class SenderDirectMixin:
                             link_style=link_style,
                         )
                     )
-                ]
+                ],
+                link_style=link_style,
             ),
             "direct merged fallback",
         )

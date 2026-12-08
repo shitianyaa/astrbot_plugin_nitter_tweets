@@ -24,9 +24,11 @@ except ImportError:
 try:
     from ..rendering import TweetBatch
     from ..shared.observability import sanitize_sensitive_text
+    from .default import build_message_chain
     from .outcomes import MergedSendOutcome, SendAttempt, send_chunk_with_receipts
 except ImportError:
     from delivery import MergedSendOutcome, SendAttempt
+    from delivery.default import build_message_chain
     from delivery.outcomes import send_chunk_with_receipts
     from rendering import TweetBatch
     from shared.observability import sanitize_sensitive_text
@@ -603,7 +605,7 @@ class SenderMergedForwardMixin:
             )
 
         remaining_ids = self._status_ids_from_batches(remaining_batches)
-        fallback_chain = MessageChain(
+        fallback_chain = build_message_chain(
             [
                 Plain(
                     self.renderer.format_merged_plain(
@@ -617,7 +619,8 @@ class SenderMergedForwardMixin:
                         link_style=link_style,
                     )
                 )
-            ]
+            ],
+            link_style=link_style,
         )
 
         async def send_fallback():
