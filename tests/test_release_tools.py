@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import subprocess
 import time
 import zipfile
@@ -9,6 +10,7 @@ from datetime import date
 from pathlib import Path
 
 import pytest
+import yaml
 
 from scripts.check import runtime_contracts
 from scripts import reuse_pr_gate
@@ -211,8 +213,9 @@ def test_empty_notes_rejected(tmp_path):
         release_info(root)
 
 
-def test_package_is_deterministic_and_excludes_untracked_cache(tmp_path):
-    first = build_archive(ROOT, tmp_path / "first")
+def test_package_is_deterministic_and_excludes_untracked_cache(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    first = build_archive(ROOT, Path("first"))
     second = build_archive(ROOT, tmp_path / "second")
     assert first.read_bytes() == second.read_bytes()
     with zipfile.ZipFile(first) as archive:
@@ -223,7 +226,7 @@ def test_package_is_deterministic_and_excludes_untracked_cache(tmp_path):
             "__pycache__" in name or "/tests/" in name or name.endswith(".pyc")
             for name in names
         )
-    package_smoke(first, tmp_path / "first")
+    package_smoke(first, first.parent)
 
 
 def test_packaged_tree_uses_ref_not_dirty_working_bytes(tmp_path):
@@ -616,3 +619,111 @@ def test_pytest_config_makes_repository_importable_without_python_m():
     """Contributors often run bare `pytest`; scripts/ and top-level modules must resolve."""
     config = (ROOT / "pytest.ini").read_text(encoding="utf-8")
     assert "pythonpath = ." in config
+
+
+def _match_text(path: str, pattern: str) -> str:
+    text = (ROOT / path).read_text(encoding="utf-8")
+    match = re.search(pattern, text, re.MULTILINE)
+    assert match is not None, f"pattern not found in {path}"
+    return match.group(1)
+
+
+def test_release_version_is_consistent():
+    assert release_info(ROOT).version == _match_text(
+        "metadata.yaml", r"^version:\s*([^\s]+)\s*$"
+    )
+
+
+def test_qq_official_requires_supported_astrbot_version():
+    minimum = _match_text(
+        "metadata.yaml",
+        r'^astrbot_version:\s*["\']?>=([0-9]+\.[0-9]+\.[0-9]+)',
+    )
+    assert tuple(int(part) for part in minimum.split(".")) >= (4, 26, 0)
+
+
+def test_metadata_lists_only_canonical_platform_names():
+    text = (ROOT / "metadata.yaml").read_text(encoding="utf-8")
+    section = text.split("support_platforms:", 1)[1].split("keywords:", 1)[0]
+    platforms = re.findall(r"^  - ([a-z0-9_]+)\s*$", section, re.MULTILINE)
+    assert platforms == ["aiocqhttp", "qq_official", "telegram", "lark", "weixin_oc"]
+
+
+def test_readme_title_matches_metadata_display_name():
+    metadata = (ROOT / "metadata.yaml").read_text(encoding="utf-8")
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    match = re.search(r"^display_name:\s*(.+)$", metadata, re.MULTILINE)
+    assert match is not None
+    assert readme.startswith(f"# {match.group(1).strip()}\n")
+
+
+def test_readme_includes_qq_official_screenshot():
+    asset = ROOT / "docs" / "assets" / "readme" / "qq-official-markdown.png"
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert asset.is_file()
+    assert "./docs/assets/readme/qq-official-markdown.png" in readme
+
+
+def test_release_workflow_is_fail_closed_and_pr_safe():
+    text = (ROOT / ".github/workflows/release-from-changelog.yml").read_text(
+        encoding="utf-8"
+    )
+    workflow = yaml.safe_load(text)
+    # PyYAML's YAML 1.1 loader treats the unquoted GitHub key `on` as True.
+    events = workflow.get("on", workflow.get(True))
+    assert events["pull_request"]["branches"] == ["main"]
+    assert events["push"]["branches"] == ["main"]
+    assert "pull_request_target" not in events
+    dispatch = events["workflow_dispatch"]
+    assert dispatch["inputs"]["publish"]["default"] is False
+    assert dispatch["inputs"]["publish"]["type"] == "boolean"
+    assert workflow["permissions"] == {"contents": "read"}
+    check = workflow["jobs"]["check"]
+    release = workflow["jobs"]["release"]
+    assert check["permissions"] == {
+        "actions": "read",
+        "contents": "read",
+        "pull-requests": "read",
+    }
+    assert release["needs"] == "check"
+    assert "refs/heads/main" in release["if"]
+    assert "should_release" in release["if"]
+    assert release["permissions"] == {"contents": "write"}
+    gate = next(
+        step for step in check["steps"] if "scripts/check.py" in step.get("run", "")
+    )
+    assert gate["if"] == "steps.reuse.outputs.reused != 'true'"
+    (reuse,) = [step for step in check["steps"] if "GH_TOKEN" in step.get("env", {})]
+    assert reuse["id"] == "reuse"
+    assert reuse["if"] == "github.event_name == 'push'"
+    assert reuse["env"]["GH_TOKEN"] == "${{ github.token }}"
+    assert reuse["env"]["BEFORE_SHA"] == "${{ github.event.before }}"
+    record = next(
+        step
+        for step in check["steps"]
+        if step.get("uses", "").startswith("actions/upload-artifact@")
+    )
+    assert record["if"] == "github.event_name == 'pull_request'"
+    assert any(
+        "scripts/release.py publish" in step.get("run", "") for step in release["steps"]
+    )
+    assert "--clobber" not in text and "tag_prefix" not in text
+    for job in (check, release):
+        checkout = next(
+            step
+            for step in job["steps"]
+            if step.get("uses", "").startswith("actions/checkout@")
+        )
+        assert checkout["with"]["persist-credentials"] is False
+        assert job["timeout-minutes"] <= 30
+
+
+def test_manual_dispatch_does_not_publish_by_default():
+    text = (ROOT / ".github/workflows/release-from-changelog.yml").read_text(
+        encoding="utf-8"
+    )
+    candidate = text.split("id: candidate", 1)[1].split(
+        "name: Publish verified commit", 1
+    )[0]
+    assert "PUBLISH_INPUT: ${{ inputs.publish }}" in candidate
+    assert 'if [ "$PUBLISH_INPUT" = true ]' in candidate

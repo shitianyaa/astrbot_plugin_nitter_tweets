@@ -2,21 +2,13 @@
 
 from __future__ import annotations
 
-import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-# Reuse AstrBot stubs and delivery fakes from the blogger scheduler suite.
-_TESTS_DIR = Path(__file__).resolve().parent
-_ROOT = _TESTS_DIR.parent
-if str(_ROOT) not in sys.path:
-    sys.path.insert(0, str(_ROOT))
-if str(_TESTS_DIR) not in sys.path:
-    sys.path.insert(0, str(_TESTS_DIR))
-
-import test_scheduler_delivery as base  # noqa: E402
+import tests.scheduler_test_helpers as base
+from scheduler import NitterTweetScheduler
 
 from media_support.html_backend import (  # noqa: E402
     normalize_watch_query,
@@ -158,7 +150,7 @@ class TagSchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
     def _create_scheduler(self, config, *, html_backend, sender=None, media=None):
         nitter = base._Nitter()
         nitter.search = html_backend.search
-        scheduler = base.NitterTweetScheduler(
+        scheduler = NitterTweetScheduler(
             base._Owner(),
             context=None,
             config=config,
@@ -210,6 +202,10 @@ class TagSchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
     async def test_tag_second_scan_pushes_new_and_writes_seen(self):
         query = "#foo"
         key = self._account_key(query)
+        config = self._tag_config(query)
+        config["tweet_groups"][0]["filter_sensitive_enabled"] = True
+        marked = self._make_tweet("101")
+        marked.possibly_sensitive = True
         html = _HtmlBackend(
             {
                 query: [
@@ -219,14 +215,14 @@ class TagSchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
                     ),
                     (
                         "https://search.test",
-                        [self._make_tweet("101"), self._make_tweet("100")],
+                        [marked, self._make_tweet("100")],
                     ),
                 ]
             }
         )
         sender = base._Sender()
         scheduler = self._create_scheduler(
-            self._tag_config(query),
+            config,
             html_backend=html,
             sender=sender,
         )
@@ -239,6 +235,7 @@ class TagSchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(first.new_tweet_count, 0)
         self.assertEqual(second.new_tweet_count, 1)
+        self.assertEqual(second.sensitive_filtered, 0)
         self.assertEqual(len(sender.sent), 1)
         self.assertEqual(sender.sent[0][1], key)
         self.assertEqual(sender.sent[0][3], ["101"])

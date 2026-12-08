@@ -23,6 +23,7 @@ def test_pbs_image_uses_x_com_referer():
     headers = _service()._media_request_headers(
         "https://pbs.twimg.com/media/ABC.jpg?name=orig"
     )
+    assert headers["User-Agent"] == BUILTIN_USER_AGENT
     assert headers["Referer"] == "https://x.com/"
 
 

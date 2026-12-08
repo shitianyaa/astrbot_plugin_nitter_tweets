@@ -324,6 +324,31 @@ async def test_web_cache_clear_shares_worker_after_cancelled_waiter(tmp_path):
     assert not file.exists()
 
 
+def test_cache_stats_counts_files_and_skips_staged(tmp_path):
+    cache = _Cache(tmp_path)
+    (cache.cache_dir / "a.jpg").write_bytes(b"x" * 100)
+    (cache.cache_dir / "b.mp4").write_bytes(b"x" * 200)
+    (cache.cache_dir / "c.txt").write_bytes(b"x" * 50)
+    staged = cache.cache_dir / "staged"
+    staged.mkdir()
+    (staged / "keep.bin").write_bytes(b"x" * 999)
+    (cache.legacy_cache_dir / "d.png").write_bytes(b"x" * 30)
+
+    stats = cache.cache_stats()
+
+    assert stats.files == 4, stats
+    assert stats.images == 2, stats  # a.jpg + legacy d.png
+    assert stats.videos == 1, stats
+    assert stats.other == 1, stats
+    assert stats.bytes == 100 + 200 + 50 + 30, stats
+
+
+def test_cache_stats_empty_dirs_report_zero(tmp_path):
+    stats = _Cache(tmp_path).cache_stats()
+    assert stats.files == 0
+    assert stats.bytes == 0
+
+
 def test_cache_stats_and_cleanup_continue_past_inaccessible_subtree(
     tmp_path, monkeypatch
 ):

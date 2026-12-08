@@ -6,7 +6,7 @@ from unittest.mock import MagicMock, call
 import pytest
 
 from media_support.html_backend.pool import HtmlNitterPool, PoolConfig
-from media_support.html_backend.rate_limit import RateLimiter
+from media_support.html_backend.rate_limit import RateLimitConfig, RateLimiter
 
 
 @pytest.mark.parametrize("operation", ["search", "fetch_user"])
@@ -120,3 +120,17 @@ def test_rate_limiter_concurrent_punish_reward_and_cooling():
         thread.join(timeout=5)
     assert all(not thread.is_alive() for thread in threads)
     assert errors == []
+
+
+def test_rate_limiter_punish_doubles_until_cap():
+    limiter = RateLimiter(
+        RateLimitConfig(cooldown_base=30.0, cooldown_cap=300.0, global_min_interval=0)
+    )
+    assert limiter.punish("h.example") == 30.0
+    assert limiter.punish("h.example") == 60.0
+    assert limiter.punish("h.example") == 120.0
+    assert limiter.punish("h.example") == 240.0
+    assert limiter.punish("h.example") == 300.0
+    assert limiter.is_cooling("h.example")
+    limiter.reward("h.example")
+    assert limiter._cooldown_strikes["h.example"] == 0

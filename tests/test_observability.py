@@ -424,3 +424,31 @@ def test_no_watch_queries_has_chinese_label():
     msg = result.format_message()
     assert "no_watch_queries" not in msg
     assert "检查跳过: 未配置 watch_queries" in msg.splitlines()
+
+
+def test_scheduler_log_fxtwitter_instance_and_fallback_trace():
+    """Verify FxTwitter instance and fallback trace in structured scheduler logs."""
+    res_fx = ScheduledCheckResult(
+        reason="interval:20m",
+        group_id="g1",
+        group_name="测试组",
+        group_type="blogger",
+        users=["alice"],
+        source_attempts={"alice": ["FxTwitter=成功"]},
+    )
+    log_fx = res_fx.format_structured_task_log()
+    assert "生效实例: FxTwitter" in log_fx
+    assert "轮换轨迹" not in log_fx
+
+    res_fallback = ScheduledCheckResult(
+        reason="interval:20m",
+        group_id="g1",
+        group_name="测试组",
+        group_type="blogger",
+        users=["bob"],
+        source_attempts={"bob": ["FxTwitter=失败", "Nitter=成功"]},
+    )
+    log_fallback = res_fallback.format_structured_task_log()
+    assert "生效实例: Nitter" in log_fallback
+    assert "轮换轨迹" in log_fallback
+    assert "FxTwitter[失败] ➔ Nitter[成功]" in log_fallback

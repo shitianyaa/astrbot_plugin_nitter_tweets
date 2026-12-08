@@ -5,11 +5,14 @@ from __future__ import annotations
 import asyncio
 import json
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from media_support.html_backend.query import MAX_QUERY_LENGTH
+from plugin_api.api import NitterWebAPI
 from plugin_api.api_config import WebAPIConfigMixin
+from shared.utils import TweetItem
 
 
 class _FakeConfig(dict):
@@ -378,3 +381,189 @@ def test_list_providers_handles_list_and_dict_shapes():
     host2.plugin = SimpleNamespace(context=dict_shape)
     result2 = asyncio.run(host2.list_providers())
     assert [p["id"] for p in result2["providers"]] == ["dk"]
+
+
+def _probe_tweet(status_id: str = "1") -> TweetItem:
+    return TweetItem(
+        text=f"tweet {status_id}",
+        link=f"https://x.com/nasa/status/{status_id}",
+        published="",
+    )
+
+
+def test_web_probe_reports_query_length_before_backend_call():
+    plugin = MagicMock()
+    plugin.config = {}
+    result = asyncio.run(
+        NitterWebAPI(plugin).probe_mirror(
+            {
+                "instance": "https://mirror.example",
+                "mode": "search",
+                "query": "x" * (MAX_QUERY_LENGTH + 1),
+            }
+        )
+    )
+    assert result["success"] is False
+    assert str(MAX_QUERY_LENGTH) in result["error"]
+    plugin.nitter.search.assert_not_called()
+
+
+def test_web_probe_all_rss_instances_is_serial_and_keeps_partial_failures():
+    nitter = SimpleNamespace(
+        instances=[
+            "https://rss-a.example",
+            "https://rss-b.example",
+            "https://rss-a.example",
+        ],
+        fetch_tweets_from_instance=AsyncMock(
+            side_effect=[
+                ("https://rss-a.example", [_probe_tweet("1")]),
+                RuntimeError("temporarily unavailable"),
+            ]
+        ),
+        fetch_user_html=MagicMock(
+            side_effect=[
+                ("https://rss-a.example", [_probe_tweet("1")]),
+                ("https://rss-b.example", [_probe_tweet("2")]),
+            ]
+        ),
+        search=MagicMock(
+            side_effect=[
+                ("https://rss-a.example", [_probe_tweet("1")]),
+                ("https://rss-b.example", [_probe_tweet("2")]),
+            ]
+        ),
+    )
+    plugin = SimpleNamespace(config={}, default_limit=5, nitter=nitter)
+
+    result = asyncio.run(
+        NitterWebAPI(plugin).probe_mirror({"username": "nasa", "instance": ""})
+    )
+
+    assert result["success"] is True
+    assert [item["instance"] for item in result["results"]] == [
+        "https://rss-a.example",
+        "https://rss-b.example",
+    ]
+    assert result["summary"] == {"total": 2, "succeeded": 1, "failed": 1}
+    assert result["results"][0]["checks"]["rss_user"]["tweet_count"] == 1
+    assert result["results"][1]["success"] is False
+    calls = plugin.nitter.fetch_tweets_from_instance.await_args_list
+    assert [call.args[0] for call in calls] == [
+        "https://rss-a.example",
+        "https://rss-b.example",
+    ]
+    plugin.nitter.search.assert_not_called()
+    assert "search" not in result["results"][0]["checks"]
+
+
+def test_web_probe_all_instances_returns_all_failed_rows():
+    nitter = SimpleNamespace(
+        instances=["https://search-a.example"],
+        fetch_tweets_from_instance=AsyncMock(side_effect=RuntimeError("rss")),
+        fetch_user_html=MagicMock(side_effect=RuntimeError("html")),
+        search=MagicMock(side_effect=RuntimeError("429")),
+    )
+    plugin = SimpleNamespace(config={}, default_limit=5, nitter=nitter)
+
+    result = asyncio.run(
+        NitterWebAPI(plugin).probe_mirror({"query": "#AI", "instance": ""})
+    )
+
+    assert result["success"] is True
+    assert result["summary"] == {"total": 1, "succeeded": 0, "failed": 1}
+    assert result["results"][0]["success"] is False
+    assert "rss_user" not in result["results"][0]["checks"]
+    assert "html_user" not in result["results"][0]["checks"]
+    nitter.fetch_tweets_from_instance.assert_not_called()
+    nitter.fetch_user_html.assert_not_called()
+    nitter.search.assert_called_once_with(
+        "#AI", 5, kind="tag", instance="https://search-a.example"
+    )
+
+
+def test_web_probe_requires_at_least_one_target():
+    plugin = SimpleNamespace(
+        config={},
+        default_limit=5,
+        nitter=SimpleNamespace(instances=["https://mirror.example"]),
+    )
+    res = asyncio.run(
+        NitterWebAPI(plugin).probe_mirror({"instance": "https://mirror.example"})
+    )
+    assert res["success"] is False
+    assert "请至少填写一项测试目标" in res["error"]
+
+
+def test_web_probe_list_only():
+    nitter = SimpleNamespace(
+        instances=["https://mirror.example"],
+        fetch_tweets_from_instance=AsyncMock(),
+        fetch_user_html=MagicMock(),
+        search=MagicMock(),
+        fetch_list=MagicMock(
+            return_value=("https://mirror.example", [_probe_tweet("10")])
+        ),
+    )
+    plugin = SimpleNamespace(config={}, default_limit=5, nitter=nitter)
+    res = asyncio.run(
+        NitterWebAPI(plugin).probe_mirror(
+            {"list_id": "12345678", "instance": "https://mirror.example"}
+        )
+    )
+    assert res["success"] is True
+    assert res["results"][0]["success"] is True
+    assert "list" in res["results"][0]["checks"]
+    assert "rss_user" not in res["results"][0]["checks"]
+    assert "html_user" not in res["results"][0]["checks"]
+    assert "search" not in res["results"][0]["checks"]
+    nitter.fetch_list.assert_called_once_with(
+        "12345678", 5, instance="https://mirror.example"
+    )
+    nitter.fetch_tweets_from_instance.assert_not_called()
+    nitter.fetch_user_html.assert_not_called()
+    nitter.search.assert_not_called()
+
+
+def test_web_probe_invalid_list_id_rejects():
+    plugin = SimpleNamespace(
+        config={},
+        default_limit=5,
+        nitter=SimpleNamespace(instances=["https://mirror.example"]),
+    )
+    res = asyncio.run(
+        NitterWebAPI(plugin).probe_mirror(
+            {"list_id": "not-digits", "instance": "https://mirror.example"}
+        )
+    )
+    assert res["success"] is False
+    assert "List ID 必须为纯数字" in res["error"]
+
+
+def test_web_probe_all_requires_configured_instances_but_single_url_stays_compatible():
+    plugin = SimpleNamespace(
+        config={},
+        default_limit=5,
+        nitter=SimpleNamespace(instances=[]),
+    )
+    api = NitterWebAPI(plugin)
+
+    empty = asyncio.run(api.probe_mirror({"username": "nasa"}))
+    assert empty["success"] is False
+    assert "未配置自建 Nitter 实例" in empty["error"]
+
+    plugin.nitter.fetch_tweets_from_instance = AsyncMock(
+        return_value=("https://single.example", [_probe_tweet("2")])
+    )
+    plugin.nitter.fetch_user_html = MagicMock(
+        return_value=("https://single.example", [_probe_tweet("2")])
+    )
+    plugin.nitter.search = MagicMock(
+        return_value=("https://single.example", [_probe_tweet("2")])
+    )
+    single = asyncio.run(
+        api.probe_mirror({"username": "nasa", "instance": "https://single.example"})
+    )
+    assert single["success"] is True
+    assert len(single["results"]) == 1
+    assert single["results"][0]["instance"] == "https://single.example"

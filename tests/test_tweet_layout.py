@@ -753,20 +753,14 @@ def test_strip_external_links_removes_localhost_and_orphaned_dashes():
     assert strip_external_links("— http://127.0.0.1:8080/nasa/status/123#m") == ""
 
 
-def test_renderer_omit_status_url_keeps_restored_localhost_quote():
-    tw = _tw(
-        text="Great finding!\n— http://localhost/someone/status/123#m",
-        username="nasa",
-    )
-    out = R.format_tweet(0, "nasa", tw, source="http://localhost", omit_status_url=True)
-    assert "http://localhost" not in out
-    assert "— https://x.com/someone/status/123" in out
-    assert "Great finding!" in out
-
-
 @pytest.mark.parametrize(
     "source",
-    ["http://localhost:8080", "http://nitter:8080", "https://nitter.example.org"],
+    [
+        "http://localhost",
+        "http://localhost:8080",
+        "http://nitter:8080",
+        "https://nitter.example.org",
+    ],
 )
 @pytest.mark.parametrize("link_style", ["plain", "telegram_md", "qq_official_md"])
 @pytest.mark.parametrize("omit_status_url", [False, True])

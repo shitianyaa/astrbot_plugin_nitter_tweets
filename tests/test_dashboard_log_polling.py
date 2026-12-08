@@ -79,14 +79,30 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
   assert.equal(state.logsSession, "new-session");
   assert.deepEqual(state.logs.map(e => e.seq), [1]);
 
+  // Legacy server without session_id: lower next_seq triggers reset, and unsorted entries keep max seq
+  const resetOnStaleSeq = reloadLogs();
+  state.logsAfterSeq = 10;
+  pending[7].resolve({ level: "main", next_seq: 5, max_entries: 5, entries: [] });
+  await tick();
+  assert.equal(pending[8].params.after_seq, undefined);
+  pending[8].resolve({
+    level: "main",
+    next_seq: 16,
+    max_entries: 5,
+    entries: [response("main", 15, "").entries[0], response("main", 12, "").entries[0]],
+  });
+  await resetOnStaleSeq;
+  assert.deepEqual(state.logs.map(e => e.seq), [12, 15]);
+  assert.equal(state.logsAfterSeq, 15);
+
   startLogPolling();
   const timer = state.logsTimer;
   timers.get(timer)();
   const changing = setLogsLevel("debug");
-  pending[7].reject(new Error("old poll error"));
+  pending[9].reject(new Error("old poll error"));
   await tick();
   assert.equal(logPollFailures, 0);
-  pending[8].resolve(response("debug", 8, "new-session"));
+  pending[10].resolve(response("debug", 8, "new-session"));
   await changing;
   stopLogPolling();
   assert.equal(state.logsTimer, 0);

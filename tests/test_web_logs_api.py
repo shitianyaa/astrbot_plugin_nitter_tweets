@@ -97,19 +97,14 @@ def test_build_logs_after_seq_only_returns_new_entries():
 
 
 def test_safe_log_writes_sanitized_single_line():
-    safe_log(logging.INFO, "media_transport", status="ok", media_kind="image")
+    safe_log(logging.INFO, "media_transport", status="ok", unexpected_secret="hunter2")
 
     entries = log_buffer.snapshot()
     assert len(entries) == 1
     assert entries[0]["level"] == "info"
-    assert entries[0]["lines"][0].startswith("[NitterTweets] event=media_transport")
-    assert "status=ok" in entries[0]["lines"][0]
-
-
-def test_safe_log_drops_unregistered_fields():
-    safe_log(logging.INFO, "media_transport", status="ok", unexpected_secret="hunter2")
-
-    line = log_buffer.snapshot()[0]["lines"][0]
+    line = entries[0]["lines"][0]
+    assert line.startswith("[NitterTweets] event=media_transport")
+    assert "status=ok" in line
     assert "unexpected_secret" not in line
     assert "hunter2" not in line
 

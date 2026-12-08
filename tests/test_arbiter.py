@@ -82,7 +82,13 @@ class _FakeBot:
         return {"emojiLikesList": [{"tinyId": u} for u in snapshot]}
 
 
-arbiter = EmojiLikeArbiter()
+@pytest.fixture
+def arbiter():
+    arbiter = EmojiLikeArbiter()
+    # Keep the event-loop yields. Fake bots publish likes without network delays.
+    arbiter._WAIT_SEC = 0
+    arbiter._FEEDBACK_WAIT_SEC = 0
+    return arbiter
 
 
 def _ctx(bot: _FakeBot, msg_time: int = 0) -> ArbiterContext:
@@ -90,7 +96,7 @@ def _ctx(bot: _FakeBot, msg_time: int = 0) -> ArbiterContext:
 
 
 @pytest.mark.asyncio
-async def test_phase1_preoccupied_loses_without_set():
+async def test_phase1_preoccupied_loses_without_set(arbiter):
     """A: 别人已贴 289 → 立即认输，不做任何 set。"""
     st = _SharedState()
     st.add(arbiter._EMOJI_ID, 999)
@@ -100,7 +106,7 @@ async def test_phase1_preoccupied_loses_without_set():
 
 
 @pytest.mark.asyncio
-async def test_single_participant_fast_path_wins():
+async def test_single_participant_fast_path_wins(arbiter):
     """B: 单参与者 → 快路径直接赢，不贴 124。"""
     st = _SharedState()
     bot = _FakeBot(st, 1)
@@ -112,7 +118,7 @@ async def test_single_participant_fast_path_wins():
 
 
 @pytest.mark.asyncio
-async def test_two_bots_concurrent_exactly_one_wins():
+async def test_two_bots_concurrent_exactly_one_wins(arbiter):
     """C: 两 Bot 真实并发(msg_time=0) → 恰好一个赢。"""
     st = _SharedState()
     gate = asyncio.Barrier(2)
@@ -127,7 +133,7 @@ async def test_two_bots_concurrent_exactly_one_wins():
 
 
 @pytest.mark.asyncio
-async def test_msg_time_rotation_flips_winner():
+async def test_msg_time_rotation_flips_winner(arbiter):
     """C2: msg_time=60 → 起点轮转 → 胜者翻转。"""
     st = _SharedState()
     gate = asyncio.Barrier(2)
@@ -142,7 +148,7 @@ async def test_msg_time_rotation_flips_winner():
 
 
 @pytest.mark.asyncio
-async def test_set_throws_loses():
+async def test_set_throws_loses(arbiter):
     """D: set_msg_emoji_like 抛异常 → 认输。"""
     st = _SharedState()
     bot = _FakeBot(st, 1, set_throws=True)
@@ -151,7 +157,7 @@ async def test_set_throws_loses():
 
 
 @pytest.mark.asyncio
-async def test_fetch_throws_degrades_to_win():
+async def test_fetch_throws_degrades_to_win(arbiter):
     """E: fetch_emoji_like 全抛异常 → 兜底算赢（优雅降级：API 不可用时不阻塞解析）。"""
     st = _SharedState()
     bot = _FakeBot(st, 1, fetch_throws=True)
@@ -159,7 +165,7 @@ async def test_fetch_throws_degrades_to_win():
     assert ok is True
 
 
-def test_decide_order_deterministic_and_rotates():
+def test_decide_order_deterministic_and_rotates(arbiter):
     """F: _decide_order 同输入同输出；msg_time+60 轮转。"""
     o1 = arbiter._decide_order([2, 1, 3], 1000)
     o2 = arbiter._decide_order([2, 1, 3], 1000)

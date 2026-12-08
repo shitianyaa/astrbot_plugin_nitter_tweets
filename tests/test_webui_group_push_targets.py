@@ -77,6 +77,7 @@ def _group_raw(config: _FakeConfig) -> dict:
 
 @pytest.mark.parametrize("group_type", ["blogger", "tag", "list"])
 def test_sensitive_filter_create_update_and_partial_save(group_type):
+    is_blogger = group_type == "blogger"
     config = _FakeConfig({"tweet_groups": []})
     editor = _make_editor(config)
     editor.plugin.scheduler.config_reader = SchedulerConfigReader(config, context=None)
@@ -85,8 +86,8 @@ def test_sensitive_filter_create_update_and_partial_save(group_type):
     gid = created["group_id"]
     assert _group_raw(config)["filter_sensitive_enabled"] is False
     for payload, expected in (
-        ({"filter_sensitive_enabled": True}, True),
-        ({"name": "renamed"}, True),
+        ({"filter_sensitive_enabled": True}, is_blogger),
+        ({"name": "renamed"}, is_blogger),
         ({"filter_sensitive_enabled": False}, False),
     ):
         assert editor.update_group({"group_id": gid, **payload})["success"] is True
@@ -98,7 +99,7 @@ def test_sensitive_filter_create_update_and_partial_save(group_type):
             serialized = api._serialize_group(group)
             assert serialized["filter_sensitive_enabled"] is expected
             assert serialized["filter_sensitive_available"] is (
-                group_type == "blogger" and backend != "nitter"
+                is_blogger and backend != "nitter"
             )
 
 

@@ -142,7 +142,7 @@ sender._should_use_merge_for_count(tweet_count)
 - 客户端解析在 `delivery/lark_support.py`，不要在业务层直接猜 client 字段。
 
 测试入口：
-- `tests/test_delivery_kwargs_wiring.py`（Lark post 与媒体发送参数、部分失败和仅媒体路径）
+- `tests/test_media_only_delivery.py`（Lark post 与媒体发送参数、部分失败和仅媒体路径）
 
 ## Telegram
 
@@ -153,8 +153,8 @@ sender._should_use_merge_for_count(tweet_count)
 - retry 失败返回失败结果，避免重复发送不可控。
 
 测试入口：
-- `tests/test_scheduler_delivery.py::test_telegram_flood_control_waits_and_retries_same_message`
-- `tests/test_scheduler_delivery.py::test_telegram_flood_control_retry_failure_skips_fallback`
+- `tests/test_delivery_platforms.py::test_telegram_flood_control_waits_and_retries_same_message`
+- `tests/test_delivery_platforms.py::test_telegram_flood_control_retry_failure_skips_fallback`
 
 ## weixin_oc 和其他平台
 
