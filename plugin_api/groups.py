@@ -80,7 +80,9 @@ class WebUIGroupEditor:
                 "watch_queries": [],
                 "watch_lists": [],
                 "push_targets": [],
-                "interval_check_enabled": True,
+                "check_interval_minutes": 30,
+                "translate_enabled": False,
+                "notify_no_updates": False,
                 "daily_check_times": [],
                 "filter_reposts_enabled": True,
                 "filter_sensitive_enabled": False,
@@ -167,6 +169,11 @@ class WebUIGroupEditor:
         raw_group["enabled"] = parse_config_bool(data.get("enabled", was_enabled), True)
         if not was_enabled and raw_group["enabled"]:
             raw_group["_baseline_reset_token"] = uuid4().hex
+        if "check_interval_minutes" in data:
+            minutes = data["check_interval_minutes"]
+            if type(minutes) is not int or not 0 <= minutes <= 1440:
+                return {"success": False, "error": "检查间隔需要 0–1440 的整数"}
+            raw_group["check_interval_minutes"] = minutes
         if "max_tweets_per_check" in data:
             limit = data["max_tweets_per_check"]
             if type(limit) is not int or not 0 <= limit <= 200:
@@ -178,7 +185,8 @@ class WebUIGroupEditor:
         raw_group["push_targets"] = push_targets
         # 卡片启停只提交 enabled。省略的开关保留原值和调度端的缺省行为。
         for key, default in (
-            ("interval_check_enabled", True),
+            ("translate_enabled", False),
+            ("notify_no_updates", False),
             ("filter_reposts_enabled", True),
             ("filter_sensitive_enabled", False),
             ("filter_plain_text_enabled", False),

@@ -460,8 +460,8 @@ class NitterWebAPI(
         return {
             "nitter_instance_count": len(instances),
             "default_limit": self._default_limit(),
-            "check_interval_minutes": self._group_value(
-                effective_group, "check_interval_minutes", 30
+            "scheduled_group_count": sum(
+                1 for group in groups or [] if group.enabled and group.has_schedule
             ),
             "merge_tweet_threshold": configured_merge_tweet_threshold(self.config),
             "send_target_interval": self._group_value(

@@ -8,10 +8,9 @@ AstrBot WebUI 的 `tweet_groups` 添加时先选 **博主分组**（`blogger`）
 旧版单一模板 `group`（用户分组）启动时迁移为 `blogger`。
 
 - **抓取与查询**（`basic`）：抓取后端、自建 Nitter、手动转推过滤、手动命令、链接解析与网络参数。
-- **后台检查**（`schedule`）：后台检查总开关、检查间隔、启动检查和无更新通知。
 - **订阅与发送**（`push`）：推送分组、QQ 合并转发、推送统计与发送间隔。Dashboard 可从这里进入分组订阅管理。
 - **媒体与附件**（`media`）：图片、视频、画质与附件限制。
-- **AI 翻译**（`ai_translation`）：翻译开关、模型与提示词。
+- **AI 翻译**（`ai_translation`）：手动查询与链接解析翻译开关、共用模型与提示词。
 
 在 Dashboard 分组编辑器中，填好订阅源与推送目标后，再设置检查计划和推送规则。「过滤纯文本推文」决定哪些推文入选，「推送内容形式」决定如何发送入选推文。
 
@@ -58,12 +57,14 @@ Dashboard 实例能力诊断一次检查统一 `instances` 的用户 RSS、用�
 - `name`: 显示名，可用于命令。
 - `group_id`: 存储 ID。新建默认分组为 `default`；由插件自动分配并保持稳定，已有值（包括旧 `global`）保留。缺失时，安全英文数字分组名会作为旧 ID 继承，否则自动补齐为 `group_N`。
 - `group_type`: `blogger`（默认）、`tag` 或 `list`。创建后锁定；决定使用哪类订阅字段。Tag 组抓取由 `fetch_backend` 决定，`mix` 和 `fx` 模式优先走 FxTwitter（仅 `mix` 模式在失败时回退至 Nitter HTML 搜索，`fx` 模式不回退）；List 组物理隔离强制走自建 Nitter（优先走 RSS `/i/lists/<id>/rss`，失败回退 HTML 翻页）。
-- `enabled`: 是否启用。Pages 重新启用时同时保存内部 `_baseline_reset_token`，用于在数据库同步失败后重试恢复基线；该字段隐藏并由插件维护。
+- `enabled`: 新建分组默认关闭。Pages 重新启用时同时保存内部 `_baseline_reset_token`，用于在数据库同步失败后重试恢复基线；该字段隐藏并由插件维护。
 - `watch_users`: **Blogger 组**博主订阅源；其他类型忽略。
 - `watch_queries`: **Tag 组**搜索订阅列表。**落盘为字符串列表**（如 `#圣娅`、`蔚蓝档案`）。前导 `#` → tag，否则 phrase；phrase 禁止自动加 `#`。仍可读旧 `{query,type}` 对象，但会规范成字符串，避免 AstrBot `list` 显示 `[object Object]`。
 - `watch_lists`: **List 组**正 `uint64` List ID 列表（`1` 至 `18446744073709551615`）；其他类型忽略。List 走统一 `instances`，不新增手动命令。
 - `push_targets`: 分组推送目标 UMO。
-- `interval_check_enabled`: 是否参与全局间隔检查。
+- `check_interval_minutes` 范围 0–1440，默认 30。0 只关闭间隔检查。
+- `notify_no_updates` 默认关闭，仅控制自动检查的无更新和首次记录通知。
+- `translate_enabled` 默认关闭，独立控制订阅、手动检查和重推。
 - `daily_check_times`: 每日检查时间。
 - `filter_reposts_enabled`: 分组转推过滤，默认 `true`，独立生效。
 - `filter_sensitive_enabled`（默认 `false`）：仅在博主分组生效。开启后，在翻译、媒体准备和推送额度选择前跳过标记为 `possibly_sensitive: true` 的推文。FxTwitter 提供此标记。仅 Nitter 或混合模式回退到 Nitter 时，新推文缺少标记，正常推送。标签和 List 分组会忽略此字段。
@@ -113,7 +114,7 @@ Dashboard 实例能力诊断一次检查统一 `instances` 的用户 RSS、用�
 
 后台**List**检查：每个 `watch_list` 优先走 `instances` 的 List RSS（`/i/lists/<id>/rss`，单次约 100 条，含 `Min-Id` 增量游标），按 `Min-Id` 分页到旧水位（同 Blogger RSS）；RSS 发生网络/HTTP 异常或扫描未完成时回退 HTML 翻页（同 Tag 的 `html_max_pages` 约束），扫描完成无新推文时不触发回退。其余过滤、纯文本/仅媒体、`max_tweets_per_check` 和首轮初始化行为与 Tag 一致，seen 键为 `list:<id>`。
 
-`check_on_startup=true` 时，调度存储初始化完成后按分组顺序首检所有启用且同时配置订阅源和有效推送目标的分组；仅每日定点、仅间隔和没有定时槽位的分组都执行一次。首检完成后锚定当前间隔/每日槽位，避免同一轮重复触发。手动 `/推文检查` 仍要求当前会话属于该分组的 `push_targets`，只是会等待同一套存储初始化完成。
+启动时仅初始化时间槽。隐藏的 `schedule` 对象用于在 AstrBot 加载配置时保留旧值。默认分组归一化后，`migrate_group_schedule` 按旧总开关和各组启用状态计算有效状态，按旧间隔开关写入原周期或 0，并复制原通知与翻译开关。保存 `_group_schedule_migrated` 后不再继承。SQLite 旧表保留必填列以兼容原库，暂停状态独立保存。
 
 批次摘要和检查结果使用类型化术语：Blogger 为“n 位博主”、Tag 为“n 个搜索订阅”、List 为“n 个 List”；内部 `q:` / `list:` seen 键不会出现在用户可见的检查、失败或历史文案中。
 
@@ -135,7 +136,7 @@ Base64 单文件上限固定为 8 MB，同时约束图片和视频。旧配置�
 ## 兼容规则
 
 - `config_get()` 优先读取分组对象里的值，再 fallback 到扁平字段。
-- AstrBot 加载配置时会清理 schema 未声明的字段，2.3.0 起使用五个分组对象中的配置，旧顶层副本会被清理。
+- AstrBot 加载配置时会清理 schema 未声明的字段，3.0.0 起使用四个可见配置分区和隐藏的旧调度迁移字段，旧顶层副本会被清理。
 - `_...migrated` 是启动迁移和缓存清理使用的隐藏状态标记，在 schema 中保留以记录完成状态。
 - 旧版全局关注账号及推送目标停止读取和迁移；升级前尚未迁移的扁平订阅配置需先通过旧版插件迁移。已有 `tweet_groups[].group_id` 保留，缺失时补齐。
 - `__template_key` 必须保留，供 AstrBot `template_list` 使用。

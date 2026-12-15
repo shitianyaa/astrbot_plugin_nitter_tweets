@@ -174,9 +174,13 @@ class TweetTranslator:
         self,
         tweets: list[TweetItem],
         umo: str | None = None,
+        *,
+        enabled: bool | None = None,
     ) -> TranslationReport:
         report = TranslationReport()
-        if not self.enabled:
+        if enabled is None:
+            enabled = self.enabled
+        if not enabled:
             logger.debug(f"{LOG_PREFIX} 翻译已跳过: translate_enabled=false")
             report.tweet_results = [
                 TranslationTweetResult(

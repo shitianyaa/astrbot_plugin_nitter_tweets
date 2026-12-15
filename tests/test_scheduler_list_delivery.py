@@ -748,10 +748,10 @@ class ListSchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
                 await scheduler.run_check(group_name="lists1")
                 prepare = scheduler._prepare_immediate_batch
 
-                async def prepare_candidate(batch, target):
+                async def prepare_candidate(batch, target, **kwargs):
                     if fail_owner and batch.tweets[0].status_id == "305":
                         raise RuntimeError("preparation failed")
-                    return await prepare(batch, target)
+                    return await prepare(batch, target, **kwargs)
 
                 with patch.object(
                     scheduler, "_prepare_immediate_batch", side_effect=prepare_candidate

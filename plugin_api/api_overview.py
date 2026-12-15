@@ -200,8 +200,8 @@ class WebAPIOverviewMixin:
                 {
                     "key": "schedule_disabled",
                     "level": "warning",
-                    "title": "后台检查总开关关闭",
-                    "detail": "定时检查不会自动触发。",
+                    "title": "暂无启用的定时计划",
+                    "detail": "请启用分组并设置检查间隔或每日检查时间。",
                 }
             )
         if not instances:
@@ -308,9 +308,7 @@ class WebAPIOverviewMixin:
         ]
         no_push_targets = [group for group in enabled_groups if not group.targets]
         no_check_triggers = [
-            group
-            for group in enabled_groups
-            if not group.interval_check_enabled and not group.daily_check_enabled
+            group for group in enabled_groups if not group.has_schedule
         ]
 
         if no_watch_users:
@@ -398,8 +396,7 @@ class WebAPIOverviewMixin:
                     "level": "warning",
                     "title": "启用分组没有周期检查",
                     "detail": (
-                        "这些分组既没有间隔检查也没有每日检查；"
-                        "开启启动首检时只会在启动后检查一次："
+                        "仅支持手动检查的分组："
                         + WebAPIOverviewMixin._format_group_names(no_check_triggers)
                     ),
                 }
@@ -449,7 +446,8 @@ class WebAPIOverviewMixin:
             "push_target_count": len(group.targets),
             "invalid_push_targets": list(group.invalid_targets),
             "invalid_push_target_count": len(group.invalid_targets),
-            "interval_check_enabled": group.interval_check_enabled,
+            "notify_no_updates": group.notify_no_updates,
+            "translate_enabled": group.translate_enabled,
             "check_interval_minutes": group.check_interval_minutes,
             "daily_check_enabled": group.daily_check_enabled,
             "daily_check_times": self._format_times(group.daily_check_times),

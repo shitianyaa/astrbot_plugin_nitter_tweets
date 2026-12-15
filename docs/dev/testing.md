@@ -8,6 +8,10 @@
 
 包只含白名单内的 Git 跟踪文件，排除工具、测试、文档、缓存与数据库；输出在独立临时子目录，不修改源码。分步提交另从 index 导出隔离副本后运行，不能用后续工作树改动替早期提交验收。
 
+## 订阅分组与升级
+
+运行 `python -m pytest -q tests/test_group_schedule_migration.py tests/test_config_contracts.py tests/test_schedule_slots.py tests/test_sqlite_migrations.py tests/test_webui_group_push_targets.py` 检查旧配置加载、间隔与每日时间、数据库基线和分组局部保存。调度改动仍需全量回归。
+
 ## 基础命令
 
 `pytest.ini` 将默认收集范围限制为 `tests/`。临时探测脚本放在 `Temp/<任务短名>/`。

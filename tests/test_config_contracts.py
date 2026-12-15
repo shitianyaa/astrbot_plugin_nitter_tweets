@@ -862,14 +862,16 @@ def test_removed_tuning_and_group_overrides_are_cleaned_idempotently(tmp_path):
         not removed_basic
         & json.loads(path.read_text(encoding="utf-8-sig"))["basic"].keys()
     )
+    compat.migrate_group_schedule(config)
     group = config_get(config, "tweet_groups")[0]
+    assert group["check_interval_minutes"] == 30
+    assert group["notify_no_updates"] is False
     assert group["max_tweets_per_check"] == 7
     assert group["_baseline_reset_token"] == "persisted-request"
     assert (
         not {
             "check_on_startup",
-            "notify_no_updates",
-            "check_interval_minutes",
+            "interval_check_enabled",
             "send_target_interval",
             "send_user_interval",
         }

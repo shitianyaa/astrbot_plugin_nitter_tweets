@@ -111,8 +111,7 @@ class ScheduleGroup:
     name: str
     enabled: bool
     group_type: str
-    check_on_startup: bool
-    interval_check_enabled: bool
+    translate_enabled: bool
     check_interval_minutes: int
     daily_check_enabled: bool
     daily_check_times: list[tuple[int, int]]
@@ -134,6 +133,10 @@ class ScheduleGroup:
     media_only_mode: str = MEDIA_ONLY_MODES[0]
     baseline_reset_token: str = ""
     filter_sensitive_enabled: bool = False
+
+    @property
+    def has_schedule(self) -> bool:
+        return self.check_interval_minutes > 0 or self.daily_check_enabled
 
     @property
     def hide_media_text(self) -> bool:
@@ -193,8 +196,7 @@ class SchedulerConfigReader:
             name=DEFAULT_GROUP_NAME,
             enabled=False,
             group_type=GROUP_TYPE_BLOGGER,
-            check_on_startup=False,
-            interval_check_enabled=True,
+            translate_enabled=False,
             check_interval_minutes=30,
             daily_check_enabled=False,
             daily_check_times=[],
@@ -360,9 +362,6 @@ class SchedulerConfigReader:
         if not daily_check_enabled:
             daily_check_times = []
 
-        interval_check_default = self.default_group_legacy_config(
-            group_id, "interval_check_enabled", True
-        )
         filter_plain_text_default = self.default_group_legacy_config(
             group_id, "filter_plain_text_enabled", False
         )
@@ -394,14 +393,11 @@ class SchedulerConfigReader:
             name=name,
             enabled=self.parse_bool(raw_group.get("enabled", True), True),
             group_type=group_type,
-            check_on_startup=self.parse_bool(
-                config_get(self.config, "check_on_startup", False), False
-            ),
-            interval_check_enabled=self.parse_bool(
-                raw_group.get("interval_check_enabled", interval_check_default), True
+            translate_enabled=self.parse_bool(
+                raw_group.get("translate_enabled"), False
             ),
             check_interval_minutes=clamp_int(
-                config_get(self.config, "check_interval_minutes", 30), 1, 1440
+                raw_group.get("check_interval_minutes", 30), 0, 1440
             ),
             daily_check_enabled=daily_check_enabled,
             daily_check_times=daily_check_times,
@@ -417,7 +413,7 @@ class SchedulerConfigReader:
                 60.0,
             ),
             notify_no_updates=self.parse_bool(
-                config_get(self.config, "notify_no_updates", False), False
+                raw_group.get("notify_no_updates", False), False
             ),
             filter_plain_text_enabled=self.parse_bool(
                 raw_group.get("filter_plain_text_enabled", filter_plain_text_default),

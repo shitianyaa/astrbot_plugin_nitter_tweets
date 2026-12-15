@@ -68,7 +68,7 @@ https://x.com/i/lists/1553232306718257152
    - **Twitter List 订阅**：每行一个 List ID
    - **分组推送目标**：填写 UMO（在目标会话中发送 `/sid` 获取）
    - **单次检查最多推送推文数**：**强烈建议设置**（如 10-20），防止刷屏
-5. 在 **检查计划** 设置自动检查时间，在 **推送规则** 选择过滤方式和内容形式，然后保存。
+5. 在 **检查计划** 设置自动检查时间，在 **推送规则** 选择过滤方式和内容形式，启用分组后保存。
 
 也可在 AstrBot 原生插件配置的 **订阅与发送 → 推送分组** 中创建列表分组。
 
@@ -144,14 +144,13 @@ media_only_enabled: "仅媒体（不含文字）"  # 打造纯图片/视频推�
 
 List 分组与博主/标签分组共享相同的检查调度机制：
 
-- `check_on_startup=true` 时，调度存储初始化完成后会按分组顺序首检所有启用且配置了 List 和有效推送目标的分组，即使该分组只有每日检查或没有定时槽位；首检后会锚定当前槽位，避免重复检查。
-- 首检、手动 `/推文检查` 和 WebUI 检查都会等待存储初始化完成；初始化失败时不会抓取或发送，并记录 `storage_not_ready`。
+- 启动时不会立即检查。设置检查间隔和每日检查时间后启用分组。
+- 手动 `/推文检查` 和 WebUI 检查都会等待存储初始化完成；初始化失败时不会抓取或发送，并记录 `storage_not_ready`。
 
 ### 间隔检查
 
 ```yaml
-interval_check_enabled: true  # 启用间隔检查
-# 检查间隔由全局配置 schedule.check_interval_minutes 控制
+check_interval_minutes: 30  # 0 关闭间隔检查，保留每日定时
 ```
 
 ### 每日定点检查
@@ -304,7 +303,7 @@ List 聚合多人，建议：
 ```yaml
 max_tweets_per_check: 10
 filter_plain_text_enabled: true
-interval_check_enabled: true  # 全局间隔 30 分钟
+check_interval_minutes: 30
 daily_check_times: []  # 不使用定点检查
 ```
 
@@ -348,7 +347,7 @@ tweet_groups:
       - "aiocqhttp:GroupMessage:123456"
 
     # 检查调度
-    interval_check_enabled: true
+    check_interval_minutes: 30
     daily_check_times: []
 
     # 内容过滤

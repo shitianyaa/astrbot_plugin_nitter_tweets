@@ -71,3 +71,30 @@ async def test_non_empty_tweet_body_still_calls_llm():
     assert context.llm_calls == 1
     assert tweet.translation == "translated"
     assert report.translated == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("manual", [True, False])
+@pytest.mark.parametrize("subscription", [True, False])
+async def test_group_and_manual_translation_are_independent(manual, subscription):
+    import asyncio
+
+    context = _Context()
+    translator = TweetTranslator(context, {"translate_enabled": manual})
+    tweets = [
+        TweetItem(
+            text="a long English sentence",
+            link=f"https://x.com/user/status/{i}",
+            published="",
+        )
+        for i in (1, 2)
+    ]
+    await asyncio.gather(
+        translator.attach_translations([tweets[0]], "manual"),
+        translator.attach_translations(
+            [tweets[1]], "subscription", enabled=subscription
+        ),
+    )
+    assert [bool(tweet.translation) for tweet in tweets] == [manual, subscription]
+    assert translator.enabled is manual
+    assert context.llm_calls == int(manual) + int(subscription)

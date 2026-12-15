@@ -247,12 +247,12 @@ class ScheduledCheckResult:
             and self.new_tweet_count == 0
             and not self.baseline_rebuilt_users
             and not self.baseline_rebuild_failed_users
+            and not self.failed_users
             and (
                 bool(self.initialized_users)
                 or bool(self.no_new_users)
                 or bool(self.empty_users)
                 or bool(self.filtered_empty_users)
-                or bool(self.failed_users)
             )
         )
 
@@ -426,7 +426,6 @@ class ScheduledCheckResult:
             state = "已中止" if self.stopped_stage else "已跳过"
             reason = {
                 "push_paused": "订阅推送已暂停",
-                "push_disabled": "后台推送总开关已关闭",
                 "group_disabled": "分组已停用",
                 "push_stopped": "订阅推送已停止",
                 "push_storage_failed": "投递记录写入失败",
@@ -734,7 +733,6 @@ class ScheduledCheckResult:
                 "storage_not_ready": "调度存储尚未就绪",
                 "unknown_group": "未找到指定分组",
                 "push_paused": "订阅推送已暂停",
-                "push_disabled": "后台推送总开关已关闭",
                 "push_stopped": "订阅推送已停止",
                 "push_storage_failed": "投递记录写入失败，已停止本轮发送",
                 "group_disabled": "分组已停用",

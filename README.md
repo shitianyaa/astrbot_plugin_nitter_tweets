@@ -1,7 +1,7 @@
 # 推文订阅
 
 <p align="center">
-  <a href="https://github.com/shitianyaa/astrbot_plugin_nitter_tweets/releases"><img alt="Version" src="https://img.shields.io/badge/version-2.4.0-blue?style=for-the-badge" /></a>
+  <a href="https://github.com/shitianyaa/astrbot_plugin_nitter_tweets/releases"><img alt="Version" src="https://img.shields.io/badge/version-3.0.0-blue?style=for-the-badge" /></a>
   <a href="https://github.com/shitianyaa/astrbot_plugin_nitter_tweets/blob/main/LICENSE"><img alt="License" src="https://img.shields.io/badge/license-AGPL--3.0-blue?style=for-the-badge" /></a>
   <a href="https://github.com/Soulter/AstrBot"><img alt="AstrBot" src="https://img.shields.io/badge/AstrBot-plugin-00A86B?style=for-the-badge" /></a>
   <img alt="Python" src="https://img.shields.io/badge/Python-3.12+-3776AB?style=for-the-badge&logo=python&logoColor=white" />
@@ -99,14 +99,17 @@
 ### 2. 最小后台推送
 
 ```text
-schedule_enabled = true
 tweet_groups:
   - name: 默认分组
     group_id: default
     group_type: blogger
+    enabled: true
+    check_interval_minutes: 30
     watch_users: NASA, BBCWorld
     push_targets: aiocqhttp:GroupMessage:123456
 ```
+
+**从旧版升级**时，插件将原检查间隔、无更新提示和翻译设置一次性写入各组。原后台总开关关闭时，已有组会保持停用，请按需逐组启用。`/推文恢复` 只解除暂停。启动或重载不再立即检查。
 
 必知（3 条）：
 
@@ -214,7 +217,7 @@ List 通过配置文件或 WebUI 添加 ID，暂无导入命令。
 | `http_proxy_scope` / `http_proxy_url` | [HTTP 抓取代理](./docs/advanced.md#http-抓取代理)，默认关闭。可用于全部抓取和媒体请求、仅推文解析 API 或仅 Nitter |
 | `default_limit` | 手动命令默认条数 |
 | `search_sort` | 搜索排序方式：`latest`（按时间序，默认）或 `top`（推特综合热门算法流）；手动搜索带「热门」可单次覆盖 |
-| `schedule_enabled` | 后台检查总开关 |
+| 分组 `enabled`、`check_interval_minutes` | 新组默认停用，启用后默认每 30 分钟检查。填 0 仅关闭间隔检查 |
 | `send_batch_summary_enabled` | 是否发送推送统计与概括摘要（默认开）；关闭后进入极简纯净模式，全链路不再发送批次横幅、合并统计头节点及推文末尾的 📎 附件统计行，仅保留推文核心内容 |
 | `push.target_blocked_users` | 按完整 UMO 保存作者黑名单；命令和 Dashboard 维护，跨分组共享 |
 | `tweet_groups` | 订阅与推送分组 |
@@ -225,7 +228,7 @@ List 通过配置文件或 WebUI 添加 ID，暂无导入命令。
 | `omit_status_url`（`tweet_groups` 分组字段） | 定时推送是否省略插件附加的原帖入口。正文和译文中的链接照常显示。 |
 | `media_only_enabled`（`tweet_groups` 分组字段） | 推送内容：完整推文 / 仅媒体（保留作者）/ 仅媒体（不含文字）；不含文字只发送图片、视频或 GIF，不附加概括或提示，QQ 合并转发仍按原设置执行 |
 | `send_image_attachments` / `send_video_attachments` | 图 / 视频是否发送 |
-| `translate_enabled` | 是否翻译 |
+| `translate_enabled` | 全局控制查询、搜索和链接解析，分组独立控制订阅和重推 |
 | `merge_tweet_threshold` | 私人号 OneBot 合并转发条数阈值；QQ Official 不使用该阈值；`0` 关 |
 | `forward_reject_plain_fallback_enabled` | 合并转发被风控拒收时是否降级纯文本；默认 `false`（略过违规推文并标记已读）；`true` 允许纯文本链接保底 |
 
@@ -278,11 +281,13 @@ List 通过配置文件或 WebUI 添加 ID，暂无导入命令。
 - **禁止闭源与盗用**：严禁任何未保留原作者版权的二次分发、闭源倒卖或二次封装为商业闭源软件的行为；
 - **第三方资产独立授权**：`pages/dashboard/fonts/` 下内置的字体属于独立聚合分发资产，分别遵循其各自独立许可证（MiSans 字体遵循小米官方许可；JetBrains Mono 字体遵循 SIL Open Font License 1.1），详见各字体目录下的许可文本。
 
-## 2.3.0 升级行为
+## 3.0.0 升级行为
 
-配置统一使用「抓取与查询」「后台检查」「订阅与发送」「媒体与附件」「AI 翻译」五个分组页签，尚未迁移的旧版顶层关注账号和推送目标会自动迁入博主分组。已有默认分组是标签或 List 时，会创建独立的「旧版博主订阅」分组。其他旧版顶层兼容字段会在宿主加载时清理，仍依赖这些字段的配置请先通过旧版过渡迁移。转推过滤与译文原文显示由各分组独立控制，升级时保留原先实际生效的设置。
+配置统一使用「抓取与查询」「订阅与发送」「媒体与附件」「AI 翻译」四个分组页签。原「后台检查」页签已移除，自动检查按组设置，启动首检已取消。请在升级前备份配置和数据库。
 
-暂停后恢复、重新开启后台推送或长时间停机恢复时，各订阅源会先记录当前最新位置并跳过积压；短时重启继续增量检查。数据库自动升级到 SQLite schema v12，保留现有订阅与推送历史；回退旧版插件时需同步恢复升级前的配置和 `nitter_tweets.db`。
+尚未迁移的旧版顶层关注账号和推送目标会自动迁入博主分组。已有默认分组是标签或 List 时，会创建独立的「旧版博主订阅」分组。其他旧版顶层兼容字段会在宿主加载时清理，仍依赖这些字段的配置请先通过旧版过渡迁移。转推过滤与译文原文显示由各分组独立控制，升级时保留原先实际生效的设置。
+
+暂停后恢复、重新启用分组或长时间停机恢复时，各订阅源会先记录当前最新位置并跳过积压；短时重启继续增量检查。数据库自动升级到 SQLite schema v12，保留现有订阅与推送历史；回退旧版插件时需同步恢复升级前的配置和 `nitter_tweets.db`。
 
 新建分组每轮默认最多推送 20 条（现有分组沿用原值）。`max_media_per_tweet` 仅限制订阅推送，默认改为 `0`（不限数量）；已有正数沿用，原有 `0` 同样按不限数量处理。
 

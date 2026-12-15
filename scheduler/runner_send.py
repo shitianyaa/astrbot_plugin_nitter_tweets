@@ -796,7 +796,7 @@ class SchedulerSendMixin:
     ) -> None:
         total = progress_total or len(tweets)
         start = progress_index or 1
-        if not getattr(self.translator, "enabled", True):
+        if translation_report is None:
             return
         for offset, tweet in enumerate(tweets):
             safe_block_log(

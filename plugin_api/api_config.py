@@ -36,7 +36,11 @@ def _find_config_item(
     schema: dict[str, Any], key: str
 ) -> tuple[str, dict[str, Any]] | None:
     for group_key, group_schema in schema.items():
-        if not isinstance(group_schema, dict) or group_schema.get("type") != "object":
+        if (
+            not isinstance(group_schema, dict)
+            or group_schema.get("invisible")
+            or group_schema.get("type") != "object"
+        ):
             continue
         item_schema = group_schema.get("items", {}).get(key)
         if isinstance(item_schema, dict):
@@ -55,6 +59,7 @@ class WebAPIConfigMixin:
         for group_key, group_schema in schema.items():
             if (
                 not isinstance(group_schema, dict)
+                or group_schema.get("invisible")
                 or group_schema.get("type") != "object"
             ):
                 continue
@@ -95,10 +100,7 @@ class WebAPIConfigMixin:
         result = await self.update_config_items({"changes": {key: data.get("value")}})
         if not result.get("success"):
             return result
-        response = self._ok(key=key, value=result["values"][key])
-        if "warning" in result:
-            response["warning"] = result["warning"]
-        return response
+        return self._ok(key=key, value=result["values"][key])
 
     async def update_config_items(self, data: dict[str, Any]) -> dict[str, Any]:
         changes = data.get("changes")
@@ -149,17 +151,6 @@ class WebAPIConfigMixin:
                     else:
                         config.pop(group_key, None)
                 raise
-        if "schedule_enabled" in values and hasattr(
-            self.scheduler, "_sync_push_switch"
-        ):
-            try:
-                await self.scheduler._sync_push_switch()
-            except Exception as exc:
-                safe_log("warning", "schedule_switch_sync_failed", error=str(exc))
-                return {
-                    **self._ok(values=values, count=len(values)),
-                    "warning": "配置已保存，但推送开关状态同步失败，调度器会重试",
-                }
         return self._ok(values=values, count=len(values))
 
     async def save_config_and_reload(self, data: dict[str, Any]) -> dict[str, Any]:

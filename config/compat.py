@@ -24,6 +24,7 @@ except ImportError:
 
 LEGACY_CONFIG_MIGRATION_KEY = "_legacy_grouped_config_migrated"
 DEFAULT_GROUP_CONFIG_MIGRATION_KEY = "_default_group_config_migrated"
+GROUP_SCHEDULE_MIGRATION_KEY = "_group_schedule_migrated"
 GROUP_CONTENT_POLICY_MIGRATION_KEY = "_group_content_policy_migrated"
 # Keep the 0.16 cleanup pass independent from the older send-delete migration
 # so users who completed the old migration still receive the current cleanup.
@@ -54,8 +55,6 @@ TWEET_GROUP_TEMPLATE_KEYS = frozenset(
 IGNORED_TWEET_GROUP_CONFIG_KEYS = frozenset(
     {
         "scheduled_fetch_limit",
-        "check_interval_minutes",
-        "notify_no_updates",
         "check_on_startup",
         "send_target_interval",
         "send_user_interval",
@@ -138,7 +137,6 @@ CONFIG_GROUP_BY_KEY = {
     "show_original_when_translated": "ai_translation",
     "schedule_enabled": "schedule",
     "notify_no_updates": "schedule",
-    "check_on_startup": "schedule",
     "interval_check_enabled": "schedule",
     "check_interval_minutes": "schedule",
     "daily_check_enabled": "schedule",
@@ -181,7 +179,6 @@ MIGRATABLE_CONFIG_KEYS = {
     "show_original_when_translated",
     "schedule_enabled",
     "notify_no_updates",
-    "check_on_startup",
     "interval_check_enabled",
     "check_interval_minutes",
     "daily_check_enabled",
@@ -624,6 +621,43 @@ def migrate_default_group_config(config, *, save: bool = True) -> bool:
     if save and callable(save_config):
         save_config()
     return changed
+
+
+def migrate_group_schedule(config) -> bool:
+    """Snapshot the old effective settings before retiring the global scheduler."""
+    if parse_config_bool(_dict_get(config, GROUP_SCHEDULE_MIGRATION_KEY, False)):
+        return False
+
+    enabled = parse_config_bool(config_get(config, "schedule_enabled", False))
+    minutes = _clamp_int(config_get(config, "check_interval_minutes", 30), 1, 1440)
+    notify = parse_config_bool(config_get(config, "notify_no_updates", False))
+    translate = parse_config_bool(config_get(config, "translate_enabled", False))
+    original = config_get(config, "tweet_groups", [])
+    groups = copy.deepcopy(original or [])
+    if isinstance(groups, dict):
+        groups = [groups]
+    for group in groups:
+        if not isinstance(group, dict):
+            continue
+        interval = parse_config_bool(group.pop("interval_check_enabled", True), True)
+        group.update(
+            enabled=enabled and parse_config_bool(group.get("enabled"), True),
+            check_interval_minutes=minutes if interval else 0,
+            notify_no_updates=notify,
+            translate_enabled=translate,
+        )
+
+    config_set(config, "tweet_groups", groups)
+    config[GROUP_SCHEDULE_MIGRATION_KEY] = True
+    save_config = getattr(config, "save_config", None)
+    if callable(save_config):
+        try:
+            save_config()
+        except Exception:
+            config_set(config, "tweet_groups", original)
+            config[GROUP_SCHEDULE_MIGRATION_KEY] = False
+            raise
+    return True
 
 
 def migrate_group_content_policy(config) -> bool:

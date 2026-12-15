@@ -77,9 +77,8 @@ def test_attention_nav_covers_every_overview_attention_key():
     assert backend_keys, "没解析到后端 attention key，断言本身失效了"
     assert backend_keys <= nav_keys, f"缺少跳转目标：{sorted(backend_keys - nav_keys)}"
 
-    schema_keys = set(
-        json.loads((ROOT / "_conf_schema.json").read_text(encoding="utf-8"))
-    )
+    schema = json.loads((ROOT / "_conf_schema.json").read_text(encoding="utf-8"))
+    schema_keys = {key for key, item in schema.items() if not item.get("invisible")}
     config_targets = re.findall(
         r'^\s*(\w+):\s*\{ view: "config", group: "(\w+)" \}', nav_block, re.M
     )

@@ -1114,8 +1114,6 @@ class SQLiteStorage(SQLiteSchemaMixin, SQLiteSerdeMixin, SQLiteScheduleMixin):
                     "name": group.name,
                     "enabled": group.enabled,
                     "baseline_reset_token": getattr(group, "baseline_reset_token", ""),
-                    "check_on_startup": group.check_on_startup,
-                    "interval_check_enabled": group.interval_check_enabled,
                     "check_interval_minutes": group.check_interval_minutes,
                     "daily_check_enabled": group.daily_check_enabled,
                     "daily_check_times": group.daily_check_times,
@@ -1136,6 +1134,20 @@ class SQLiteStorage(SQLiteSchemaMixin, SQLiteSerdeMixin, SQLiteScheduleMixin):
             json.dumps(fingerprint_data, sort_keys=True).encode()
         ).hexdigest()[:32]  # 128 bits for lower collision risk
 
+        # Consume the last pre-3.0 switch state even if the group list is unchanged.
+        # A disabled group will reset its own baseline when it is enabled again.
+        legacy_switch = self.get_meta("push_switch")
+        if legacy_switch is not None:
+            if legacy_switch == "0":
+                self._reset_push_baselines_unlocked(
+                    [
+                        normalize_stable_group_id(g.group_id)
+                        for g in schedule_groups
+                        if g.enabled
+                    ]
+                )
+            self.conn.execute("DELETE FROM meta WHERE key = 'push_switch'")
+
         stored_fingerprint = self.get_meta("config_groups_fingerprint")
 
         if stored_fingerprint == config_fingerprint:
@@ -1153,8 +1165,8 @@ class SQLiteStorage(SQLiteSchemaMixin, SQLiteSerdeMixin, SQLiteScheduleMixin):
                 group_id=group.group_id,
                 name=group.name,
                 enabled=group.enabled,
-                check_on_startup=group.check_on_startup,
-                interval_check_enabled=group.interval_check_enabled,
+                check_on_startup=False,
+                interval_check_enabled=group.check_interval_minutes > 0,
                 check_interval_minutes=group.check_interval_minutes,
                 daily_check_enabled=group.daily_check_enabled,
                 daily_check_times=group.daily_check_times,
@@ -1200,7 +1212,6 @@ for _method_name in (
     "get_pending_baselines",
     "get_push_pauses",
     "set_push_pause",
-    "sync_push_switch",
     "reset_push_baselines",
     "get_schedule_sources",
     "record_source_success",

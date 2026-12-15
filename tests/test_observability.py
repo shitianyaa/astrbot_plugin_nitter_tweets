@@ -203,7 +203,7 @@ def test_manual_log_ai_emits_when_translation_enabled(monkeypatch):
 
 
 def test_scheduler_log_ai_skipped_when_translation_disabled(monkeypatch):
-    """Scheduler path: translator.enabled=False suppresses per-tweet AI logs."""
+    """A group without a translation report emits no AI logs."""
     mock_logger = MagicMock()
     monkeypatch.setattr("shared.observability.logger", mock_logger)
     monkeypatch.setattr(
@@ -229,8 +229,8 @@ def test_scheduler_log_ai_debug_does_not_flush_main_ring(monkeypatch):
     log_buffer.clear()
     log_buffer.append("warning", ["keep warning"])
     runner = SchedulerSendMixin()
-    runner.translator = SimpleNamespace(enabled=True)
-    runner._log_ai_process_results("test", [MagicMock()], None)
+    runner.translator = SimpleNamespace(enabled=False)
+    runner._log_ai_process_results("test", [MagicMock()], MagicMock())
     mock_logger.info.assert_not_called()
     assert log_buffer.snapshot()[0]["lines"] == ["keep warning"]
     assert log_buffer.snapshot(ring="debug")[0]["lines"] == ["done"]
@@ -246,8 +246,8 @@ def test_scheduler_log_ai_emits_debug_when_translation_enabled(monkeypatch):
     )
 
     runner = SchedulerSendMixin()
-    runner.translator = SimpleNamespace(enabled=True)
-    runner._log_ai_process_results("test", [MagicMock(), MagicMock()], None)
+    runner.translator = SimpleNamespace(enabled=False)
+    runner._log_ai_process_results("test", [MagicMock(), MagicMock()], MagicMock())
     assert mock_logger.debug.call_count == 2
     mock_logger.info.assert_not_called()
 

@@ -18,13 +18,13 @@ function renderRailStatus() {
     ? `${inv} 个失效目标`
     : s.push_control?.paused ? "推送已暂停"
       : s.push_control === null ? "推送状态暂不可用"
-      : running ? "运行中" : (s.running ? "调度已停用" : "调度器未启动");
+      : running ? "运行中" : (s.running ? "暂无定时计划" : "调度器未启动");
   el.className = `badge-env ${cls}`;
   el.replaceChildren(h("span", { class: "dot-live" }), h("span", { text }));
   // 三个旧 pill 的语义合并进徽标 title，悬停即可看到细分状态
   el.title = [
     `调度器：${s.running ? "运行中" : "未启动"}`,
-    `后台检查：${s.schedule_enabled ? "已开启" : "已关闭"}`,
+    `定时计划：${s.schedule_enabled ? "已启用" : "未启用"}`,
     `推送目标：${inv > 0 ? `${inv} 个异常` : "正常"}`,
   ].join("\n");
 }
@@ -127,15 +127,15 @@ function renderOverview() {
         h("span", {
           class: `badge-status ${running ? "ready" : "warn"}`,
           text: control === null ? "推送状态暂不可用" : control?.paused ? "推送已暂停"
-            : running ? "正常运行中" : (s.running ? "调度已停用" : "调度器未启动"),
+            : running ? "正常运行中" : (s.running ? "暂无定时计划" : "调度器未启动"),
         }),
-        h("span", { class: "branch-tag", text: `${cfg.check_interval_minutes || 0} 分钟轮询检查` }),
+        h("span", { class: "branch-tag", text: `${cfg.scheduled_group_count ?? 0} 个分组启用定时检查` }),
       ]),
       h("div", {
         class: "hero-desc",
         text: control === null ? "暂时无法读取推送控制状态。" : running
           ? `定时调度引擎运行正常。活跃分组已挂载 ${c.watch_users || 0} 位博主、${c.watch_queries || 0} 个搜索源与 ${c.watch_lists || 0} 个 List，通过 Nitter 实例抓取并分发。`
-          : control?.paused ? "全局暂停已生效。" : "调度引擎当前未在运行定时检查，请检查插件配置中的调度开关与分组启用状态。",
+          : control?.paused ? "全局暂停已生效。" : "请检查调度器状态，并为启用的分组设置检查间隔或每日检查时间。",
       }),
       active ? h("div", { class: "hero-desc", text: [
         state.groups.find(g => g.group_id === active.group_id)?.name || active.group_id,
@@ -285,8 +285,8 @@ function replayTargetShortLabel(umo) {
    key 与后端 _overview_attention_items 的 key 一一对应，包含它
    extend 进来的 _overview_group_diagnostics 聚合条目。测试会断言两边不漂移。 */
 const ATTENTION_NAV = {
-  scheduler_not_running: { view: "config", group: "schedule" },
-  schedule_disabled: { view: "config", group: "schedule" },
+  scheduler_not_running: { view: "groups" },
+  schedule_disabled: { view: "groups" },
   no_instances: { view: "config", group: "basic" },
   no_groups: { view: "groups" },
   no_enabled_groups: { view: "groups" },

@@ -51,7 +51,7 @@ AstrBot 插件 `astrbot_plugin_nitter_tweets`：Nitter RSS / HTML 搜索获取�
 
 新增配置同步 `_conf_schema.json`、实际读取该配置的模块、用户文档和相关测试。由兼容层分组或迁移的字段同步 `CONFIG_GROUP_BY_KEY` / `MIGRATABLE_*`，仅分组字段同步 `ScheduleGroup`。
 
-分层：`basic` / `media` / `ai_translation` / `schedule` / `push`。日志分级和诊断环见 `docs/advanced.md` 的日志诊断。
+分层：`basic` / `media` / `ai_translation` / `push`（旧 `schedule` 仅供隐藏迁移）。日志分级和诊断环见 `docs/advanced.md` 的日志诊断。
 
 ### `tweet_groups`
 
@@ -93,6 +93,7 @@ AstrBot 插件 `astrbot_plugin_nitter_tweets`：Nitter RSS / HTML 搜索获取�
 
 ## 调度与 seen
 
+- 分组独立控制间隔（0 关闭）、每日定时、无更新提示和翻译。启动只初始化时间槽。暂停与分组启用独立。
 - 首次账号/查询只 init seen，不推历史；Tag/List 真空首轮可不 init。
 - **seen 在发送成功或发送调用失败被显式处理后更新**；媒体准备失败/取消不写 seen，并须清本轮普通媒体缓存。
 - 改 `ScheduleGroup` / `ScheduledCheckResult` 时同步 status/log/message 格式与测试。
