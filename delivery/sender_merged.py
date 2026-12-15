@@ -253,6 +253,7 @@ class SenderMergedForwardMixin:
             retryable=True,
             error="video merged forward not attempted",
         )
+        forward_rejected = False
         if raw_forward_available:
             raw_nodes = self.renderer.build_merged_onebot_nodes_for_uin(
                 10000,
@@ -278,6 +279,7 @@ class SenderMergedForwardMixin:
                     error=attempt.error,
                     warning=attempt.warning,
                 )
+            forward_rejected = self._attempt_forward_rejected(attempt)
 
             # 换传输编码重发是无损的，排在下面的去视频降级之前。
             merged_tweets = [tweet for _u, _i, tweets in batches for tweet in tweets]
@@ -298,7 +300,12 @@ class SenderMergedForwardMixin:
                 retry_attempt = await self._send_onebot_umo_forward(
                     context, umo, retry_nodes, "merged scheduled tweets transport retry"
                 )
-                if retry_attempt.success or retry_attempt.uncertain:
+                if (
+                    retry_attempt.success
+                    or retry_attempt.rejected
+                    or retry_attempt.uncertain
+                    or not retry_attempt.retryable
+                ):
                     return retry_attempt
                 return None
 
@@ -306,14 +313,28 @@ class SenderMergedForwardMixin:
                 lambda: self._delivery_adapter_for_umo(context, umo),
                 merged_tweets,
                 rebuild_and_send=rebuild_and_send,
-                last_error=Exception(str(attempt.error)) if attempt.error else None,
+                last_attempt=attempt,
             )
             if retried is not None:
-                return MergedSendOutcome(
-                    success=True,
-                    mode=("uncertain_delivery" if retried.uncertain else "raw_forward"),
-                    warning=retried.warning,
-                )
+                if getattr(retried, "rejected", False):
+                    attempt = retried
+                    forward_rejected = (
+                        forward_rejected or self._attempt_forward_rejected(retried)
+                    )
+                elif getattr(retried, "success", False) or getattr(
+                    retried, "uncertain", False
+                ):
+                    return MergedSendOutcome(
+                        success=True,
+                        mode=(
+                            "uncertain_delivery"
+                            if getattr(retried, "uncertain", False)
+                            else "raw_forward"
+                        ),
+                        warning=getattr(retried, "warning", ""),
+                    )
+                else:
+                    attempt = retried
 
         if not raw_forward_available:
             nodes = self.renderer.build_merged_nodes_for_uin(
@@ -340,6 +361,7 @@ class SenderMergedForwardMixin:
                     error=attempt.error,
                     warning=attempt.warning,
                 )
+            forward_rejected = self._attempt_forward_rejected(attempt)
 
         if omitted_videos and not media_only:
             raw_nodes_nv = self.renderer.build_merged_onebot_nodes_for_uin(
@@ -384,6 +406,9 @@ class SenderMergedForwardMixin:
                     delivery_status=("partial_failed" if retry_accepted else "failed"),
                     delivery_error=raw_retry_attempt.error or attempt.error,
                 )
+            forward_rejected = forward_rejected or self._attempt_forward_rejected(
+                raw_retry_attempt
+            )
             nodes_nv = self.renderer.build_merged_nodes_for_uin(
                 10000,
                 batches,
@@ -426,11 +451,12 @@ class SenderMergedForwardMixin:
                     delivery_status=("partial_failed" if retry_accepted else "failed"),
                     delivery_error=retry_attempt.error or attempt.error,
                 )
+            forward_rejected = forward_rejected or self._attempt_forward_rejected(
+                retry_attempt
+            )
             attempt = retry_attempt
 
-        reject = bool(attempt.error) and self._is_forward_payload_rejected_error(
-            Exception(str(attempt.error))
-        )
+        reject = forward_rejected or self._attempt_forward_rejected(attempt)
         remaining_batches = batches
         remaining_start_index = tweet_start_index
         remaining_group_label = group_label

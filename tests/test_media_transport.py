@@ -652,6 +652,130 @@ async def test_forward_retry_is_inert_without_policy(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "last_error",
+    [
+        RuntimeError("retcode=1200 res_id failed"),
+        RuntimeError("retcode=100 no message receipt"),
+        RuntimeError("Timeout: NTEvent serviceAndMethod:sendMsg"),
+    ],
+)
+async def test_forward_retry_skips_any_explicit_rejection(tmp_path, last_error):
+    sender = TweetSender({})
+    adapter = OneBotDeliveryAdapter(sender, _onebot_profile())
+    rebuild_and_send = AsyncMock(return_value=True)
+
+    result = await sender._retry_forward_with_transport(
+        lambda: adapter,
+        [_tweet_with(_image(tmp_path))],
+        rebuild_and_send=rebuild_and_send,
+        last_error=last_error,
+    )
+
+    assert result is None
+    rebuild_and_send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_forward_retry_allows_snowluma_enoent_transport_error(tmp_path):
+    sender = TweetSender({})
+    adapter = OneBotDeliveryAdapter(sender, _onebot_profile())
+    rebuild_and_send = AsyncMock(return_value=True)
+
+    result = await sender._retry_forward_with_transport(
+        lambda: adapter,
+        [_tweet_with(_image(tmp_path))],
+        rebuild_and_send=rebuild_and_send,
+        last_error=RuntimeError("retcode=100 ENOENT copyfile no message receipt"),
+    )
+
+    assert result is True
+    rebuild_and_send.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_forward_retry_stops_remaining_encodings_on_rejection(tmp_path):
+    sender = TweetSender({})
+    adapter = OneBotDeliveryAdapter(sender, _onebot_profile())
+    tweets = [_tweet_with(_image(tmp_path))]
+    rejected = SendAttempt(
+        success=False,
+        retryable=True,
+        rejected=True,
+        forward_rejected=True,
+        error="retcode=100 no message receipt",
+    )
+    seen: list[str] = []
+
+    async def rebuild_and_send(builder, encoding):
+        del builder
+        seen.append(encoding)
+        return rejected
+
+    result = await sender._retry_forward_with_transport(
+        lambda: adapter,
+        tweets,
+        rebuild_and_send=rebuild_and_send,
+        last_error=RuntimeError("cannot read file"),
+    )
+
+    assert result is rejected
+    assert seen == [MediaEncoding.BASE64]
+
+
+@pytest.mark.asyncio
+async def test_forward_retry_stops_remaining_encodings_on_uncertain(tmp_path):
+    sender = TweetSender({})
+    adapter = OneBotDeliveryAdapter(sender, _onebot_profile())
+    tweets = [_tweet_with(_image(tmp_path))]
+    uncertain = SendAttempt(
+        success=False,
+        retryable=False,
+        uncertain=True,
+        error="timed out",
+    )
+    seen: list[str] = []
+
+    async def rebuild_and_send(builder, encoding):
+        del builder
+        seen.append(encoding)
+        return uncertain
+
+    result = await sender._retry_forward_with_transport(
+        lambda: adapter,
+        tweets,
+        rebuild_and_send=rebuild_and_send,
+        last_error=RuntimeError("cannot read file"),
+    )
+
+    assert result is uncertain
+    assert seen == [MediaEncoding.BASE64]
+
+
+@pytest.mark.asyncio
+async def test_forward_retry_skips_when_last_attempt_rejected(tmp_path):
+    sender = TweetSender({})
+    adapter = OneBotDeliveryAdapter(sender, _onebot_profile())
+    rebuild_and_send = AsyncMock(return_value=True)
+    rejected = SendAttempt(
+        success=False,
+        retryable=True,
+        rejected=True,
+        error="content rejected",
+    )
+
+    result = await sender._retry_forward_with_transport(
+        lambda: adapter,
+        [_tweet_with(_image(tmp_path))],
+        rebuild_and_send=rebuild_and_send,
+        last_attempt=rejected,
+    )
+
+    assert result is None
+    rebuild_and_send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_forward_url_builder_gates_each_media_host():
     """URL 档是整份 payload 共用的，但白名单必须逐个媒体再判一次。
 

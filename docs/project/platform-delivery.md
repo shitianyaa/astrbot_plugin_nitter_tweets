@@ -42,14 +42,14 @@ weixin_oc:FriendMessage:wxid_xxx
 
 | 平台 | 适配器 | 文件 | 行为 |
 | --- | --- | --- | --- |
-| 私人号 OneBot | `OneBotDeliveryAdapter` | `delivery/onebot.py` | `aiocqhttp`、`onebot`、`onebot_v11`、`napcat` 支持直发图文同消息、Node/Nodes 合并转发、raw forward、视频独立发送与降级 |
+| 私人号 OneBot | `OneBotDeliveryAdapter` | `delivery/onebot.py` | `aiocqhttp`、`onebot`、`onebot_v11`、`napcat`、`snowluma` 支持直发图文同消息、Node/Nodes 合并转发、raw forward、视频独立发送与降级 |
 | QQ Official | `QQOfficialDeliveryAdapter` | `delivery/qq_official.py` | 正文 Event/UMO 使用安全转义的官方 Markdown；媒体独立发送，Markdown 被拒时 UMO 降级为纯文本，不使用 OneBot 合并转发 |
 | Lark/Feishu | `LarkDeliveryAdapter` | `delivery/lark.py` | 优先 native post，同框发送正文和图片，失败降级 |
 | Telegram | `TelegramDeliveryAdapter` | `delivery/telegram.py` | 使用专用发送链路关闭文本中的网页预览，保留可点击链接；额外处理 flood control retry |
 | 其他平台 | `DefaultDeliveryAdapter` | `delivery/default.py` | 使用 AstrBot `MessageChain` 普通发送 |
 
 平台识别逻辑在 `delivery/platforms.py`：
-- `PRIVATE_QQ_PLATFORM_TYPES`: 私人号 OneBot 类型（`aiocqhttp`、`onebot`、`onebot_v11`、`napcat`）。
+- `PRIVATE_QQ_PLATFORM_TYPES`: 私人号 OneBot 类型（`aiocqhttp`、`onebot`、`onebot_v11`、`napcat`、`snowluma`）。
 - `QQ_OFFICIAL_PLATFORM_TYPES`: 官方 Bot 类型及窄义兼容别名（`qq_official`、`qq_official_webhook`、`qqofficial`、`qqofficial_webhook`）。
 - `LEGACY_QQ_MEDIA_PLATFORM_TYPES`: 历史通用 `qq` 实例 ID，只保留直发媒体拆分，不作为 QQ Official 判定依据。
 - `QQ_DIRECT_MEDIA_SPLIT_TYPES`: 私人号 OneBot、QQ Official 和历史 `qq` 实例走直发媒体专用路径；OneBot 在此路径内将正文与图片组合发送、视频独立发送，QQ Official 仍拆分正文与媒体。
@@ -75,10 +75,14 @@ sender._should_use_merge_for_count(tweet_count)
 - 普通直发将同条推文的正文与全部图片放在同一条消息中，视频/GIF 独立发送。图文传输失败先更换编码重建整条消息，仍失败再按规则拆分降级；可能已送达时不重发，图片被明确拒收时不重发相同图片，非仅媒体模式保留文字兜底与提示。
 - 合并转发中图片并入推文正文节点、视频/GIF 保持独立节点，节点昵称与 uin 显示该条推文的实际作者（取不到时回退分组标识）。
 - 合并中有视频时优先 raw OneBot 节点。
-- raw 合并转发因非 payload 拒绝的原因失败时，先换传输编码重建整份节点数组重试，再考虑拆分或去视频。
-- NapCat 因读不到本地媒体文件而回的 1200（ENOENT copyfile）属于传输问题而非 payload 体积拒绝，会先走无损编码重试；只有纯体积/`res_id` 拒绝才直接拆分。
+- raw 合并转发因非 payload 拒绝的原因失败时，先换传输编码重建整份节点数组重试，再考虑拆分或去视频。编码重试中途命中拒收时立即停止剩余编码尝试，保留拒收状态后继续内容降级与拆分；中途出现不确定送达则停止全部重试。
+- NapCat 因读不到本地媒体文件而回的 1200（ENOENT copyfile）属于传输问题而非 payload 体积拒绝，会先走无损编码重试；体积或 `res_id` 拒收可触发二分拆分。
+- SnowLuma 返回 `retcode=100` 且包含 `delivery was not confirmed` 或 `no message receipt` 时，按疑似平台风控处理，合并转发沿用二分拆分重试。单独的错误码 100 不触发拆分。若消息实际已送达但回执丢失，重试可能产生重复消息。
+- 首次合并转发被拒后，后续去视频重试的普通失败不会抹掉已确认的合并转发拒收状态，仍会触发二分拆分；后续成功则正常结束，后续不确定送达则优先停止，不再拆分。
 - 合并失败时尝试去视频重试。
 - 不确定送达错误按可能已送达处理，避免重复推送。
+- 所有 OneBot 发送入口（包括定时多账号合并转发的 raw forward 路径）统一走拒收/不确定/普通失败分类；拒收优先于不确定送达判定，避免含 `Timeout` 字样的拒收被误判。
+- `SendAttempt.rejected` 表示不再重发相同字节；`SendAttempt.forward_rejected` 仅标记可触发二分拆分的合并转发拒收，普通内容拒收不会扩大拆分范围。
 - 内容被目标平台拒收（`Timeout: NTEvent ... sendMsg` 无回执、`res_id` 拒绝）标记 `SendAttempt.rejected`：传输梯度和组件级重试据此停手，因为重发同样的字节结果不变。**`retryable` 必须保持 `True`**——`sender_forward` / `sender_merged` 里的 `if not attempt.retryable: return` 同时把守着有损降级链，压低它会让去视频、拆分、降级直发和纯文本兜底一起被跳过，而那些换的是内容不是字节。该判定排在「不确定送达」之前——拒收错误文本含 `timeout` 字样，顺序反了会被误判成可能已送达而跳过降级。
 - 图片全部发送失败且非「仅媒体」时补发一条提示，链接是否附带遵循 `omit_status_url`；下载失败则写进正文，两侧措辞不同以便区分。
 - 直发图文优先使用 `call_action` 原始消息段，以控制整条消息中的图片编码；取不到 `call_action` 时回落到混合 Plain/Image 组件链。独立视频在梯度不止一档时也使用原始消息段。

@@ -35,6 +35,39 @@ except ImportError:
 class SenderForwardMixin:
     """单账号合并转发路径。"""
 
+    def _classify_forward_send_exception(
+        self,
+        exc: Exception,
+        label: str,
+        target: str,
+        *,
+        tweet_count: int | None = None,
+    ) -> str:
+        """分类并记录合并转发发送异常（拒收优先于不确定送达）。
+
+        返回 ``rejected`` / ``uncertain`` / ``retryable``；``uncertain`` 的
+        提示与降级决策由调用方处理，保持各入口原有的送达计数差异。
+        """
+        kind = self._classify_send_error(exc)
+        if kind == "rejected":
+            self.last_send_rejected = True
+            detail = (
+                f" (tweets={tweet_count}, target={target})"
+                if tweet_count is not None
+                else f" (target={target})"
+            )
+            logger.warning(
+                f"[NitterTweets] {label}{self._forward_rejection_description(exc)}{detail}"
+            )
+            logger.debug(
+                f"[NitterTweets] {label}拒收详情: {sanitize_sensitive_text(str(exc))}"
+            )
+        elif kind == "retryable":
+            logger.warning(
+                f"[NitterTweets] {label}失败: {sanitize_sensitive_text(str(exc))}"
+            )
+        return kind
+
     async def _send_event_forward_chunks(
         self,
         event,
@@ -125,31 +158,26 @@ class SenderForwardMixin:
             link_style=link_style,
         )
         last_exc: Exception | None = None
+        forward_rejected = False
+        self.last_send_rejected = False
         try:
             await event.send(event.chain_result([nodes]))
             self._notify_delivered(on_delivered, len(tweets))
             return True
         except Exception as exc:
-            if self._is_uncertain_delivery_error(exc):
+            target = sanitize_sensitive_text(self._event_target(event))
+            kind = self._classify_forward_send_exception(
+                exc, "发送合并转发节点", target, tweet_count=len(tweets)
+            )
+            if kind == "rejected":
+                last_exc = exc
+                forward_rejected = self._is_forward_payload_rejected_error(exc)
+            elif kind == "uncertain":
                 self._log_uncertain_delivery(
                     "manual forwarded tweets", self._event_target(event), exc
                 )
                 self._notify_delivered(on_delivered, len(tweets))
                 return True
-            if self._is_content_rejected_error(
-                exc
-            ) or self._is_forward_payload_rejected_error(exc):
-                self.last_send_rejected = True
-                last_exc = exc
-                target = sanitize_sensitive_text(self._event_target(event))
-                logger.warning(
-                    f"[NitterTweets] 发送合并转发节点被平台拒收 (tweets={len(tweets)}, target={target})"
-                )
-                logger.debug(
-                    f"[NitterTweets] 发送合并转发节点拒收详情: {sanitize_sensitive_text(str(exc))}"
-                )
-            else:
-                logger.warning(f"[NitterTweets] 发送合并转发节点失败: {exc}")
 
         # OneBot raw forward (PATH encoding, before transport gradient).
         if last_exc is None:
@@ -163,33 +191,24 @@ class SenderForwardMixin:
                 )
             except Exception as exc:
                 last_exc = exc
-                if self._is_uncertain_delivery_error(exc):
+                target = sanitize_sensitive_text(self._event_target(event))
+                kind = self._classify_forward_send_exception(
+                    exc, "发送 OneBot 合并转发消息", target, tweet_count=len(tweets)
+                )
+                if kind == "rejected":
+                    forward_rejected = (
+                        forward_rejected or self._is_forward_payload_rejected_error(exc)
+                    )
+                elif kind == "uncertain":
                     self._log_uncertain_delivery(
                         "manual OneBot forward fallback", self._event_target(event), exc
                     )
                     self._notify_delivered(on_delivered, len(tweets))
                     return True
-                if self._is_content_rejected_error(
-                    exc
-                ) or self._is_forward_payload_rejected_error(exc):
-                    self.last_send_rejected = True
-                    target = sanitize_sensitive_text(self._event_target(event))
-                    logger.warning(
-                        f"[NitterTweets] 发送 OneBot 合并转发消息被平台拒收 (tweets={len(tweets)}, target={target})"
-                    )
-                    logger.debug(
-                        f"[NitterTweets] 发送 OneBot 合并转发消息拒收详情: {sanitize_sensitive_text(str(exc))}"
-                    )
-                else:
-                    logger.warning(
-                        f"[NitterTweets] 发送 OneBot 合并转发消息失败: {exc}"
-                    )
 
-        # retcode 1200 / res_id fail / explicit false: split smaller merges then retry.
+        # Split recognized OneBot rejects (including SnowLuma receipt errors).
         # false return (no exception) is treated as payload reject so we can split.
-        should_split = last_exc is None or self._is_forward_payload_rejected_error(
-            last_exc
-        )
+        should_split = last_exc is None or forward_rejected
 
         # 传输编码降级是无损的，必须排在去视频降级之前。payload 被拒是体积问题，
         # `_retry_forward_with_transport` 自己会跳过那种情况。
@@ -213,24 +232,41 @@ class SenderForwardMixin:
                     if await self._send_onebot_forward(event, retry_nodes):
                         return True
                 except Exception as exc:
-                    if self._is_uncertain_delivery_error(exc):
+                    kind = self._classify_send_error(exc)
+                    if kind == "rejected":
+                        return self._send_exception_attempt(
+                            exc,
+                            "manual OneBot forward transport retry",
+                            self._event_target(event),
+                        )
+                    if kind == "uncertain":
                         self._log_uncertain_delivery(
                             "manual OneBot forward transport retry",
                             self._event_target(event),
                             exc,
                         )
                         return True
-                    logger.warning(f"[NitterTweets] 换传输编码重发合并转发失败: {exc}")
+                    logger.warning(
+                        f"[NitterTweets] 换传输编码重发合并转发失败: {sanitize_sensitive_text(str(exc))}"
+                    )
                 return None
 
-            if await self._retry_forward_with_transport(
+            transport_result = await self._retry_forward_with_transport(
                 lambda: self._delivery_adapter_for_event(event),
                 tweets,
                 rebuild_and_send=rebuild_and_send,
                 last_error=last_exc,
-            ):
-                self._notify_delivered(on_delivered, len(tweets))
-                return True
+            )
+            if transport_result:
+                if getattr(transport_result, "rejected", False):
+                    self.last_send_rejected = True
+                    forward_rejected = (
+                        forward_rejected
+                        or self._attempt_forward_rejected(transport_result)
+                    )
+                else:
+                    self._notify_delivered(on_delivered, len(tweets))
+                    return True
 
         # 有损降级：去视频重试（排在无损传输梯度之后）
         if not media_only and any(
@@ -256,27 +292,23 @@ class SenderForwardMixin:
                     return True
             except Exception as exc:
                 last_exc = exc
-                if self._is_uncertain_delivery_error(exc):
+                target = sanitize_sensitive_text(self._event_target(event))
+                kind = self._classify_forward_send_exception(
+                    exc,
+                    "发送去除视频的合并转发消息",
+                    target,
+                    tweet_count=len(tweets),
+                )
+                if kind == "rejected":
+                    forward_rejected = (
+                        forward_rejected or self._is_forward_payload_rejected_error(exc)
+                    )
+                elif kind == "uncertain":
                     self._log_uncertain_delivery(
                         "manual tweets without videos", self._event_target(event), exc
                     )
                     self._notify_delivered(on_delivered, len(tweets))
                     return True
-                if self._is_content_rejected_error(
-                    exc
-                ) or self._is_forward_payload_rejected_error(exc):
-                    self.last_send_rejected = True
-                    target = sanitize_sensitive_text(self._event_target(event))
-                    logger.warning(
-                        f"[NitterTweets] 发送去除视频的合并转发消息被平台拒收 (tweets={len(tweets)}, target={target})"
-                    )
-                    logger.debug(
-                        f"[NitterTweets] 发送去除视频的合并转发消息拒收详情: {sanitize_sensitive_text(str(exc))}"
-                    )
-                else:
-                    logger.warning(
-                        f"[NitterTweets] 发送去除视频的合并转发消息失败: {exc}"
-                    )
             try:
                 nodes_nv = self.renderer.build_nodes(
                     event,
@@ -296,28 +328,25 @@ class SenderForwardMixin:
                 self._notify_delivered(on_delivered, len(tweets))
                 return True
             except Exception as exc:
-                if self._is_uncertain_delivery_error(exc):
+                target = sanitize_sensitive_text(self._event_target(event))
+                kind = self._classify_forward_send_exception(
+                    exc,
+                    "发送去除视频的合并转发节点",
+                    target,
+                    tweet_count=len(tweets),
+                )
+                if kind == "rejected":
+                    forward_rejected = (
+                        forward_rejected or self._is_forward_payload_rejected_error(exc)
+                    )
+                elif kind == "uncertain":
                     self._log_uncertain_delivery(
                         "manual tweets without videos", self._event_target(event), exc
                     )
                     self._notify_delivered(on_delivered, len(tweets))
                     return True
-                if self._is_content_rejected_error(
-                    exc
-                ) or self._is_forward_payload_rejected_error(exc):
-                    self.last_send_rejected = True
-                    target = sanitize_sensitive_text(self._event_target(event))
-                    logger.warning(
-                        f"[NitterTweets] 发送去除视频的合并转发节点被平台拒收 (tweets={len(tweets)}, target={target})"
-                    )
-                    logger.debug(
-                        f"[NitterTweets] 发送去除视频的合并转发节点拒收详情: {sanitize_sensitive_text(str(exc))}"
-                    )
-                else:
-                    logger.warning(
-                        f"[NitterTweets] 发送去除视频的合并转发节点失败: {exc}"
-                    )
 
+        should_split = should_split or forward_rejected
         remaining = tweets
         remaining_index = tweet_start_index
         remaining_notices = notices
@@ -423,13 +452,24 @@ class SenderForwardMixin:
                 self._notify_delivered(on_delivered, len(remaining))
             return accepted
         except Exception as exc:
-            if self._is_uncertain_delivery_error(exc):
+            kind = self._classify_send_error(exc)
+            if kind == "uncertain":
                 self._log_uncertain_delivery(
                     "manual direct after forward fail", self._event_target(event), exc
                 )
                 self._notify_delivered(on_delivered, len(remaining))
                 return True
-            logger.warning(f"[NitterTweets] 合并转发降级直发仍失败: {exc}")
+            if kind == "rejected":
+                self.last_send_rejected = True
+                target = sanitize_sensitive_text(self._event_target(event))
+                logger.warning(
+                    f"[NitterTweets] 合并转发降级直发{self._forward_rejection_description(exc)} "
+                    f"(target={target})"
+                )
+                return False
+            logger.warning(
+                f"[NitterTweets] 合并转发降级直发仍失败: {sanitize_sensitive_text(str(exc))}"
+            )
             return False
 
     async def _send_forward_chunks_to_umo(
@@ -564,6 +604,7 @@ class SenderForwardMixin:
                 error=attempt.error,
                 warning=attempt.warning,
             )
+        forward_rejected = self._attempt_forward_rejected(attempt)
 
         # 去掉视频后重试
         if not media_only and any(
@@ -617,13 +658,14 @@ class SenderForwardMixin:
                         else ()
                     ),
                 )
+            forward_rejected = forward_rejected or self._attempt_forward_rejected(
+                attempt_nv
+            )
             attempt = attempt_nv
 
-        # Only split on explicit payload reject (retcode 1200 / res_id).
+        # Only split recognized OneBot payload rejects.
         # Other retryable errors (timeout/network) fall through to plain text.
-        reject = bool(attempt.error) and self._is_forward_payload_rejected_error(
-            Exception(str(attempt.error))
-        )
+        reject = forward_rejected or self._attempt_forward_rejected(attempt)
         remaining = tweets
         remaining_index = tweet_start_index
         remaining_header = header_text

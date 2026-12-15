@@ -1,12 +1,116 @@
 from __future__ import annotations
 
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
+from delivery.onebot import OneBotDeliveryAdapter
+from delivery.platforms import PlatformProfile
 from delivery.sender import TweetSender
 from media_support.service import MediaService, TweetMedia
 from shared import TweetItem
+
+
+@pytest.mark.parametrize(
+    "wording", ["group message delivery was not confirmed", "NO MESSAGE RECEIPT"]
+)
+def test_snowluma_receipt_rejection(wording):
+    sender = TweetSender({})
+    exc = Exception("ActionFailed")
+    exc.retcode = 100
+    exc.wording = wording
+    with patch("delivery.sender.logger.warning") as warning:
+        attempt = sender._send_exception_attempt(exc, "test")
+    assert attempt.rejected and attempt.retryable and not attempt.uncertain
+    assert attempt.forward_rejected
+    assert sender.last_send_rejected
+    assert "疑似平台风控" in warning.call_args.args[0]
+    assert sender._is_forward_payload_rejected_error(Exception(attempt.error))
+
+
+def test_ntevent_content_rejection_is_not_forward_split_rejection():
+    sender = TweetSender({})
+    exc = Exception("Timeout: NTEvent serviceAndMethod:NodeIKernelMsgService/sendMsg")
+    attempt = sender._send_exception_attempt(exc, "test")
+    assert attempt.rejected and not attempt.forward_rejected
+    assert attempt.retryable and not attempt.uncertain
+
+
+def test_classify_send_error_prioritizes_rejection_over_timeout():
+    sender = TweetSender({})
+    assert (
+        sender._classify_send_error(
+            Exception("Timeout: NTEvent serviceAndMethod:sendMsg")
+        )
+        == "rejected"
+    )
+    assert sender._classify_send_error(TimeoutError("timed out")) == "uncertain"
+    assert sender._classify_send_error(RuntimeError("boom")) == "retryable"
+
+
+@pytest.mark.asyncio
+async def test_send_umo_forward_uses_unified_rejection_handling():
+    sender = TweetSender({})
+    adapter = OneBotDeliveryAdapter(
+        sender,
+        PlatformProfile(platform_id="aiocqhttp", platform_types=("aiocqhttp",)),
+    )
+    exc = Exception("ActionFailed")
+    exc.retcode = 100
+    exc.wording = "group message delivery was not confirmed"
+
+    async def call_action(action, **params):
+        del action, params
+        raise exc
+
+    sender._onebot_call_action_for_umo = MagicMock(return_value=call_action)
+    with patch("delivery.sender.logger.warning") as warning:
+        attempt = await adapter.send_umo_forward(
+            None, "aiocqhttp:GroupMessage:1", [{"type": "node"}], "test"
+        )
+
+    assert attempt.rejected and attempt.forward_rejected
+    assert attempt.retryable and not attempt.uncertain
+    assert attempt.error.startswith("retcode=100 no message receipt")
+    assert sender.last_send_rejected
+    assert "疑似平台风控" in warning.call_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_send_umo_forward_preserves_uncertain_timeout():
+    sender = TweetSender({})
+    adapter = OneBotDeliveryAdapter(
+        sender,
+        PlatformProfile(platform_id="aiocqhttp", platform_types=("aiocqhttp",)),
+    )
+
+    async def call_action(action, **params):
+        del action, params
+        raise TimeoutError("timed out")
+
+    sender._onebot_call_action_for_umo = MagicMock(return_value=call_action)
+    attempt = await adapter.send_umo_forward(
+        None, "aiocqhttp:GroupMessage:1", [{"type": "node"}], "test"
+    )
+
+    assert attempt.uncertain and not attempt.retryable
+    assert not attempt.rejected
+
+
+@pytest.mark.parametrize(
+    "error, expected",
+    [
+        ("retcode=100 group message delivery was not confirmed", True),
+        ('{"retcode": 100, "wording": "no message receipt"}', True),
+        ("retcode=100 other", False),
+        ("retcode=1000 no message receipt", False),
+        ("no message receipt", False),
+        ("retcode=100 ENOENT no message receipt", False),
+    ],
+)
+def test_snowluma_requires_code_and_receipt_error(error, expected):
+    assert TweetSender._is_forward_payload_rejected_error(Exception(error)) is expected
+    assert TweetSender._is_content_rejected_error(Exception(error)) is expected
 
 
 def test_uncertain_delivery_warning_constant():

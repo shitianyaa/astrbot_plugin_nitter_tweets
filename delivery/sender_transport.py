@@ -276,22 +276,26 @@ class SenderTransportMixin:
         *,
         rebuild_and_send,
         last_error=None,
+        last_attempt=None,
     ):
         """在拆分等有损降级之前，用其他编码重建整份节点数组重试。
 
-        payload 被显式拒绝（retcode 1200 / res_id）是体积问题，换 base64 只会更大，
-        那种情况直接让位给既有的拆分机制；但 NapCat 因本地文件读不到而回的 1200
-        （ENOENT copyfile）不属于此类，由 `_is_forward_payload_rejected_error`
-        放行走这里的无损重试。
+        payload 被显式拒绝（retcode 1200 / res_id / SnowLuma 回执缺失）是体积或
+        风控问题，换 base64 只会重发同一份内容，那种情况直接让位给既有的拆分
+        机制；但 NapCat 因本地文件读不到而回的 1200（ENOENT copyfile）不属于
+        此类，由 `_is_forward_payload_rejected_error` 放行走这里的无损重试。
 
         ``adapter_factory`` 是惰性的：没有配置传输策略时（例如绕过 ``__init__``
         构造的 sender）根本不去解析适配器，行为与改动前完全一致。
         """
         if getattr(self, "transport_policy", None) is None:
             return None
-        if last_error is not None and self._is_forward_payload_rejected_error(
-            last_error
+        if last_attempt is not None and (
+            getattr(last_attempt, "rejected", False)
+            or self._attempt_forward_rejected(last_attempt)
         ):
+            return None
+        if last_error is not None and self._is_rejected_send_error(last_error):
             return None
 
         for encoding in self._forward_transport_ladder(adapter_factory(), tweets):
@@ -300,7 +304,14 @@ class SenderTransportMixin:
                 continue
             result = await rebuild_and_send(builder, encoding)
             if result is not None:
-                _log_transport("forward", encoding, "payload", "sent", "merged forward")
+                status = (
+                    "rejected"
+                    if getattr(result, "rejected", False)
+                    else "uncertain"
+                    if getattr(result, "uncertain", False)
+                    else "sent"
+                )
+                _log_transport("forward", encoding, "payload", status, "merged forward")
                 return result
             _log_transport(
                 "forward", encoding, "payload", "retryable", "merged forward"

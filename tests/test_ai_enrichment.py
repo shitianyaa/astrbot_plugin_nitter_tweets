@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -19,7 +21,7 @@ class _Context:
         return "provider"
 
     async def llm_generate(self, **kwargs):
-        del kwargs
+        self.prompt = kwargs["prompt"]
         self.llm_calls += 1
         return SimpleNamespace(completion_text="translated")
 
@@ -53,6 +55,45 @@ async def test_empty_tweet_body_skips_provider_and_llm(text):
     assert report.skipped == 1
     assert report.tweet_results[0].status == "skipped"
     assert report.tweet_results[0].reason == "empty_body"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "text",
+    [
+        "#GirlsFrontline",
+        "#少女前线 #ドルフロ",
+        "＠username ＃GirlsFrontline ❤️",
+        "@username #GirlsFrontline https://example.org/hello",
+        "❤️❤️❤️❤️❤️",
+        "123456789",
+    ],
+)
+async def test_no_translatable_text_skips_model(text):
+    context = _Context()
+    tweet = TweetItem(text=text, link="", published="")
+    report = await _translator(context).attach_translations([tweet], "manual")
+    assert report.skipped == 1
+    assert not tweet.translation
+    assert context.provider_calls == context.llm_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_translation_preserves_tags_and_default_prompt():
+    context = _Context()
+    translator = _translator(context)
+    schema = json.loads(
+        (Path(__file__).parents[1] / "_conf_schema.json").read_text(encoding="utf8")
+    )
+    assert (
+        translator.prompt_template
+        == schema["ai_translation"]["items"]["translate_prompt"]["default"]
+    )
+    text = "#GirlsFrontline Happy birthday!"
+    tweet = TweetItem(text=text, link="", published="")
+    await translator.attach_translations([tweet], "manual")
+    assert context.prompt.endswith(text)
+    assert tweet.translation == "translated"
 
 
 @pytest.mark.asyncio

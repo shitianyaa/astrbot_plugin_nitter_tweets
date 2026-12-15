@@ -44,7 +44,7 @@ def test_event_custom_platform_id_keeps_telegram_type_candidates():
 
 @pytest.mark.parametrize(
     "platform_type",
-    ["aiocqhttp", "onebot", "onebot_v11", "napcat"],
+    ["aiocqhttp", "onebot", "onebot_v11", "napcat", "snowluma"],
 )
 def test_private_qq_platform_types_use_onebot_delivery(platform_type):
     profile = PlatformResolver().from_umo(None, f"{platform_type}:GroupMessage:123")

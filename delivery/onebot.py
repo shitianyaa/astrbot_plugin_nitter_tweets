@@ -3,8 +3,6 @@ from __future__ import annotations
 from dataclasses import replace
 import inspect
 
-from astrbot.api import logger
-
 from .default import DefaultDeliveryAdapter
 from .media_transport import apply_memo
 from .outcomes import SendAttempt, SendOutcome
@@ -191,22 +189,7 @@ class OneBotDeliveryAdapter(DefaultDeliveryAdapter):
                 raw_nodes,
             )
         except Exception as exc:
-            error = str(exc)
-            if self.sender._is_uncertain_delivery_error(exc):
-                warning = self.sender.UNCERTAIN_DELIVERY_WARNING
-                self.sender._log_uncertain_delivery(label, umo, exc)
-                return SendAttempt(
-                    success=False,
-                    retryable=False,
-                    uncertain=True,
-                    error=error,
-                    warning=warning,
-                )
-            logger.warning(
-                f"[NitterTweets] 通过 OneBot action 发送失败: "
-                f"label={label}, target={umo}, error={error}"
-            )
-            return SendAttempt(success=False, retryable=True, error=error)
+            return self.sender._send_exception_attempt(exc, label, umo)
 
         return SendAttempt(success=True)
 

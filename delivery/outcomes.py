@@ -25,6 +25,9 @@ class SendAttempt:
     #: 与 retryable=True 一起返回；消费方按 rejected 分支决定是否换字节重发，
     #: 不再靠 retryable=False 截断有损降级链。
     rejected: bool = False
+    #: 合并转发 payload 被拒收，可触发二分拆分；与普通内容拒收区分，
+    #: 避免把仅图片/媒体拒收扩大成合并转发拆分。
+    forward_rejected: bool = False
     error: str = ""
     warning: str = ""
 

@@ -17,6 +17,7 @@ PRIVATE_QQ_PLATFORM_TYPES = {
     "onebot",
     "onebot_v11",
     "napcat",
+    "snowluma",
 }
 
 # AstrBot registers the WebSocket and webhook adapters under separate names, but
