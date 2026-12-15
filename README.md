@@ -1,7 +1,7 @@
 # 推文订阅
 
 <p align="center">
-  <a href="https://github.com/shitianyaa/astrbot_plugin_nitter_tweets/releases"><img alt="Version" src="https://img.shields.io/badge/version-3.0.0-blue?style=for-the-badge" /></a>
+  <a href="https://github.com/shitianyaa/astrbot_plugin_nitter_tweets/releases"><img alt="Version" src="https://img.shields.io/badge/version-2.5.0-blue?style=for-the-badge" /></a>
   <a href="https://github.com/shitianyaa/astrbot_plugin_nitter_tweets/blob/main/LICENSE"><img alt="License" src="https://img.shields.io/badge/license-AGPL--3.0-blue?style=for-the-badge" /></a>
   <a href="https://github.com/Soulter/AstrBot"><img alt="AstrBot" src="https://img.shields.io/badge/AstrBot-plugin-00A86B?style=for-the-badge" /></a>
   <img alt="Python" src="https://img.shields.io/badge/Python-3.12+-3776AB?style=for-the-badge&logo=python&logoColor=white" />
@@ -281,9 +281,13 @@ List 通过配置文件或 WebUI 添加 ID，暂无导入命令。
 - **禁止闭源与盗用**：严禁任何未保留原作者版权的二次分发、闭源倒卖或二次封装为商业闭源软件的行为；
 - **第三方资产独立授权**：`pages/dashboard/fonts/` 下内置的字体属于独立聚合分发资产，分别遵循其各自独立许可证（MiSans 字体遵循小米官方许可；JetBrains Mono 字体遵循 SIL Open Font License 1.1），详见各字体目录下的许可文本。
 
-## 3.0.0 升级行为
+## 2.5.0 升级行为
 
 配置统一使用「抓取与查询」「订阅与发送」「媒体与附件」「AI 翻译」四个分组页签。原「后台检查」页签已移除，自动检查按组设置，启动首检已取消。请在升级前备份配置和数据库。
+
+升级时，各组沿用原全局检查间隔、无更新提示和翻译设置。原先关闭间隔检查的组会设为 0 分钟，每日定时不受影响。原后台检查总开关关闭或缺失时，已有分组会停用，订阅、计划和暂停记录保留。请按需逐组启用。
+
+## 2.3.0 升级行为
 
 尚未迁移的旧版顶层关注账号和推送目标会自动迁入博主分组。已有默认分组是标签或 List 时，会创建独立的「旧版博主订阅」分组。其他旧版顶层兼容字段会在宿主加载时清理，仍依赖这些字段的配置请先通过旧版过渡迁移。转推过滤与译文原文显示由各分组独立控制，升级时保留原先实际生效的设置。
 
