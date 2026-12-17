@@ -1072,12 +1072,7 @@ class TweetMessageRenderer:
         author_label = f"@{author}" if author else "@unknown"
         quoted_tweet = getattr(tweet, "quote", None)
         is_qq_official_md = link_style == "qq_official_md"
-        blocks = [
-            TweetMessageRenderer._format_tweet_header(
-                author_label, tweet, visible_url, link_style
-            )
-        ]
-
+        markdown = link_style in {"qq_official_md", "telegram_md"}
         translation = restore_nitter_links(
             tweet.translation or "", source or ""
         ).strip()
@@ -1085,35 +1080,30 @@ class TweetMessageRenderer:
         if TweetMessageRenderer._is_blank_tweet_body(original_text):
             original_text = ""
 
-        display_translation = (
-            TweetMessageRenderer.qq_official_markdown_text(translation)
-            if is_qq_official_md
-            else translation
-        )
-        display_original = (
-            TweetMessageRenderer.qq_official_markdown_text(original_text)
-            if is_qq_official_md
-            else original_text
-        )
+        if translation == original_text:
+            translation = ""
 
-        show_original = bool(original_text)
-        if hide_original_when_translated and translation and show_original:
-            show_original = False
-
-        # Body layout (R1, all platforms including Telegram):
-        # translation as main text; original as '>' quoted block; no "翻译"/"原文"
-        # section titles. Empty body: header only (+ media summary).
-        if translation and show_original:
-            blocks.append(display_translation)
-            if is_qq_official_md:
-                blocks.append(TweetMessageRenderer._quote_markdown_block(original_text))
-            else:
-                blocks.append(TweetMessageRenderer._quote_plain_block(original_text))
-        elif translation:
-            blocks.append(display_translation)
-        elif show_original:
-            blocks.append(display_original)
-        # else: media-only / empty — omit body placeholder
+        blocks = [
+            TweetMessageRenderer._format_tweet_header(
+                author_label, tweet, link_style, translated=bool(translation)
+            )
+        ]
+        body = translation or original_text
+        if body:
+            blocks.append(
+                TweetMessageRenderer.qq_official_markdown_text(body)
+                if is_qq_official_md
+                else body
+            )
+        if translation and original_text and not hide_original_when_translated:
+            original = (
+                TweetMessageRenderer.qq_official_markdown_text(original_text)
+                if is_qq_official_md
+                else original_text
+            )
+            blocks.append(
+                f"**原文**\n\n{original}" if markdown else f"原文\n{original}"
+            )
 
         if quoted_tweet:
             blocks.append(
@@ -1155,64 +1145,69 @@ class TweetMessageRenderer:
             if media_summary:
                 blocks.append(media_summary)
 
-        # Markdown places the entry in the header; plain text ends with the URL.
-        if visible_url and link_style not in {"telegram_md", "qq_official_md"}:
+        if visible_url and markdown:
+            render_link = (
+                TweetMessageRenderer.qq_official_markdown_link
+                if is_qq_official_md
+                else TweetMessageRenderer.telegram_markdown_link
+            )
+            links = [
+                render_link("查看本帖" if quoted_tweet else "查看原帖", visible_url)
+            ]
+            if quoted_tweet and quoted_tweet.url.strip():
+                links.append(render_link("查看引用", quoted_tweet.url))
+            blocks.append(" · ".join(links))
+        elif visible_url:
             blocks.append(visible_url)
 
         return "\n\n".join(blocks)
 
     @staticmethod
-    def _format_tweet_header(
-        author: str, tweet: TweetItem, visible_url: str, link_style: str
-    ) -> str:
-        is_retweet = getattr(tweet, "is_retweet", False)
-        reposted_by = getattr(tweet, "reposted_by", "")
-        reposter = f"@{reposted_by}" if is_retweet and reposted_by else ""
-        escape_text = render_link = None
+    def _tweet_heading(text: str, link_style: str) -> str:
         if link_style == "qq_official_md":
-            escape_text = TweetMessageRenderer.qq_official_markdown_text
-            render_link = TweetMessageRenderer.qq_official_markdown_link
-        elif link_style == "telegram_md":
-            escape_text = TweetMessageRenderer.telegram_markdown_text
-            render_link = TweetMessageRenderer.telegram_markdown_link
+            return f"**{TweetMessageRenderer.qq_official_markdown_text(text)}**"
+        if link_style == "telegram_md":
+            return f"**{TweetMessageRenderer.telegram_markdown_text(text)}**"
+        return text
 
-        if escape_text is not None:
-            author = escape_text(author)
-            if is_retweet or link_style == "qq_official_md":
-                author = f"**{author}**"
-            if reposter:
-                reposter = f"**{escape_text(reposter)}**"
-
-        if reposter:
-            header = f"{reposter} 🔁 {author}"
-        elif is_retweet:
-            header = f"🔁 转推 · {author}"
-        else:
-            header = author
-
+    @staticmethod
+    def _format_tweet_header(
+        author: str, tweet: TweetItem, link_style: str, *, translated: bool
+    ) -> str:
+        heading = TweetMessageRenderer._tweet_heading
+        fields = [heading(author, link_style)]
         published = format_tweet_published(str(tweet.published or ""))
         if published:
-            # Markdown needs a hard break to keep the timestamp on its own line.
-            line_break = "  \n" if render_link is not None else "\n"
-            header += line_break + published
+            # Keep the stored timestamp intact for history and scheduling.
+            if re.fullmatch(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d", published):
+                published = published[:-3]
+            fields.append(published)
+        if translated:
+            fields.append("译文")
+        header = " · ".join(fields)
+        if not getattr(tweet, "is_retweet", False):
+            return header
 
-        if visible_url and render_link is not None:
-            is_quote = not is_retweet and getattr(tweet, "quote", None) is not None
-            label = "查看本帖" if is_quote else "查看原帖"
-            header += f" · {render_link(label, visible_url)}"
-        return header
+        reposter = getattr(tweet, "reposted_by", "")
+        name = heading(f"@{reposter}", link_style) + " " if reposter else ""
+        line_break = "  \n" if link_style in {"telegram_md", "qq_official_md"} else "\n"
+        return f"🔁 {name}转推{line_break}{header}"
 
     @staticmethod
     def _format_tweet_quote(quote: TweetQuote, *, link_style: str) -> str:
-        title = f"引用 @{quote.username}" if quote.username else "引用"
-        body = quote.text
+        title = "引用" + (f" @{quote.username}" if quote.username else "")
+        title = TweetMessageRenderer._tweet_heading(title, link_style)
+        body = quote.text.strip()
+        if not body:
+            return title
         if link_style == "qq_official_md":
-            title = f"**{TweetMessageRenderer.qq_official_markdown_text(title)}**"
             body = TweetMessageRenderer.qq_official_markdown_text(body)
         elif link_style == "telegram_md":
-            title = TweetMessageRenderer.telegram_markdown_text(title)
             body = TweetMessageRenderer.telegram_markdown_text(body)
-        return f"{title}\n{body}" if body else title
+        else:
+            return f"{title}\n{body}"
+        quoted = "\n".join(f"> {line}" if line else ">" for line in body.splitlines())
+        return f"{title}\n\n{quoted}"
 
     @staticmethod
     def _video_not_sent_notice(
@@ -1230,14 +1225,6 @@ class TweetMessageRenderer:
     def _is_blank_tweet_body(text: str) -> bool:
         value = str(text or "").strip()
         return value in {"", "(无正文)", "（无正文）"}
-
-    @staticmethod
-    def _quote_plain_block(text: str) -> str:
-        """Prefix each line with '> ' for a lightweight quote look on plain platforms."""
-        body = str(text or "")
-        if not body:
-            return ">"
-        return "\n".join("> " + line for line in body.split("\n") if line.strip())
 
     @staticmethod
     def qq_official_markdown_text(text: str) -> str:
@@ -1326,13 +1313,6 @@ class TweetMessageRenderer:
         safe_url = safe_url.replace("(", "%28").replace(")", "%29")
         safe_label = TweetMessageRenderer.qq_official_markdown_text(label)
         return f"[{safe_label}]({safe_url})"
-
-    @staticmethod
-    def _quote_markdown_block(text: str) -> str:
-        body = TweetMessageRenderer.qq_official_markdown_text(text)
-        if not body:
-            return ">"
-        return "\n".join("> " + line for line in body.split("\n") if line.strip())
 
     @staticmethod
     def telegram_markdown_text(text: str) -> str:

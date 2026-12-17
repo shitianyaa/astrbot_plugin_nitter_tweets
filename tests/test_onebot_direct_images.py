@@ -106,7 +106,7 @@ async def test_each_tweet_has_its_own_text_and_all_images(
         assert (f"author{number}" in text) == (mode != "no_text")
         assert (f"body {number}" in text) == (mode == "normal")
         assert (f"translation {number}" in text) == (not media_only)
-        assert ("12:00:00" in text) == (not media_only)
+        assert ("12:00" in text) == (not media_only)
         assert f"body {3 - number}" not in text
         assert ("header" in text) == (number == 1 and mode != "no_text")
     sender._send_context_message.assert_not_awaited()

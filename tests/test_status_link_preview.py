@@ -211,7 +211,7 @@ def test_fx_media_only_status_with_video_keeps_empty_body():
     rendered = TweetMessageRenderer.format_tweet(
         0, "yureiyks", tweet, omit_status_url=True
     )
-    assert rendered == "@yureiyks\n2026-07-29 15:15:37\n\n📎 视频/GIF 1 个"
+    assert rendered == "@yureiyks · 2026-07-29 15:15\n\n📎 视频/GIF 1 个"
 
 
 def test_fx_payload_maps_photo_tweet():
