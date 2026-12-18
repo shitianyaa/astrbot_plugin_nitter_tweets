@@ -172,8 +172,21 @@ def delivery_history_error(outcome) -> str:
     )
 
 
+def split_delivery_status(previous: str, part) -> str:
+    """Keep the worst final child result, excluding the superseded parent attempt."""
+    if previous == "uncertain" or delivery_uncertain(part):
+        return "uncertain"
+    if (
+        previous == "partial_failed"
+        or getattr(part, "omitted_videos", 0)
+        or delivery_history_status(part) != "success"
+    ):
+        return "partial_failed"
+    return "success"
+
+
 def delivery_is_complete(outcome) -> bool:
-    """Return whether an outcome counts as a successful delivery."""
+    """Whether processing completed, including handled partial deliveries."""
     return (
         bool(getattr(outcome, "success", False))
         and not delivery_uncertain(outcome)

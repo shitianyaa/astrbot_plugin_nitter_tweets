@@ -818,8 +818,8 @@ class DefaultDeliveryAdapter(DeliveryAdapter):
             sender, "forward_reject_plain_fallback_enabled", False
         ):
             safe_block_log(
-                "warning",
-                f"[NitterTweets] 发送因内容风控被拒收，跳过纯文本降级: {len(tweets)} 条推文",
+                "debug" if record_warning("部分内容未送达") else "warning",
+                f"[NitterTweets] 发送未获成功回执，跳过纯文本降级: {len(tweets)} 条推文",
             )
             return False
         record_plain_fallback()

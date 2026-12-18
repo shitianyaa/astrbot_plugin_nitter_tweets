@@ -12,6 +12,8 @@ from dataclasses import replace
 try:
     from ..shared.delivery_trace import (
         record_route,
+        record_split,
+        record_skipped,
         record_warning,
         record_plain_fallback,
     )
@@ -19,6 +21,8 @@ try:
 except ImportError:
     from shared.delivery_trace import (
         record_route,
+        record_split,
+        record_skipped,
         record_warning,
         record_plain_fallback,
     )
@@ -38,11 +42,16 @@ try:
     from ..rendering import TweetBatch
     from ..shared.observability import safe_block_log
     from .default import build_message_chain
-    from .outcomes import MergedSendOutcome, SendAttempt, send_chunk_with_receipts
+    from .outcomes import (
+        MergedSendOutcome,
+        SendAttempt,
+        send_chunk_with_receipts,
+        split_delivery_status,
+    )
 except ImportError:
     from delivery import MergedSendOutcome, SendAttempt
     from delivery.default import build_message_chain
-    from delivery.outcomes import send_chunk_with_receipts
+    from delivery.outcomes import send_chunk_with_receipts, split_delivery_status
     from rendering import TweetBatch
     from shared.observability import safe_block_log
 
@@ -471,14 +480,16 @@ class SenderMergedForwardMixin:
         delivered: list[str] = []
         split_error = ""
         split_warning = ""
+        split_status = "success"
         split_omitted_videos = 0
         if reject:
             attempted_parts: list[str] = []
             parts = self._split_batches_for_forward_retry(batches)
             if parts:
                 split_rejected = False
+                record_split()
                 safe_block_log(
-                    "info",
+                    "debug",
                     f"[NitterTweets] 定时多批次合并转发失败，拆成 {len(parts)} 段重试 (tweets={self._count_batch_tweets(batches)})",
                 )
                 index = tweet_start_index
@@ -524,6 +535,14 @@ class SenderMergedForwardMixin:
                                 ),
                                 attempted_status_ids=tuple(attempted_parts),
                             )
+                    split_status = split_delivery_status(split_status, part_outcome)
+                    if split_status != "success":
+                        split_error = (
+                            getattr(part_outcome, "delivery_error", "")
+                            or part_outcome.error
+                            or split_error
+                        )
+                        split_warning = part_outcome.warning or split_warning
                     part_delivered = tuple(
                         getattr(part_outcome, "delivered_status_ids", ()) or ()
                     )
@@ -555,7 +574,11 @@ class SenderMergedForwardMixin:
                         break
                     index += self._count_batch_tweets(part)
                 else:
-                    error = split_error or attempt.error
+                    error = (
+                        (split_error or attempt.error)
+                        if split_status != "success"
+                        else ""
+                    )
                     return MergedSendOutcome(
                         success=not split_rejected,
                         mode="split_forward",
@@ -565,7 +588,7 @@ class SenderMergedForwardMixin:
                         delivery_status=(
                             "failed"
                             if split_rejected and not delivered
-                            else "partial_failed"
+                            else split_status
                         ),
                         delivery_error=error,
                         delivered_status_ids=self._dedupe_status_ids(delivered),
@@ -623,15 +646,15 @@ class SenderMergedForwardMixin:
                 )
             delivered.extend(omitted_ids)
             safe_block_log(
-                "warning",
-                f"[NitterTweets] 合并转发因内容风控被拒收，跳过纯文本降级并标记已处理: {len(omitted_ids)} 条推文",
+                record_skipped(umo, omitted_ids),
+                f"[NitterTweets] 合并转发未获成功回执，跳过纯文本降级并标记已处理: {len(omitted_ids)} 条推文",
             )
             return MergedSendOutcome(
                 success=True,
                 mode="rejected_omitted",
                 omitted_videos=split_omitted_videos or omitted_videos,
                 error=err_msg,
-                warning="合并转发触发平台内容风控，已略过违规推文并标记已读",
+                warning="合并转发未获成功回执，已跳过相关推文并标记已处理",
                 delivery_status="partial_failed",
                 delivery_error=err_msg,
                 delivered_status_ids=self._dedupe_status_ids(delivered),

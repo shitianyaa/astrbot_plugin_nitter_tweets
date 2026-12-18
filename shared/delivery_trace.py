@@ -6,6 +6,11 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import wraps
 
+try:
+    from .observability import sanitize_diagnostic
+except ImportError:
+    from shared.observability import sanitize_diagnostic
+
 
 @dataclass
 class DeliveryTrace:
@@ -13,8 +18,12 @@ class DeliveryTrace:
     recoveries: set[str] = field(default_factory=set)
     warnings: set[str] = field(default_factory=set)
 
+    rejections: set[str] = field(default_factory=set)
+    splits: int = 0
+    skipped: set[tuple[str, str]] = field(default_factory=set)
+
     def lines(self) -> list[str]:
-        return [
+        lines = [
             f"  {label}: {'、'.join(sorted(values))}"
             for label, values in (
                 ("发送方式", self.routes),
@@ -23,6 +32,19 @@ class DeliveryTrace:
             )
             if values
         ]
+        if self.splits:
+            lines.append(f"  拆分重试: {self.splits} 次")
+        if self.rejections:
+            lines.append("  平台反馈: " + "、".join(sorted(self.rejections)))
+        if self.skipped:
+            details = "，".join(
+                f"{sanitize_diagnostic(target)} / {sanitize_diagnostic(sid)}"
+                for target, sid in sorted(self.skipped)[:5]
+            )
+            lines.append(
+                f"  跳过投递: {len(self.skipped)} 次（目标 / 推文 ID: {details}）"
+            )
+        return lines
 
 
 _current: ContextVar[DeliveryTrace | None] = ContextVar("delivery_trace", default=None)
@@ -60,6 +82,34 @@ def record_route(adapter, merged: bool) -> None:
             "lark": "飞书",
         }.get(getattr(adapter, "name", ""), "通用")
         trace.routes.add(platform + (" 合并转发" if merged else " 直发"))
+
+
+def record_rejection(suspected: bool) -> str:
+    trace = _current.get()
+    if trace is None:
+        return "warning"
+    trace.rejections.add("QQ 未返回发送回执，疑似平台风控" if suspected else "平台拒收")
+    return "debug"
+
+
+def record_split() -> None:
+    trace = _current.get()
+    if trace is not None:
+        trace.splits += 1
+
+
+def was_skipped(target: str, status_id: str) -> bool:
+    trace = _current.get()
+    return trace is not None and (target, status_id) in trace.skipped
+
+
+def record_skipped(target: str, ids) -> str:
+    trace = _current.get()
+    if trace is None:
+        return "warning"
+    trace.skipped.update((target, sid) for sid in ids)
+    trace.warnings.add("部分内容未送达")
+    return "debug"
 
 
 def record_plain_fallback() -> None:

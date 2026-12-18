@@ -393,7 +393,7 @@ def safe_task_log(level: int | str, title: str, **fields: object) -> None:
         if (
             result_status == "成功"
             and not trace.warnings
-            and ("纯文本补发" in trace.routes or trace.recoveries)
+            and ("纯文本补发" in trace.routes or trace.recoveries or trace.splits)
         ):
             result_status = "成功（已恢复）"
         if trace.warnings:
@@ -402,8 +402,6 @@ def safe_task_log(level: int | str, title: str, **fields: object) -> None:
             if result_status in {"成功", "成功（含告警）"}:
                 if "送达待核实" in trace.warnings:
                     result_status = "待核实"
-                elif trace.warnings == {"遇到平台拒收"}:
-                    result_status = "已完成（曾遇拒收）"
                 else:
                     result_status = "部分送达"
     if result_status:

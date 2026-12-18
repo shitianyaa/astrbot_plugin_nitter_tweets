@@ -28,6 +28,7 @@ try:
         clamp_int,
         generate_file_name,
         sanitize_sensitive_text,
+        safe_block_log,
     )
     from ..shared.media_status import (
         MEDIA_SIZE_LIMIT_ERROR,
@@ -51,6 +52,7 @@ except ImportError:
         clamp_int,
         generate_file_name,
         sanitize_sensitive_text,
+        safe_block_log,
     )
     from shared.media_status import (
         MEDIA_SIZE_LIMIT_ERROR,
@@ -507,9 +509,10 @@ class MediaService(MediaCacheMixin):
                     for m in status_item.media
                 ]
         except Exception as exc:
-            logger.info(
+            safe_block_log(
+                "debug",
                 f"[NitterTweets] 内部 status_resolve 获取媒体候选失败，回退 xdown: "
-                f"tweet={_safe_url(getattr(tweet, 'x_url', ''))}, error={type(exc).__name__}: {_safe_text(exc)}"
+                f"tweet={_safe_url(getattr(tweet, 'x_url', ''))}, error={type(exc).__name__}: {_safe_text(exc)}",
             )
         return []
 

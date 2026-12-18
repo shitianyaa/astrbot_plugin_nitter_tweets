@@ -601,7 +601,11 @@ class NitterClient:
         if result is None:
             result = SchedulerFetchResult([], [], complete=True)
         self._log_instance_fetch_success(
-            attempt_index, instance, username, len(result.tweets)
+            attempt_index,
+            instance,
+            username,
+            len(result.tweets),
+            is_list=path_override.startswith("i/lists/"),
         )
         return instance, result
 
@@ -825,13 +829,16 @@ class NitterClient:
         instance: str,
         username: str,
         tweet_count: int,
+        *,
+        is_list: bool = False,
     ) -> None:
         if index <= 0:
             return
 
-        logger.info(
+        safe_block_log(
+            "debug",
             "[NitterTweets] RSS 实例成功，已完成实例切换: "
-            f"instance=#{index + 1}, username={username}, tweets={tweet_count}"
+            f"instance=#{index + 1}, {'list_id' if is_list else 'username'}={username}, tweets={tweet_count}",
         )
 
     async def fetch_tweets_from_instance(

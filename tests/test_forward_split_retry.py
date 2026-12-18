@@ -479,6 +479,8 @@ async def test_umo_media_only_retcode_splits_original_video_payload():
     )
 
     assert outcome.success is True
+    assert outcome.delivery_status == "success"
+    assert not outcome.delivery_error
     assert [len(part) for part, _kwargs in nested_payloads] == [1, 1]
     assert all(part[0].media[0].path == "video.mp4" for part, _ in nested_payloads)
     assert all(kwargs["media_only"] is True for _part, kwargs in nested_payloads)
@@ -1492,6 +1494,8 @@ async def test_merged_raw_forward_rejection_triggers_split():
     )
 
     assert outcome.success is True
+    assert outcome.delivery_status == "success"
+    assert not outcome.delivery_error
     assert nested == [1, 1]
     assert sender._send_onebot_umo_forward.await_count == 1
     sender._send_context_message.assert_not_awaited()

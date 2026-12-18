@@ -11,9 +11,9 @@ import asyncio
 import inspect
 
 try:
-    from ..shared.delivery_trace import delivery_reason
+    from ..shared.delivery_trace import delivery_reason, was_skipped
 except ImportError:
-    from shared.delivery_trace import delivery_reason
+    from shared.delivery_trace import delivery_reason, was_skipped
 
 try:
     from ..shared.push_control import (
@@ -260,9 +260,14 @@ class SchedulerSendMixin:
             raise PushStopped("push_storage_failed") from exc
         result = self._active_push.result
         if count_outcomes:
-            result.delivery_outcomes.update(
-                row.status for row in rows if row.record_history
-            )
+            statuses = [
+                "skipped" if was_skipped(target, row.status_id) else row.status
+                for row in rows
+                if row.record_history
+            ]
+            result.delivery_outcomes.update(statuses)
+            if statuses:
+                result.target_outcomes.setdefault(target, set()).update(statuses)
         result.cleared_delivery_intents += len(unsent)
 
     @property
@@ -550,7 +555,7 @@ class SchedulerSendMixin:
                             **send_kwargs,
                         ),
                     )
-                    delivery_complete = self._delivery_is_complete(outcome)
+                    delivery_complete = delivery_history_status(outcome) == "success"
                     # A failed send is terminal for this scheduled batch. Mark
                     # the target handled so successful targets are not sent the
                     # same tweet again on the next interval.
@@ -1009,7 +1014,7 @@ class SchedulerSendMixin:
                         **merge_kwargs,
                     ),
                 )
-                delivery_complete = self._delivery_is_complete(outcome)
+                delivery_complete = delivery_history_status(outcome) == "success"
                 # A failed merge is also terminal for this scheduled batch;
                 # otherwise successful targets receive the same tweets again.
                 for batch, _ in target_batches:

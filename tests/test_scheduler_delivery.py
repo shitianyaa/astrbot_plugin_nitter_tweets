@@ -602,6 +602,59 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
             [(first, "success"), (pending, "uncertain"), (untouched, "success")],
         )
 
+    async def test_split_receipts_distinguish_recovery_and_skipped_targets(self):
+        targets = ["aiocqhttp:GroupMessage:1", "aiocqhttp:GroupMessage:2"]
+        config = {
+            "tweet_groups": [
+                {
+                    "group_id": "default",
+                    "watch_users": ["NASA"],
+                    "push_targets": targets,
+                }
+            ],
+            "merge_tweet_threshold": 1,
+            "forward_reject_plain_fallback_enabled": False,
+            "send_batch_summary_enabled": False,
+        }
+        nitter = _MultiUserNitter({"NASA": [self._make_tweet("NASA", "101")]})
+        scheduler = self._create_scheduler(
+            config, nitter=nitter, sender=TweetSender(config)
+        )
+        scheduler.context = types.SimpleNamespace(send_message=AsyncMock())
+        await scheduler.run_check()
+        nitter.tweets_by_user["NASA"][:0] = [
+            self._make_tweet("NASA", sid) for sid in ("103", "102")
+        ]
+        reject = RuntimeError("ActionFailed: retcode=100 no message receipt")
+        scheduler.context.send_message.side_effect = [
+            reject,
+            True,
+            True,
+            reject,
+            True,
+            reject,
+        ]
+        with patch("shared.observability.logger") as logger:
+            result = await scheduler.run_check()
+        logger.warning.assert_called_once()
+        message = logger.warning.call_args.args[0]
+        self.assertIn("疑似平台风控", message)
+        self.assertNotIn("平台拒收", message)
+        self.assertIn("拆分重试: 2 次", message)
+        self.assertIn("跳过投递: 1 次", message)
+        self.assertIn(targets[1], message)
+        self.assertEqual(result.pushed_target_successes, 1)
+        self.assertEqual(result.delivery_outcomes, {"success": 3, "skipped": 1})
+        summary = result.format_structured_task_log()
+        self.assertIn("完整送达 1 个目标，部分送达 1 个目标", summary)
+        self.assertIn("成功 3 次，跳过 1 次", summary)
+        rows = await scheduler.storage.get_push_history("default")
+        self.assertCountEqual(
+            [row.delivery_status for row in rows], ["success"] * 3 + ["partial_failed"]
+        )
+        await scheduler.run_check()
+        self.assertEqual(scheduler.context.send_message.await_count, 6)
+
     async def test_plain_fallback_keeps_partial_failure_in_scheduled_and_replay_history(
         self,
     ):
@@ -3590,8 +3643,9 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
 
         result = await scheduler.run_check(reason="test_partial_media_complete")
 
-        self.assertEqual(result.pushed_target_successes, 1)
-        self.assertEqual(result.pushes[0].success_targets, 1)
+        self.assertEqual(result.pushed_target_successes, 0)
+        self.assertEqual(result.pushes[0].success_targets, 0)
+        self.assertIn("部分送达 1 个目标", result.format_structured_task_log())
         self.assertIn("201", await scheduler.storage.get_seen_ids("global", "NASA"))
         history = await scheduler.storage.get_push_history("global", "NASA")
         self.assertEqual(len(history), 1)

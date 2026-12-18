@@ -322,25 +322,13 @@ class NitterTweetScheduler(
     def _log_check_result(
         self, result: ScheduledCheckResult, duration_ms: float | None = None
     ) -> None:
-        recovered_sources = 0
         for source, attempts in result.source_attempts.items():
             if len(attempts) > 1:
-                if any(
-                    item.partition("=")[2].startswith(("失败", "跳过"))
-                    for item in attempts
-                ) and any(item.endswith("=成功") for item in attempts):
-                    recovered_sources += 1
                 safe_block_log(
                     "debug",
                     f"[NitterTweets] 抓取完整轨迹: group={result.group_id}, "
                     f"source={source}, attempts={' ➔ '.join(attempts)}",
                 )
-        if recovered_sources and not result.needs_attention:
-            safe_block_log(
-                "warning",
-                f"[NitterTweets] 抓取来源异常，后备已恢复: group={result.group_id}, "
-                f"恢复源数={recovered_sources}，原因见本轮任务摘要",
-            )
         trace = take_delivery_trace()
         summary = result.format_structured_task_log(
             duration_ms=duration_ms, delivery_trace=trace
@@ -1303,6 +1291,15 @@ class NitterTweetScheduler(
                     continue
 
                 instance = fetch_result.instance
+                instances = getattr(self.nitter, "instances", ())
+                if (
+                    instance
+                    and isinstance(instances, (tuple, list))
+                    and instance in instances
+                ):
+                    result.source_instance_numbers[username] = (
+                        instances.index(instance) + 1
+                    )
                 tweets = fetch_result.tweets
                 result.retweet_filtered += fetch_result.retweet_filtered
                 result.source_statuses[username] = fetch_result.fetch_status or (

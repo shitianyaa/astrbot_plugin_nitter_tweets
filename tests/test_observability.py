@@ -559,3 +559,48 @@ def test_uncertain_preview_does_not_claim_success(monkeypatch):
     assert "已提交 1 条" in text
     assert "实际发送" not in text
     assert "成功" not in text
+
+
+def test_failed_fetch_avoids_false_no_update_and_repeated_reasons():
+    attempts = [
+        "FxTwitter=失败: HTTP 500",
+        "单账号RSS=失败: HTTP 404; HTTP 429",
+        "HTML=失败: cooldown",
+    ]
+    result = ScheduledCheckResult(
+        reason="interval",
+        users=["alice"],
+        failed_users={"alice": "; ".join(reversed(attempts[1:]))},
+        source_attempts={"alice": attempts},
+    )
+    summary = result.format_structured_task_log()
+    assert "无新推文" not in summary
+    assert "未能确认更新" in summary
+    assert "未触发推送（抓取失败）" in summary
+    assert summary.count("HTTP 429") == 1
+    result.users.append("bob")
+    result.no_new_users.append("bob")
+    result.failed_users["alice"] = "独立错误"
+    summary = result.format_structured_task_log()
+    assert "部分来源抓取失败" in summary
+    assert "独立错误" in summary
+
+
+def test_recovered_fetch_has_one_info_summary(monkeypatch):
+    from scheduler.runner import NitterTweetScheduler
+
+    logger = MagicMock()
+    monkeypatch.setattr("shared.observability.logger", logger)
+    result = ScheduledCheckResult(
+        reason="interval",
+        users=["alice"],
+        source_attempts={"alice": ["FxTwitter=失败: HTTP 500", "单账号RSS=成功"]},
+        source_instance_numbers={"alice": 2},
+    )
+    object.__new__(NitterTweetScheduler)._log_check_result(result)
+    logger.warning.assert_not_called()
+    logger.info.assert_called_once()
+    message = logger.info.call_args.args[0]
+    assert "正常完成（已恢复）" in message
+    assert "Nitter #2" in message
+    assert "HTTP 500" in message

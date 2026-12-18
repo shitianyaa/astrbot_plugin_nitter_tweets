@@ -5,10 +5,20 @@ import re
 from copy import copy
 
 try:
-    from ..shared.delivery_trace import record_route, record_warning, delivery_reason
+    from ..shared.delivery_trace import (
+        record_route,
+        record_warning,
+        delivery_reason,
+        record_rejection,
+    )
     from .diagnostics import log_delivery_result
 except ImportError:
-    from shared.delivery_trace import record_route, record_warning, delivery_reason
+    from shared.delivery_trace import (
+        record_route,
+        record_warning,
+        delivery_reason,
+        record_rejection,
+    )
     from delivery.diagnostics import log_delivery_result
 
 try:
@@ -520,10 +530,9 @@ class TweetSender(
                     if ("res_id" in error.lower() or "1200" in error)
                     else "内容被目标平台拒收"
                 )
-            record_warning("遇到平台拒收")
             safe_block_log(
-                "warning",
-                f"[NitterTweets] 发送被目标平台拒收，不再重发相同内容: {clean_reason}",
+                record_rejection(self._is_snowluma_receipt_error(exc)),
+                f"[NitterTweets] 不再重发相同内容: {clean_reason}",
             )
             # 只表达「同样的字节别再发一遍」。retryable 保持 True，让既有的
             # 有损降级链（去视频、拆分、降级直发、纯文本）照常运行——那些都是
