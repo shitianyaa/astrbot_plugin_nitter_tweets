@@ -21,7 +21,7 @@ try:
         LEGACY_GLOBAL_GROUP_ID,
         normalize_stable_group_id,
     )
-    from .records import PushHistoryGroupSummary, PushHistoryRecord
+    from .records import PushHistoryGroupSummary, PushHistoryRecord, history_author
     from .seen import SEEN_LIMIT_PER_USER
     from .sqlite_schedule import SQLiteScheduleMixin
     from .sqlite_schema import (
@@ -39,7 +39,11 @@ except ImportError:
         LEGACY_GLOBAL_GROUP_ID,
         normalize_stable_group_id,
     )
-    from storage.records import PushHistoryGroupSummary, PushHistoryRecord
+    from storage.records import (
+        PushHistoryGroupSummary,
+        PushHistoryRecord,
+        history_author,
+    )
     from storage.seen import SEEN_LIMIT_PER_USER
     from storage.sqlite_schedule import SQLiteScheduleMixin
     from storage.sqlite_schema import (  # noqa: F401  拆分前定义于此，保留再导出
@@ -95,6 +99,9 @@ class SQLiteStorage(SQLiteSchemaMixin, SQLiteSerdeMixin, SQLiteScheduleMixin):
                 check_same_thread=False,
             )
             connection.row_factory = sqlite3.Row
+            connection.create_function(
+                "history_author", 1, history_author, deterministic=True
+            )
             self.conn = connection
             try:
                 await asyncio.to_thread(self._init_schema)
@@ -907,8 +914,15 @@ class SQLiteStorage(SQLiteSchemaMixin, SQLiteSerdeMixin, SQLiteScheduleMixin):
                 .replace("%", "\\%")
                 .replace("_", "\\_")
             )
-            clauses.append("username LIKE ? ESCAPE '\\' COLLATE NOCASE")
-            params.append(f"%{escaped_username}%")
+            # username 是订阅键。仅在原帖地址缺少作者时读取旧记录的推文快照。
+            clauses.append(
+                r"""(username LIKE ? ESCAPE '\' COLLATE NOCASE OR
+                     COALESCE(history_author(original_link),
+                              CASE WHEN json_valid(tweet_data)
+                                   THEN history_author(json_extract(tweet_data, '$.link')) END)
+                     LIKE ? ESCAPE '\' COLLATE NOCASE)"""
+            )
+            params.extend([f"%{escaped_username}%"] * 2)
         where = "WHERE " + " AND ".join(clauses) if clauses else ""
         return where, params
 

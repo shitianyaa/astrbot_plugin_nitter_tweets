@@ -274,7 +274,10 @@ function apiGet(path, params) {
     records: [{
       id: 99,
       group_id: 'g1',
-      username: 'nasa',
+      username: 'list:123',
+      group_type: 'list',
+      author_username: 'Sky_Lab',
+      subscription_source: 'List 123',
       delivery_status: 'success',
       instance: 'https://nitter.internal:8443/private-path?token=xyz#hash',
       target_umo: 'telegram:GroupMessage:1',
@@ -295,8 +298,19 @@ assert.equal(redactInstanceLabel(''), '');
   assert.deepEqual(requests, [{ path: 'web/history', params: { limit: RECENT_PUSH_LIMIT, offset: 0 } }]);
   assert.equal(state.recentPushes.length, 1);
 
+  const record = state.recentPushes[0];
+  for (const row of [deployRow(record), historyRow(record, 1)]) {
+    const rendered = JSON.stringify(row);
+    assert.ok(rendered.includes('@Sky_Lab'));
+    assert.ok(!rendered.includes('@list:'));
+  }
+  assert.equal(historyAuthor({ ...record, author_username: '' }), 'List 123');
+  const tagRow = historyRow({ ...record, group_type: 'tag', username: 'q:#space', subscription_source: '搜索「#space」' }, 1);
+  assert.ok(JSON.stringify(tagRow).includes('"text":"#space"'));
   openHistoryDetail(99);
   const allText = JSON.stringify(opened.body);
+  assert.ok(allText.includes('@Sky_Lab'));
+  assert.ok(allText.includes('List 123'));
   assert.ok(allText.includes('https://nitter.internal:8443'));
   assert.ok(!allText.includes('private-path'));
   assert.ok(!allText.includes('token=xyz'));

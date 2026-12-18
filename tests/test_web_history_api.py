@@ -163,6 +163,54 @@ class WebHistoryFilterTest(unittest.TestCase):
         assert sum(1 for r in unfiltered if r.delivery_status == "failed") == 2
 
 
+@pytest.mark.asyncio
+async def test_history_author_search_keeps_sources_and_pages(tmp_path):
+    db = SQLiteStorage(tmp_path / "history.db")
+    await db.connect()
+    try:
+        for index, key in enumerate(["list:123", "q:#space", "reader", "list:456"], 1):
+            author = "Sky_Lab" if index < 4 else "SkyXLab"
+            tweet = TweetItem(
+                text="hello",
+                link=f"https://x.com/{author}/status/{index}",
+                published="",
+                is_retweet=key == "reader",
+            )
+            for target in ["a", "b"]:
+                db.record_push_history(
+                    GROUP, key, tweet, target, "scheduled", pushed_at=index
+                )
+        # 旧记录仅在推文快照中保留链接。
+        db.conn.execute(
+            "UPDATE push_history SET original_link = '' WHERE username='q:#space'"
+        )
+        assert db.count_push_history(GROUP, "@sKy_l", status="success") == 3
+        for source in ["123", "#space", "reader"]:
+            assert db.count_push_history(GROUP, source) == 1
+        assert db.count_push_history(GROUP, "x.com") == 0
+        assert db.count_push_history(GROUP, "%") == 0
+        assert db.count_push_history(GROUP, "Sky", status="failed") == 0
+        for offset, source in enumerate(["reader", "q:#space", "list:123"]):
+            rows = db.get_push_history(
+                GROUP, "@sKy_l", limit=1, offset=offset, status="success"
+            )
+            (item,) = WebAPIHistoryMixin._group_history_records(rows, {}, {})
+            assert item["username"] == source
+            assert item["author_username"] == "Sky_Lab"
+            assert item["target_count"] == 2
+    finally:
+        db.close()
+
+
+def test_history_anonymous_link_falls_back_to_subscription():
+    record = _history_record(record_id=1, target="a", pushed_at=1, status="success")
+    record.original_link = record.tweet.link = "https://x.com/i/status/123"
+    record.username = "list:123"
+    (item,) = WebAPIHistoryMixin._group_history_records([record], {}, {})
+    assert item["author_username"] == ""
+    assert item["subscription_source"] == "List 123"
+
+
 class WebHistorySerializeTest(unittest.TestCase):
     def test_serialize_has_media_matches_tweet(self):
         for with_media in (True, False):
@@ -384,7 +432,7 @@ def test_history_page_size_through_route_and_sqlite(limit, status):
 def _history_record(
     *, record_id: int, target: str, pushed_at: int, status: str, error: str = ""
 ):
-    return types.SimpleNamespace(
+    return PushHistoryRecord(
         id=record_id,
         group_id="default",
         username="nasa",

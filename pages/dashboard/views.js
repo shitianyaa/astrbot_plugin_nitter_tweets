@@ -238,11 +238,17 @@ function metricBox(label, sub, value, delta, deltaUp = false, onClick = null) {
 
 /* 推送记录行：总览与历史共用，列与原型 deploy-row 一致
    （状态 / 正文+作者 / 目标 / 时间 / 来源实例 / 操作菜单）。 */
+function historyAuthor(r) {
+  if (r.author_username) return '@' + r.author_username;
+  if (r.subscription_source) return r.subscription_source;
+  return r.username && !/^(list|q):/i.test(r.username) ? '@' + r.username : "未知作者";
+}
+
 function deployRow(r, { compact = false, onSelect = null } = {}) {
   const status = r.delivery_status || "success";
   const glyphClass = status === "success" ? "ready" : status === "partial_failed" ? "warn" : "error";
   const title = (r.text_preview || "").trim() || (r.has_media ? "（该推文为纯图片/视频附件）" : "（无正文）");
-  const author = r.username ? `@${r.username}` : (r.subscription_source || "");
+  const author = historyAuthor(r);
   return h("div", {
     class: "deploy-row",
     role: onSelect ? "button" : null,
@@ -432,6 +438,10 @@ function renderHistory() {
 /* 历史行：勾选框 + 整行点选（双击/划选保护），点开走详情抽屉。
    dataset.recordId 供 syncHistoryCheckboxes 原位同步，不重建行。 */
 function historyRow(r, sequence) {
+  const author = historyAuthor(r);
+  const source = r.author_username && r.subscription_source;
+  const query = r.group_type === "tag" ? (r.username || "").replace(/^q:/i, "") : "";
+  const tag = r.group_type === "list" ? "List" : query.length > 20 ? "标签" : query;
   const st = r.delivery_status;
   const stLabel = historyDeliveryLabel(st);
   const glyphClass = st === "success" ? "ready" : st === "failed" ? "error" : "warn";
@@ -442,7 +452,7 @@ function historyRow(r, sequence) {
   // 原生勾选翻转并吞掉 change 事件），切换统一走 onChange。
   const checkbox = h("input", {
     type: "checkbox",
-    "aria-label": `选择 ${r.username || "unknown"} 的记录以批量重推`,
+    "aria-label": `选择 ${author} 的记录以批量重推`,
     checked: state.historySelection.has(r.id),
     onClick: e => e.stopPropagation(),
     onChange: e => setHistoryRecordSelected(r.id, e.target.checked, e.target),
@@ -474,7 +484,7 @@ function historyRow(r, sequence) {
         type: "button",
         text: title,
         title,
-        "aria-label": `查看 ${r.username || "unknown"} 的推送详情`,
+        "aria-label": `查看 ${author} 的推送详情`,
         onClick: e => {
           e.stopPropagation();
           if (e.detail > 1) return;                            // 双击序列只认第一击
@@ -483,9 +493,10 @@ function historyRow(r, sequence) {
         },
       }),
       h("div", { class: "deploy-sub" }, [
-        h("span", { text: r.username ? `@${r.username}` : "unknown" }),
+        h("span", { text: author }),
         h("span", { text: relativeTime(r.pushed_at) }),
         r.group_name ? h("span", { class: "branch-tag", text: r.group_name }) : null,
+        source && tag ? h("span", { class: "branch-tag", text: tag, title: source }) : null,
         hasMedia ? h("span", { class: "branch-tag", text: "附件媒体" }) : null,
         h("span", { class: "history-mobile-time", text: formatDateTime(r.pushed_at) }),
       ]),
@@ -529,7 +540,7 @@ function openHistoryDetail(recordId) {
         hasMedia ? h("span", { class: "badge", text: "含媒体" }) : null,
       ]),
       h("div", { class: "detail-author-row" }, [
-        h("span", { class: "detail-author-name", text: r.username ? `@${r.username}` : "未知作者" }),
+        h("span", { class: "detail-author-name", text: historyAuthor(r) }),
         h("span", { class: "detail-sep", text: "·" }),
         h("span", { class: "detail-time", text: formatDateTime(r.pushed_at) || "-" }),
       ]),
@@ -570,6 +581,10 @@ function openHistoryDetail(recordId) {
         h("span", { text: "投递链路与来源" }),
       ]),
       h("div", { class: "detail-meta-grid" }, [
+        r.subscription_source ? h("div", { class: "detail-meta-item detail-meta-full" }, [
+          h("span", { class: "detail-meta-k", text: "订阅来源" }),
+          h("span", { class: "detail-meta-v", text: r.subscription_source }),
+        ]) : null,
         h("div", { class: "detail-meta-item" }, [
           h("span", { class: "detail-meta-k", text: "投递目标" }),
           h("span", { class: "detail-meta-v", text: replayTargetShortLabel(r.target_umo) || "-" }),
