@@ -8,6 +8,7 @@ Inspired by modern AstrBot plugin observability patterns:
 from __future__ import annotations
 
 import re
+from hashlib import blake2s
 
 from astrbot.api import logger
 
@@ -105,24 +106,48 @@ _TASK_LABELS = {
 }
 
 _KEY_RE = re.compile(r"g2a_[A-Za-z0-9_]+")
-_B64_RE = re.compile(r"base64(?:://|,)\s*[A-Za-z0-9+/=_-]+", re.IGNORECASE)
+# Match folded data before splitting a block into lines. Stop before the
+# next field (target=..., Cookie: ..., URL) rather than eating its key.
+_B64_RE = re.compile(
+    r"base64(?:://|,)\s*[a-z0-9+/_-]+=*"
+    r"(?:\s+(?!bearer\b|[a-z0-9_./+-]+(?:[:.]|=[^=,;)\]\s]))[a-z0-9+/_-]+=*)*",
+    re.IGNORECASE,
+)
 _USERINFO_RE = re.compile(r"(://)([^/@\s]+)@")
+_AUTH_RE = re.compile(
+    r"""(?i)(\bauthorization["']?\s*[:=]\s*["']?(?:(?:Basic|Bearer)\s+)?)[^\s,;"'}]+"""
+)
 _BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+")
 _JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b")
 _SENSITIVE_ASSIGNMENT_RE = re.compile(
     r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|token|password|passwd|secret|"
-    r"signature|credential)"
+    r"signature|credential|client_secret|session_token)"
     r"([\"']?\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s,;}\]]+)"
 )
 _URL_QUERY_RE = re.compile(r"(https?://[^\s/?#]+(?:/[^\s?#]*)?)\?[^\s)]+")
-_BARE_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
-_WS_RE = re.compile(r"\s+")
-_UMO_RE = re.compile(r"\b[\w.-]+:\w*Message:[^\s,;\]\)]+")
-_COOKIE_RE = re.compile(r"""(?im)\b(?:set-cookie|cookie)["']?\s*[:=].*$""")
-_FILE_RE = re.compile(
-    r"""(?i)(?:file://|(?<![\w/])[a-z]:[\\/]|(?<![\w:/])/(?:[^/\s]+/)+)[^\r\n"'<>]*"""
+_BARE_URL_RE = re.compile(r"(?:https?|socks[45]h?)://[^\s,;<>\"']+", re.IGNORECASE)
+_PUBLIC_STATUS = re.compile(
+    r"https?://(?:(?:www|mobile)\.)?(?:x|twitter)\.com/[a-z0-9_]{1,15}/status(?:es)?/[0-9]+(?=[/?#]|$)",
+    re.IGNORECASE | re.ASCII,
 )
-_TARGET_RE = re.compile(r"(?i)\b(?:target|umo|session_id|user_id)\s*=\s*[^,\s;)]+")
+_WS_RE = re.compile(r"\s+")
+_COOKIE_RE = re.compile(r"""(?im)\b(?:set-cookie|cookie)["']?\s*[:=].*$""")
+_HOST_RE = re.compile(
+    r"(?:https?://(?:\[[0-9a-f:]*:[0-9a-f:]+\][^\s\[]*|[^\s\[]+)"
+    r"|(?:[a-z0-9_-]+\.)+[a-z0-9_-]+(?::\d+)?(?:/[^\s\[]*)?"
+    r"|\[[0-9a-f:]*:[0-9a-f:]+\](?::\d+)?|[\w-]+:\d+)",
+    re.IGNORECASE,
+)
+
+
+def _instance_label(value: str) -> str:
+    """Use the same opaque label for an instance and its failover entries."""
+    host = value.split("://", 1)[-1].rstrip("/")
+    return "实例#" + blake2s(host.encode(), digest_size=3).hexdigest()
+
+
+def _instance_trace(value: str) -> str:
+    return _HOST_RE.sub(lambda match: _instance_label(match[0]), value)
 
 
 def format_elapsed(milliseconds: float | int) -> str:
@@ -147,6 +172,7 @@ def sanitize_sensitive_text(text: str) -> str:
     text = _URL_QUERY_RE.sub(r"\1?***", text)
     text = _KEY_RE.sub("***", text)
     text = _JWT_RE.sub("***", text)
+    text = _AUTH_RE.sub(r"\1***", text)
     text = _BEARER_RE.sub("Bearer ***", text)
     text = _SENSITIVE_ASSIGNMENT_RE.sub(r"\1\2***", text)
     return text
@@ -160,15 +186,17 @@ def redact_instance_urls(text: str) -> str:
     """
     if not text:
         return ""
-    return _BARE_URL_RE.sub("实例地址", str(text))
+
+    def replace_url(match):
+        public = _PUBLIC_STATUS.match(match[0])
+        return public[0] if public else "实例地址"
+
+    return _BARE_URL_RE.sub(replace_url, str(text))
 
 
 def _redact_log_text(text: str) -> str:
     text = _COOKIE_RE.sub("Cookie: ***", text)
-    text = _UMO_RE.sub("<会话已隐藏>", text)
-    text = _TARGET_RE.sub("target=***", text)
-    text = redact_instance_urls(sanitize_sensitive_text(text))
-    return _FILE_RE.sub("<路径已隐藏>", text)
+    return redact_instance_urls(sanitize_sensitive_text(text))
 
 
 def sanitize_diagnostic(value: object) -> str:
@@ -236,7 +264,7 @@ def _emit(
 def safe_block_log(level: int | str, text: str, *, exc_info: bool = False) -> None:
     """安全输出现成文本块；原始异常堆栈只交给宿主，不进入诊断环。"""
     lines = []
-    for line in str(text or "").splitlines():
+    for line in _B64_RE.sub("***", str(text or "")).splitlines():
         line = _redact_log_text(line)
         # 保留换行和缩进，不允许控制字符伪造终端内容。
         line = "".join(ch for ch in line if ch == "\t" or ord(ch) >= 32)
@@ -295,7 +323,7 @@ def safe_task_log(level: int | str, title: str, **fields: object) -> None:
         inst_str = str(instance).strip()
         if inst_str:
             lines.append(
-                f"  生效实例: {sanitize_diagnostic(redact_instance_urls(inst_str))}"
+                f"  生效实例: {sanitize_diagnostic(_instance_trace(inst_str))}"
             )
 
     # 6. Failover Trace
@@ -304,7 +332,7 @@ def safe_task_log(level: int | str, title: str, **fields: object) -> None:
         trace_str = str(failover_trace).strip()
         if trace_str:
             lines.append(
-                f"  轮换轨迹: {sanitize_diagnostic(redact_instance_urls(trace_str))}"
+                f"  轮换轨迹: {sanitize_diagnostic(_instance_trace(trace_str))}"
             )
 
     # 7. Tweet Summary
@@ -362,6 +390,12 @@ def safe_task_log(level: int | str, title: str, **fields: object) -> None:
     result_status = fields.get("result_status")
     if trace is not None:
         lines.extend(trace.lines())
+        if (
+            result_status == "成功"
+            and not trace.warnings
+            and ("纯文本补发" in trace.routes or trace.recoveries)
+        ):
+            result_status = "成功（已恢复）"
         if trace.warnings:
             if _normalize_level(level) == "info":
                 level = "warning"
@@ -403,6 +437,8 @@ def safe_log(level: int | str, event_name: str, **fields: object) -> None:
     for key, value in fields.items():
         if key not in ALLOWED_DIAGNOSTIC_FIELDS:
             continue
+        if key in {"host", "from_host", "to_host"} and value:
+            value = _instance_label(str(value))
         sanitized = sanitize_diagnostic(value)
         parts.append(f"{key}={sanitized}")
     _emit(level, f"{LOG_PREFIX} " + " | ".join(parts))

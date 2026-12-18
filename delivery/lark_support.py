@@ -448,6 +448,7 @@ async def send_media_with_video_retry(
     if len(without_videos) == len(components):
         return attempt
     if not without_videos:
+        record_warning("送达待核实")
         safe_block_log(
             "warning", "[NitterTweets] 媒体附件发送失败，全部为视频/GIF，标记为不确定"
         )

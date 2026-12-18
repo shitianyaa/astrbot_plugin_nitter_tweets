@@ -657,17 +657,29 @@ def _tweet_from_vx(link: StatusLink, data: dict[str, Any]) -> TweetItem | None:
     is_repost = bool(original or parse_status_link(repost_url))
     post = original or data
     author = _vx_author(post)
-    if is_repost:
-        status = _status_reference(
-            original or {}, author if original else "", repost_url
+    status = (
+        _status_reference(original or {}, author if original else "", repost_url)
+        if is_repost
+        else None
+    )
+    if status and status.username.lower() == "i":
+        # An anonymous permalink identifies a post, not its author.
+        status = (
+            parse_status_link(f"https://x.com/{author}/status/{status.status_id}")
+            if original and author and author.lower() != "i"
+            else None
         )
-        if not status:
-            return None
+    if status:
         status_url = status.canonical_url
     else:
+        outer = _vx_author(data)
+        if not outer or outer.lower() == "i":
+            outer = link.username
+        if is_repost and (not outer or outer.lower() == "i"):
+            return None
         status_url = (
-            f"https://x.com/{author}/status/{link.status_id}"
-            if author
+            f"https://x.com/{outer}/status/{link.status_id}"
+            if outer
             else link.canonical_url
         )
 
@@ -695,7 +707,7 @@ def _tweet_from_vx(link: StatusLink, data: dict[str, Any]) -> TweetItem | None:
         media=media,
         media_candidates=candidates,
         is_retweet=is_repost,
-        reposted_by=_vx_author(data) if is_repost else "",
+        reposted_by=_vx_author(data) if status else "",
         quote=quote,
         possibly_sensitive=_sensitivity(data, post),
     )

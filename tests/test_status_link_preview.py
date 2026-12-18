@@ -898,3 +898,26 @@ def test_media_short_links_preserve_real_external_links():
     }
     tweet = _tweet_from_syndication(link, {"quoted_tweet": quoted})
     assert tweet.quote.text == "title" and not tweet.media
+
+
+@pytest.mark.parametrize(
+    "original,expected",
+    [
+        (None, "reader/status/9"),
+        ({"text": "original", "user_screen_name": "writer"}, "writer/status/7"),
+    ],
+)
+def test_vx_repost_anonymous_permalink(original, expected):
+    from media_support.status_resolve import _tweet_from_vx
+
+    tweet = _tweet_from_vx(
+        parse_status_link("https://x.com/reader/status/9"),
+        {
+            "text": "RT",
+            "user_screen_name": "reader",
+            "retweetURL": "https://twitter.com/i/status/7",
+            "retweet": original,
+        },
+    )
+    assert tweet.link == "https://x.com/" + expected
+    assert tweet.username != "i"

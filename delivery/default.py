@@ -1,9 +1,17 @@
 from __future__ import annotations
 
 try:
-    from ..shared.delivery_trace import record_warning, delivery_reason
+    from ..shared.delivery_trace import (
+        record_warning,
+        delivery_reason,
+        record_plain_fallback,
+    )
 except ImportError:
-    from shared.delivery_trace import record_warning, delivery_reason
+    from shared.delivery_trace import (
+        record_warning,
+        delivery_reason,
+        record_plain_fallback,
+    )
 
 
 try:
@@ -273,6 +281,7 @@ class DefaultDeliveryAdapter(DeliveryAdapter):
                 )
             attempt = retry_attempt
 
+        record_plain_fallback()
         fallback = await sender._send_context_message(
             context,
             umo,
@@ -813,6 +822,7 @@ class DefaultDeliveryAdapter(DeliveryAdapter):
                 f"[NitterTweets] 发送因内容风控被拒收，跳过纯文本降级: {len(tweets)} 条推文",
             )
             return False
+        record_plain_fallback()
         attempt = await sender._send_event_chain(
             event,
             self._message_chain(
@@ -836,4 +846,6 @@ class DefaultDeliveryAdapter(DeliveryAdapter):
             ),
             "manual direct tweet fallback",
         )
+        if attempt.success and any(getattr(tweet, "media", None) for tweet in tweets):
+            record_warning("已降级为纯文本")
         return attempt.success or attempt.uncertain

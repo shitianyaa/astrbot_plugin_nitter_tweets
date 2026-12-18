@@ -139,3 +139,38 @@ async def test_group_and_manual_translation_are_independent(manual, subscription
     assert [bool(tweet.translation) for tweet in tweets] == [manual, subscription]
     assert translator.enabled is manual
     assert context.llm_calls == int(manual) + int(subscription)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error", [TimeoutError("secret-response"), RuntimeError("secret-response")]
+)
+async def test_group_translation_failures_use_safe_logs(monkeypatch, error):
+    from unittest.mock import AsyncMock, MagicMock
+
+    host, ring = MagicMock(), MagicMock()
+    monkeypatch.setattr("shared.observability.logger", host)
+    monkeypatch.setattr("shared.observability.log_buffer.append", ring)
+    context = _Context()
+    context.llm_generate = AsyncMock(side_effect=error)
+    translator = TweetTranslator(
+        context,
+        {
+            "translate_enabled": False,
+            "translation_provider_id": "example https://secret.host/api?token=abc",
+        },
+    )
+    tweets = [
+        TweetItem(
+            text="This tweet has a long English message.",
+            link=f"https://x.com/u/status/{i}",
+            published="",
+        )
+        for i in [1, 2]
+    ]
+    report = await translator.attach_translations(tweets, enabled=True)
+    assert report.failed == 2
+    for dest in [host, ring]:
+        text = str(dest.mock_calls)
+        assert "provider=example" in text
+        assert "secret" not in text and "token=abc" not in text

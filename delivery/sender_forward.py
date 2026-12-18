@@ -8,9 +8,19 @@
 from __future__ import annotations
 
 try:
-    from ..shared.delivery_trace import record_warning, delivery_reason
+    from ..shared.delivery_trace import (
+        record_warning,
+        delivery_reason,
+        record_route,
+        record_plain_fallback,
+    )
 except ImportError:
-    from shared.delivery_trace import record_warning, delivery_reason
+    from shared.delivery_trace import (
+        record_warning,
+        delivery_reason,
+        record_route,
+        record_plain_fallback,
+    )
 
 
 try:
@@ -441,7 +451,9 @@ class SenderForwardMixin:
             f"[NitterTweets] 合并转发仍失败，降级直发 (tweets={len(remaining)}/{len(tweets)})",
         )
         try:
-            accepted = await self._delivery_adapter_for_event(event).send_event(
+            adapter = self._delivery_adapter_for_event(event)
+            record_route(adapter, False)
+            accepted = await adapter.send_event(
                 event,
                 username,
                 instance,
@@ -889,6 +901,7 @@ class SenderForwardMixin:
             )
 
         # Second-level: plain text (lighter payload) for remainder only.
+        record_plain_fallback()
         plain = await self._send_context_message(
             context,
             umo,

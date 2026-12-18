@@ -8,9 +8,11 @@ from astrbot.api import logger
 
 try:
     from ..config import config_get, parse_config_bool
+    from ..shared.observability import safe_block_log
     from ..shared import TweetItem, clamp_int, strip_external_links
 except ImportError:
     from config import config_get, parse_config_bool
+    from shared.observability import safe_block_log
     from shared import TweetItem, clamp_int, strip_external_links
 
 
@@ -76,19 +78,23 @@ async def _llm_generate_with_retry(
                 timeout=LLM_CALL_TIMEOUT_SECONDS,
             )
             return response, ""
-        except TimeoutError as exc:
+        except TimeoutError:
             last_error = f"timeout({LLM_CALL_TIMEOUT_SECONDS:g}s)"
-            logger.warning(
+            safe_block_log(
+                "warning",
                 f"{LOG_PREFIX} AI {purpose} 调用超时: status={status_id}, "
                 f"provider={provider_id}, attempt={attempt}/{LLM_CALL_MAX_ATTEMPTS}, "
-                f"error={exc}"
+                f"error={last_error}",
             )
         except Exception as exc:
             last_error = type(exc).__name__ or "exception"
-            logger.warning(
+            status = getattr(exc, "status_code", None) or getattr(exc, "status", None)
+            http_detail = f", http_status={status}" if isinstance(status, int) else ""
+            safe_block_log(
+                "warning",
                 f"{LOG_PREFIX} AI {purpose} 调用失败: status={status_id}, "
                 f"provider={provider_id}, attempt={attempt}/{LLM_CALL_MAX_ATTEMPTS}, "
-                f"error={exc}"
+                f"error={last_error}{http_detail}",
             )
     return None, last_error or "failed"
 
@@ -233,8 +239,9 @@ class TweetTranslator:
             report.skipped = skipped
             return report
         if len(candidates) > 1:
-            logger.info(
-                f"{LOG_PREFIX} 翻译开始: tweets={len(candidates)}, provider={provider_id} ({source})"
+            safe_block_log(
+                "info",
+                f"{LOG_PREFIX} 翻译开始: tweets={len(candidates)}, provider={provider_id} ({source})",
             )
 
         for tweet, sid, tweet_result, reason in candidates:
@@ -254,8 +261,9 @@ class TweetTranslator:
         report.skipped = skipped
         report.failed = failed
         if len(tweets) > 1:
-            logger.info(
-                f"{LOG_PREFIX} 翻译完成: translated={translated}, skipped={skipped}, failed={failed}"
+            safe_block_log(
+                "info",
+                f"{LOG_PREFIX} 翻译完成: translated={translated}, skipped={skipped}, failed={failed}",
             )
         return report
 
@@ -309,8 +317,9 @@ class TweetTranslator:
         )
         if resp is None:
             _append_ai_warning(tweet, AI_TRANSLATION_FAILED_WARNING)
-            logger.warning(
-                f"{LOG_PREFIX} 翻译重试后仍失败: status={status_id}, error={error}"
+            safe_block_log(
+                "warning",
+                f"{LOG_PREFIX} 翻译重试后仍失败: status={status_id}, error={error}",
             )
             return ""
 

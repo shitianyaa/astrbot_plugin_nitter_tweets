@@ -439,3 +439,39 @@ for (const groupType of ["tag", "list"]) {
 }
 """.replace("SELECTOR", selector)
     run_node(harness + snapshot + payload + editor + card + scenarios)
+
+
+def test_group_editor_locked_only_while_saving():
+    source = (ROOT / "pages/dashboard/groups.js").read_text(encoding="utf-8")
+    run_node(
+        """
+const assert = require("node:assert/strict");
+const editor = { inert: false };
+const els = { sheetBody: { querySelector: sel => sel === ".group-editor" ? editor : null } };
+const state = { groupDrafts: { g: {} } };
+async function withAction(action) { await action(); }
+let finish;
+function persistGroupDraft() { return new Promise((resolve,reject) => { finish = {resolve,reject}; }); }
+"""
+        + source[
+            source.index("async function saveGroup(") : source.index(
+                "async function persistGroupDraft("
+            )
+        ]
+        + """
+(async () => {
+  for (const fail of [false,true]) {
+    const saved = saveGroup("g");
+    assert.equal(editor.inert, true);
+    if (fail) {
+      finish.reject(new Error("save failed"));
+      await assert.rejects(saved, /save failed/);
+    } else {
+      finish.resolve();
+      await saved;
+    }
+    assert.equal(editor.inert, false);
+  }
+})().catch(err => { console.error(err); process.exitCode = 1; });
+"""
+    )

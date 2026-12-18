@@ -29,6 +29,8 @@ def test_sanitize_sensitive_text_masks_credentials():
     assert "Bearer ***" in sanitize_sensitive_text(
         "Authorization: Bearer my_secret_token_123"
     )
+    assert "encoded" not in sanitize_sensitive_text("Authorization: Basic encoded")
+    assert "private" not in sanitize_diagnostic("socks5://localhost:1080/private")
     assert "***" in sanitize_sensitive_text("api_key: g2a_secret_abc123")
     assert "http://***@example.com" in sanitize_sensitive_text(
         "http://user:password@example.com"
@@ -73,8 +75,10 @@ def test_safe_task_log_formats_structured_multiline_chinese_block(monkeypatch):
     assert message.startswith("[NitterTweets] 推文检查任务完成")
     assert "  分组名称: 我的关注 (group_1)" in message
     assert "  订阅类型: Twitter List" in message
-    assert "  生效实例: nitter.tiekoetter.com" in message
-    assert "  轮换轨迹: nitter.top[429] ➔ nitter.tiekoetter.com[成功]" in message
+    label = message.split("生效实例: ")[1].splitlines()[0]
+    assert label.startswith("实例#")
+    assert f"[429] ➔ {label}[成功]" in message
+    assert "nitter." not in message
     assert "  推文统计: 新推文 1 条; 实际发送 1 条; 过滤转发 6 条" in message
     assert "  推送结果: 成功推送 1/1 个目标" in message
     assert "  执行状态: 成功" in message
@@ -137,10 +141,8 @@ def test_safe_log_formats_single_line_diagnostic_event(monkeypatch):
 
     assert mock_logger.info.called
     (message,) = mock_logger.info.call_args.args
-    assert (
-        message
-        == "[NitterTweets] event=host_failover | from_host=nitter.top | to_host=nitter.tiekoetter.com | reason=HTTP_429"
-    )
+    assert "from_host=实例#" in message and "to_host=实例#" in message
+    assert "nitter." not in message and "reason=HTTP_429" in message
 
 
 def test_emit_covers_all_level_names_and_unknown_falls_back_to_info(monkeypatch):
@@ -253,7 +255,7 @@ def test_scheduler_log_ai_emits_debug_when_translation_enabled(monkeypatch):
     mock_logger.info.assert_not_called()
 
 
-def test_safe_block_log_redacts_secrets_sessions_and_preserves_lines(monkeypatch):
+def test_safe_block_log_preserves_session_and_redacts_credentials(monkeypatch):
     from shared import log_buffer
     from shared.observability import safe_block_log
 
@@ -269,7 +271,8 @@ def test_safe_block_log_redacts_secrets_sessions_and_preserves_lines(monkeypatch
     text = "\n".join(entry["lines"])
     assert entry["lines"][0] == "summary"
     assert entry["lines"][1].startswith("  token=***")
-    for secret in ("hidden", "internal.example", "secret_cookie", "secret_session"):
+    assert "target=telegram:FriendMessage:secret_session" in text
+    for secret in ("hidden", "internal.example", "secret_cookie"):
         assert secret not in text
     mock_logger.error.assert_called_once_with(text, exc_info=True)
     log_buffer.clear()
@@ -332,7 +335,7 @@ def test_safe_task_log_redacts_instance_urls_in_instance_trace_and_error(monkeyp
         "任务失败",
         operation="fetch",
         instance="https://my-internal.nitter.corp:8443",
-        failover_trace="https://h1.lan[429] ➔ https://h2.lan[500]",
+        failover_trace="https://h1.lan[429] ➔ https://[fd00::7]:8000[500]",
         error_detail="Timeout connecting to https://secret.backend:8080/api?token=abc",
     )
 
@@ -340,11 +343,11 @@ def test_safe_task_log_redacts_instance_urls_in_instance_trace_and_error(monkeyp
     (message,) = mock_logger.warning.call_args.args
     assert "https://my-internal.nitter.corp:8443" not in message
     assert "https://h1.lan" not in message
-    assert "https://h2.lan" not in message
+    assert "fd00::7" not in message
     assert "https://secret.backend:8080" not in message
     assert "token=abc" not in message
-    assert "生效实例: 实例地址" in message
-    assert "轮换轨迹: 实例地址 ➔ 实例地址" in message
+    assert "生效实例: 实例#" in message
+    assert "[429] ➔ 实例#" in message and "[500]" in message
     assert "失败详情: Timeout connecting to 实例地址" in message
 
 
@@ -455,16 +458,16 @@ def test_scheduler_log_fxtwitter_instance_and_fallback_trace():
     assert "FxTwitter[失败] ➔ Nitter[成功]" in log_fallback
 
 
-def test_log_destinations_hide_media_and_target(monkeypatch):
+def test_log_destinations_keep_diagnostics_without_media_or_credentials(monkeypatch):
     from shared.observability import safe_block_log
 
     host, ring = MagicMock(), MagicMock()
     monkeypatch.setattr("shared.observability.logger", host)
     monkeypatch.setattr("shared.observability.log_buffer.append", ring)
     secret = (
-        "base64://YWJj+123== data:image/png;base64,XXYZ "
+        "base64://YWJj+123== data:image/png;base64,XXYZ ZGVm\nR0hJ JEU=, "
         "bot:GroupMessage:98765 target=54321 https://private.example/path "
-        "Cookie: hidden-session"
+        "https://x.com/sky/status/1?token=hidden-token Cookie: hidden-session"
     )
     for text in [
         secret,
@@ -476,8 +479,28 @@ def test_log_destinations_hide_media_and_target(monkeypatch):
         safe_log("debug", "failure", error=text)
         safe_task_log("warning", "失败", warning_detail=text)
     assert ring.call_count == 12
-    for value in ("YWJj", "XXYZ", "98765", "54321", "private", "hidden-session"):
-        assert value not in str(host.mock_calls) + str(ring.mock_calls)
+    for dest in (host, ring):
+        output = str(dest.mock_calls)
+        for value in (
+            "YWJj",
+            "XXYZ",
+            "ZGVm",
+            "R0hJ",
+            "JEU",
+            "private.example",
+            "hidden-session",
+            "hidden-token",
+        ):
+            assert value not in output
+        for value in (
+            "bot:GroupMessage:98765",
+            "target=54321",
+            "cache.jpg",
+            "/srv/private/cache.gif",
+            "file:///private/cache.png",
+            "https://x.com/sky/status/1",
+        ):
+            assert value in output
 
 
 def test_delivery_trace_isolated_between_tasks_and_previews():

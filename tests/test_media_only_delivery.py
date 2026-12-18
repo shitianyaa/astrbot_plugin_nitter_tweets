@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 import delivery.lark as lark_module
+from shared.delivery_trace import trace_delivery_task, take_delivery_trace
 from delivery import TweetSender
 from delivery.default import DefaultDeliveryAdapter
 from delivery.lark import LarkDeliveryAdapter
@@ -417,6 +418,7 @@ async def test_event_media_only_without_any_media_component_is_not_success():
 
 
 @pytest.mark.asyncio
+@trace_delivery_task
 async def test_lark_manual_post_media_failure_does_not_trigger_plain_fallback(
     monkeypatch,
 ):
@@ -435,6 +437,7 @@ async def test_lark_manual_post_media_failure_does_not_trigger_plain_fallback(
 
     accepted = await adapter.send_event(object(), "user", "instance", [_tweet()])
 
+    assert take_delivery_trace().warnings == {"部分内容未送达"}
     assert accepted is True
     sender._send_default_direct_event.assert_not_awaited()
 
@@ -477,6 +480,7 @@ async def test_lark_manual_media_only_uncertain_post_video_outcome(monkeypatch):
 
 
 @pytest.mark.asyncio
+@trace_delivery_task
 async def test_lark_manual_text_media_failure_does_not_duplicate_text(monkeypatch):
     adapter, sender = _lark_adapter()
     _patch_lark_manual_target(monkeypatch)
@@ -498,6 +502,7 @@ async def test_lark_manual_text_media_failure_does_not_duplicate_text(monkeypatc
 
     accepted = await adapter.send_event(object(), "user", "instance", [_tweet()])
 
+    assert take_delivery_trace().warnings == {"部分内容未送达"}
     assert accepted is True
     sender._send_default_direct_event.assert_not_awaited()
 
@@ -643,3 +648,16 @@ async def test_scheduled_media_only_requires_delivered_media(
     )
 
     assert outcome.success is bool(media)
+
+
+@pytest.mark.asyncio
+@trace_delivery_task
+async def test_lark_exhausted_video_attempts_are_unconfirmed():
+    from delivery.lark_support import Video, send_media_with_video_retry
+
+    send = AsyncMock(return_value=LarkSendAttempt(success=False, retryable=True))
+    result = await send_media_with_video_retry(
+        [Video(file="clip.mp4")], "video", send, "retry"
+    )
+    assert result.uncertain and send.await_count == 2
+    assert take_delivery_trace().warnings == {"送达待核实"}

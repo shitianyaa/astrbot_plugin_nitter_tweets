@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from shared.delivery_trace import trace_delivery_task, take_delivery_trace
 
 from delivery.onebot import OneBotDeliveryAdapter
 from delivery.outcomes import MergedSendOutcome, SendAttempt, SendOutcome
@@ -178,6 +179,7 @@ def test_split_tweets_for_forward_retry_halves():
 
 
 @pytest.mark.asyncio
+@trace_delivery_task
 async def test_event_forward_remainder_only_direct_after_partial_split(monkeypatch):
     """First half succeeds; second fails → direct fallback gets only remainder."""
     sender = _event_sender(monkeypatch)
@@ -204,6 +206,7 @@ async def test_event_forward_remainder_only_direct_after_partial_split(monkeypat
         return True
 
     adapter = MagicMock()
+    adapter.name = "onebot"
     adapter.send_event = AsyncMock(side_effect=send_event)
     sender._delivery_adapter_for_event = MagicMock(return_value=adapter)
 
@@ -212,6 +215,7 @@ async def test_event_forward_remainder_only_direct_after_partial_split(monkeypat
         event, "u", "https://nitter.example", tweets
     )
     assert ok is True
+    assert "OneBot 直发" in take_delivery_trace().routes
     # Right half may recursively split further (1+1 directs); union must be remainder only.
     sent_links = [t.link for batch in direct_payloads for t in batch]
     assert sent_links == [t.link for t in tweets[2:]]

@@ -67,7 +67,7 @@ def ensure_default_import_group(config, config_reader) -> ScheduleGroup:
         "name": DEFAULT_GROUP_NAME,
         "group_id": DEFAULT_GROUP_ID,
         "aliases": list(DEFAULT_GROUP_ALIASES),
-        "enabled": True,
+        "enabled": False,
         "watch_users": [],
         "push_targets": [],
     }

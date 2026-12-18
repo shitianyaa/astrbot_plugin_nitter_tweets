@@ -6,6 +6,7 @@ try:
         take_delivery_trace,
         delivery_reason,
         record_warning,
+        record_plain_fallback,
     )
 except ImportError:
     from shared.delivery_trace import (
@@ -13,6 +14,7 @@ except ImportError:
         take_delivery_trace,
         delivery_reason,
         record_warning,
+        record_plain_fallback,
     )
 
 import asyncio
@@ -1251,8 +1253,10 @@ class ManualCommandMixin:
             hide_original_when_translated=hide_original_when_translated,
         )
         try:
+            record_plain_fallback()
             await event.send(MessageChain([Plain(fallback_text)]))
-            record_warning("已降级为纯文本")
+            if any(getattr(tweet, "media", None) for tweet in remaining):
+                record_warning("已降级为纯文本")
             record_sent(len(tweets))
             return True
         except Exception as exc:

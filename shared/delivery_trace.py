@@ -62,6 +62,12 @@ def record_route(adapter, merged: bool) -> None:
         trace.routes.add(platform + (" 合并转发" if merged else " 直发"))
 
 
+def record_plain_fallback() -> None:
+    trace = _current.get()
+    if trace is not None:
+        trace.routes.add("纯文本补发")
+
+
 def record_warning(reason: str) -> bool:
     """Return whether the task summary will report this warning."""
     trace = _current.get()

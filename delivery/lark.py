@@ -2,10 +2,10 @@ from __future__ import annotations
 
 try:
     from ..shared.observability import safe_block_log
-    from ..shared.delivery_trace import delivery_reason
+    from ..shared.delivery_trace import delivery_reason, record_warning
 except ImportError:
     from shared.observability import safe_block_log
-    from shared.delivery_trace import delivery_reason
+    from shared.delivery_trace import delivery_reason, record_warning
 
 
 from .default import DefaultDeliveryAdapter
@@ -144,6 +144,8 @@ class LarkDeliveryAdapter(DefaultDeliveryAdapter):
                 sender._send_event_chain,
             )
             if not (video_attempt.success or video_attempt.uncertain):
+                if not media_only:
+                    record_warning("部分内容未送达")
                 safe_block_log(
                     "warning",
                     f"[NitterTweets] Lark post 已发送，但视频媒体发送失败: {delivery_reason(video_attempt.error)}",
@@ -199,6 +201,8 @@ class LarkDeliveryAdapter(DefaultDeliveryAdapter):
             sender._send_event_chain,
         )
         if not (media_attempt.success or media_attempt.uncertain):
+            if not media_only:
+                record_warning("部分内容未送达")
             safe_block_log(
                 "warning",
                 f"[NitterTweets] Lark 推文文本已发送，但媒体发送失败: {delivery_reason(media_attempt.error)}",

@@ -1126,36 +1126,41 @@ async function saveGroup(gid, successText = "分组已保存") {
   const interval = els.sheetBody?.querySelector("#groupInterval");
   if (interval && !interval.reportValidity()) return;
   await withAction(async () => {
-    const res = await apiPost("web/groups/update", buildGroupPayload(d));
-    // 黑名单增删随本次保存落库；失败则抛错走统一提示，pending 保留可重试
-    await flushPendingBlacklists(gid);
-    delete state.groupDrafts[gid];
-    delete state.targetProbeResults[gid];
-    if (res?.group) {
-      // update 响应自带最新分组（与 web/groups 同一序列化），原位替换省一次拉取
-      state.groups = state.groups.map(g => (g.group_id === res.group.group_id ? res.group : g));
-      try {
-        await reloadOverviewData();
-      } catch (err) {
-        await reloadGroupState();
-      }
-    } else {
-      await reloadGroupState();
+    const editor = els.sheetBody?.querySelector(".group-editor");
+    if (editor) editor.inert = true;
+    try {
+      await persistGroupDraft(gid, d);
+    } finally {
+      if (editor) editor.inert = false;
     }
-    syncGroupDrafts();
   }, successText, {
     reload: false,
     rerender: () => {
       markData("groups");
       markData("overview");
-      // 抽屉仍开着就原位重建分区并复位保存按钮（草稿已清空 →「已保存」置灰）。
-      // 用局部刷新而不是 openGroupSheet：整棵重建会把抽屉滚回顶部、丢掉焦点。
-      if (sheetOpen && gid === state.selectedGroupId) {
-        refreshGroupSheet(gid);
-        refreshSheetSaveState();
-      }
+      refreshGroupSheet(gid);
     },
   });
+}
+
+async function persistGroupDraft(gid, d) {
+  const res = await apiPost("web/groups/update", buildGroupPayload(d));
+  // 黑名单增删随本次保存落库；失败则抛错走统一提示，pending 保留可重试
+  await flushPendingBlacklists(gid);
+  delete state.groupDrafts[gid];
+  delete state.targetProbeResults[gid];
+  if (res?.group) {
+    // update 响应自带最新分组（与 web/groups 同一序列化），原位替换省一次拉取
+    state.groups = state.groups.map(g => (g.group_id === res.group.group_id ? res.group : g));
+    try {
+      await reloadOverviewData();
+    } catch (err) {
+      await reloadGroupState();
+    }
+  } else {
+    await reloadGroupState();
+  }
+  syncGroupDrafts();
 }
 
 function confirmDeleteGroup(gid) {

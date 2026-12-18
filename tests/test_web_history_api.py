@@ -184,6 +184,9 @@ async def test_history_author_search_keeps_sources_and_pages(tmp_path):
         db.conn.execute(
             "UPDATE push_history SET original_link = '' WHERE username='q:#space'"
         )
+        db.conn.execute(
+            "UPDATE push_history SET original_link = 'https://host/nitter/Sky_Lab/status/1' WHERE username='list:123'"
+        )
         assert db.count_push_history(GROUP, "@sKy_l", status="success") == 3
         for source in ["123", "#space", "reader"]:
             assert db.count_push_history(GROUP, source) == 1

@@ -19,6 +19,7 @@ from delivery.telegram import (
     _TelegramClientWithoutLinkPreview,
 )
 from shared import TweetItem, TweetMedia
+from shared.delivery_trace import take_delivery_trace, trace_delivery_task
 
 
 def test_event_custom_platform_id_keeps_telegram_type_candidates():
@@ -379,6 +380,7 @@ async def test_sender_umo_and_merged_preserve_omit_hide_and_telegram_link_style(
 
 
 @pytest.mark.asyncio
+@trace_delivery_task
 async def test_merged_direct_retries_and_fallback_preserve_telegram_markdown(tmp_path):
     clip = tmp_path / "clip.mp4"
     clip.write_bytes(b"mp4")
@@ -407,6 +409,7 @@ async def test_merged_direct_retries_and_fallback_preserve_telegram_markdown(tmp
     )
 
     assert outcome.success is True
+    assert "纯文本补发" in take_delivery_trace().routes
     assert len(sent_chains) == 3
     for chain in sent_chains:
         assert getattr(chain, "use_markdown_", False) is True
@@ -415,6 +418,7 @@ async def test_merged_direct_retries_and_fallback_preserve_telegram_markdown(tmp
 
 
 @pytest.mark.asyncio
+@trace_delivery_task
 async def test_forward_plain_fallbacks_preserve_telegram_markdown(monkeypatch):
     plain_chain = build_message_chain([Plain("hi")], link_style="plain")
     assert getattr(plain_chain, "use_markdown_", False) in (False, None)
@@ -442,6 +446,7 @@ async def test_forward_plain_fallbacks_preserve_telegram_markdown(monkeypatch):
         link_style="telegram_md",
     )
     assert merged_outcome.success is True
+    assert "纯文本补发" in take_delivery_trace().routes
     assert merged_outcome.mode == "plain_fallback"
     assert len(merged_chains) == 2
     assert getattr(merged_chains[-1], "use_markdown_", False) is True
@@ -472,6 +477,7 @@ async def test_forward_plain_fallbacks_preserve_telegram_markdown(monkeypatch):
         link_style="telegram_md",
     )
     assert forward_outcome.success is True
+    assert "纯文本补发" in take_delivery_trace().routes
     assert len(forward_chains) == 2
     assert getattr(forward_chains[-1], "use_markdown_", False) is True
     assert "[查看原帖](https://x.com/nasa/status/42)" in "".join(

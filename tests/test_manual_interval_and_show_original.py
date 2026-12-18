@@ -395,3 +395,46 @@ async def test_manual_none_send_result_remains_legacy_success(monkeypatch):
         await host._send_tweets_response(event, "u", "https://nitter.example", [tweet])
         == 1
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "with_media,expected", [(False, "成功（已恢复）"), (True, "部分送达")]
+)
+async def test_manual_final_status_after_plain_recovery(
+    monkeypatch, with_media, expected
+):
+    from delivery import TweetSender
+    from shared.delivery_trace import trace_delivery_task, take_delivery_trace
+    from shared.observability import safe_task_log
+    from shared import TweetItem, TweetMedia
+
+    log = MagicMock()
+    monkeypatch.setattr("shared.observability.logger", log)
+    host = ManualCommandMixin()
+    host.sender = TweetSender({})
+    host.sender._send_with_current_media_flags = AsyncMock(return_value=False)
+    event = MagicMock()
+    event.send = AsyncMock()
+    tweet = TweetItem(
+        text="hello",
+        published="",
+        link="https://x.com/u/status/1",
+        media=[TweetMedia(kind="image", url="pic")] if with_media else [],
+    )
+
+    @trace_delivery_task
+    async def run():
+        assert await host._send_manual_tweets_with_fallback(event, "u", "", [tweet])
+        safe_task_log(
+            "info",
+            "手动查询",
+            result_status="成功",
+            delivery_trace=take_delivery_trace(),
+        )
+
+    await run()
+    event.send.assert_awaited_once()
+    text = (log.warning if with_media else log.info).call_args.args[0]
+    assert f"执行状态: {expected}" in text
+    assert "纯文本补发" in text and "发送失败" not in text

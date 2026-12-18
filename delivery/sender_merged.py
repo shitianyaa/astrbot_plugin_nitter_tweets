@@ -10,10 +10,18 @@ from __future__ import annotations
 from dataclasses import replace
 
 try:
-    from ..shared.delivery_trace import record_route, record_warning
+    from ..shared.delivery_trace import (
+        record_route,
+        record_warning,
+        record_plain_fallback,
+    )
     from .diagnostics import log_delivery_result
 except ImportError:
-    from shared.delivery_trace import record_route, record_warning
+    from shared.delivery_trace import (
+        record_route,
+        record_warning,
+        record_plain_fallback,
+    )
     from delivery.diagnostics import log_delivery_result
 
 try:
@@ -649,6 +657,7 @@ class SenderMergedForwardMixin:
         )
 
         async def send_fallback():
+            record_plain_fallback()
             fallback = await self._send_context_message(
                 context, umo, fallback_chain, "merged scheduled tweet fallback"
             )

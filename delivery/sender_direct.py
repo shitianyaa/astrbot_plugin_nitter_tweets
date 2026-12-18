@@ -7,10 +7,18 @@ from __future__ import annotations
 
 try:
     from ..shared.observability import safe_block_log
-    from ..shared.delivery_trace import record_warning
+    from ..shared.delivery_trace import (
+        record_warning,
+        record_route,
+        record_plain_fallback,
+    )
 except ImportError:
     from shared.observability import safe_block_log
-    from shared.delivery_trace import record_warning
+    from shared.delivery_trace import (
+        record_warning,
+        record_route,
+        record_plain_fallback,
+    )
 
 
 try:
@@ -106,7 +114,9 @@ class SenderDirectMixin:
         hide_original_when_translated: bool = False,
         link_style: str = "plain",
     ) -> SendOutcome:
-        return await self._delivery_adapter_for_umo(context, umo).send_to_umo(
+        adapter = self._delivery_adapter_for_umo(context, umo)
+        record_route(adapter, False)
+        return await adapter.send_to_umo(
             context,
             umo,
             username,
@@ -256,6 +266,7 @@ class SenderDirectMixin:
                 )
             attempt = retry_attempt
 
+        record_plain_fallback()
         fallback = await self._send_context_message(
             context,
             umo,

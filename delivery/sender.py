@@ -162,7 +162,8 @@ class TweetSender(
         sender.renderer.hide_media_text = True
         return sender
 
-    @log_delivery_result
+    # A False event result may still be recovered by the manual command.
+    # The manual and link-preview handlers report the final outcome.
     async def send(
         self,
         event,

@@ -14,7 +14,7 @@ from config.compat import (
     TARGET_BLOCKED_USERS_LIST_MIGRATION_KEY,
     migrate_legacy_grouped_config,
 )
-from config.subscriptions import set_import_group_queries
+from config.subscriptions import ensure_default_import_group, set_import_group_queries
 from main import NitterTweetsPlugin
 from media_support.client import NitterClient
 from media_support.html_backend.service import HtmlBackendConfig
@@ -942,3 +942,11 @@ def test_link_preview_source_schema_and_migration():
     assert migrate_legacy_grouped_config(config)
     assert config["basic"][key] == "VxTwitter"
     assert compat.config_get(config, key) == "VxTwitter"
+
+
+def test_subscription_import_only_disables_new_default_group():
+    config = {"push": {"tweet_groups": []}}
+    reader = SchedulerConfigReader(config, None)
+    assert not ensure_default_import_group(config, reader).enabled
+    config["push"]["tweet_groups"][0]["enabled"] = True
+    assert ensure_default_import_group(config, reader).enabled
