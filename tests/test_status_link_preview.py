@@ -162,8 +162,6 @@ def test_fx_media_only_empty_text_not_raw_dict():
     tweet = _tweet_from_fx(link, payload)
     assert tweet is not None
     assert tweet.text == ""
-    assert "raw_text" not in tweet.text
-    assert "facets" not in tweet.text
     assert len(tweet.media) == 1
 
 
@@ -450,29 +448,21 @@ def _make_event(*, text: str, sender: str = "100", self_id: str = "200"):
 
 
 @pytest.mark.asyncio
-async def test_handler_disabled_no_stop(monkeypatch):
-    plugin = _FakePlugin(enabled=False)
-    event = _make_event(text="https://x.com/a/status/1")
+@pytest.mark.parametrize(
+    "enabled,text,sender",
+    [
+        (False, "https://x.com/a/status/1", "100"),
+        (True, "https://x.com/a/status/1", "200"),
+        (True, "hello only", "100"),
+    ],
+    ids=["disabled", "bot-self", "no-link"],
+)
+async def test_handler_ignores_message(enabled, text, sender):
+    plugin = _FakePlugin(enabled=enabled)
+    event = _make_event(text=text, sender=sender, self_id="200")
     await plugin._cmd_link_preview_impl(event)
     event.stop_event.assert_not_called()
     plugin.sender.send.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_handler_ignores_bot_self(monkeypatch):
-    plugin = _FakePlugin(enabled=True)
-    event = _make_event(text="https://x.com/a/status/1", sender="42", self_id="42")
-    await plugin._cmd_link_preview_impl(event)
-    event.stop_event.assert_not_called()
-    plugin.sender.send.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_handler_no_valid_link_no_stop(monkeypatch):
-    plugin = _FakePlugin(enabled=True)
-    event = _make_event(text="hello only")
-    await plugin._cmd_link_preview_impl(event)
-    event.stop_event.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -517,6 +507,14 @@ async def test_handler_processes_and_sends(monkeypatch, host):
     plugin.media.cleanup_after_send.assert_called()
 
 
+def _mock_preview_sources(monkeypatch, responses):
+    fetch = MagicMock(side_effect=responses)
+    log = MagicMock()
+    monkeypatch.setattr("media_support.status_resolve._fetch_json", fetch)
+    monkeypatch.setattr("command_handlers.link_preview.safe_task_log", log)
+    return fetch, log
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("setting", "marker", "sent"),
@@ -540,12 +538,10 @@ async def test_handler_applies_global_sensitive_filter_after_syndication_fallbac
     payload = {"text": "test", "user": {"screen_name": "u"}}
     if marker is not None:
         payload["possibly_sensitive"] = marker
-    fetch = MagicMock(
-        side_effect=[TimeoutError("FxTwitter"), TimeoutError("VxTwitter"), payload]
+    fetch, log = _mock_preview_sources(
+        monkeypatch, [TimeoutError("FxTwitter"), TimeoutError("VxTwitter"), payload]
     )
-    log = MagicMock()
-    monkeypatch.setattr("media_support.status_resolve._fetch_json", fetch)
-    monkeypatch.setattr("command_handlers.link_preview.safe_task_log", log)
+
     event = _make_event(text=url)
 
     await plugin._cmd_link_preview_impl(event)
@@ -711,16 +707,11 @@ async def test_handler_can_retry_after_send_failure(monkeypatch):
 async def test_preview_source_order_and_summary(monkeypatch, source, first, second):
     plugin = _FakePlugin()
     plugin.config["basic"] = {"link_preview_preferred_source": source}
-    log = MagicMock()
-    fetch = MagicMock(
-        side_effect=[
-            TimeoutError(),
-            {},
-            {"text": "fallback", "user": {"screen_name": "u"}},
-        ]
+    fetch, log = _mock_preview_sources(
+        monkeypatch,
+        [TimeoutError(), {}, {"text": "fallback", "user": {"screen_name": "u"}}],
     )
-    monkeypatch.setattr("media_support.status_resolve._fetch_json", fetch)
-    monkeypatch.setattr("command_handlers.link_preview.safe_task_log", log)
+
     await plugin._cmd_link_preview_impl(_make_event(text="https://x.com/u/status/9"))
     assert [call.args[0].split("/")[2] for call in fetch.call_args_list] == [
         f"api.{first.lower()}.com",
@@ -772,8 +763,7 @@ async def test_quote_sensitivity_independent_of_outer_post(
                 ),
             },
         ]
-    fetch = MagicMock(side_effect=responses)
-    monkeypatch.setattr("media_support.status_resolve._fetch_json", fetch)
+    fetch, _ = _mock_preview_sources(monkeypatch, responses)
     await plugin._cmd_link_preview_impl(_make_event(text="https://x.com/u/status/9"))
     assert fetch.call_count == len(responses)
     tweet = plugin.sender.send.await_args.args[3][0]

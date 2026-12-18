@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
+
 from media_support.html_backend.parser import parse_timeline_html
 from media_support.status_link import StatusLink
 from media_support.status_resolve import _tweet_from_fx
@@ -11,30 +13,19 @@ from rendering.tweets import TweetMessageRenderer as R
 from shared.utils import format_tweet_published
 
 
-def test_twitter_utc_string_to_shanghai():
-    # 05:15:34 UTC -> 13:15:34 CST
-    assert (
-        format_tweet_published("Tue Jul 28 05:15:34 +0000 2026")
-        == "2026-07-28 13:15:34"
-    )
-
-
-def test_already_display_form_not_double_shifted():
-    assert format_tweet_published("2026-07-28 13:15:34") == "2026-07-28 13:15:34"
-
-
-def test_nitter_list_title_with_utc():
-    assert format_tweet_published("Jul 28, 2026 · 5:15 AM UTC") == "2026-07-28 13:15:00"
-
-
-def test_nitter_date_only_assumes_utc_midnight():
-    # Jul 23 00:00 UTC -> Jul 23 08:00 Shanghai
-    assert format_tweet_published("Jul 23, 2026") == "2026-07-23 08:00:00"
-
-
-def test_empty_and_garbage():
-    assert format_tweet_published("") == ""
-    assert format_tweet_published("not-a-date") == "not-a-date"
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        ("Tue Jul 28 05:15:34 +0000 2026", "2026-07-28 13:15:34"),
+        ("2026-07-28 13:15:34", "2026-07-28 13:15:34"),
+        ("Jul 28, 2026 · 5:15 AM UTC", "2026-07-28 13:15:00"),
+        ("Jul 23, 2026", "2026-07-23 08:00:00"),
+        ("", ""),
+        ("not-a-date", "not-a-date"),
+    ],
+)
+def test_format_tweet_published(raw, expected):
+    assert format_tweet_published(raw) == expected
 
 
 def test_status_resolve_fx_uses_shanghai():

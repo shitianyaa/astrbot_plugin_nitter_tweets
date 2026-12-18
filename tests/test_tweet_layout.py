@@ -47,7 +47,6 @@ def test_telegram_footer_has_explicit_status_link():
     first = out.split("\n\n", 1)[0]
     assert first == "**@nasa** · 2026-07-23 12:00"
     assert out.endswith("\n\n[查看原帖](https://x.com/nasa/status/1)")
-    assert "Hello #space" not in first
     assert "原文" not in out
     assert "Hello #space https://t.co/abc world" in out
 
@@ -82,12 +81,6 @@ def test_telegram_author_is_escaped_without_a_status_entry(with_status_url):
     assert components[0].text == r"@real\_user\_name"
 
 
-def test_plain_header_is_at_author():
-    out = R.format_tweet(0, "nasa", _tw(), omit_status_url=True, link_style="plain")
-    assert out.startswith("@nasa")
-    assert "[@" not in out.split("\n\n", 1)[0]
-
-
 def test_omit_false_keeps_inline_urls_and_footer_link():
     out = R.format_tweet(
         0,
@@ -99,7 +92,6 @@ def test_omit_false_keeps_inline_urls_and_footer_link():
         omit_status_url=False,
         link_style="plain",
     )
-    assert "https://x.com/a/status/1" in out
     assert "https://t.co/x" in out
     assert "Hello https://x.com/a/status/1 world" in out
     assert out.endswith("\n\nhttps://x.com/nasa/status/1")

@@ -164,41 +164,25 @@ class WebHistoryFilterTest(unittest.TestCase):
 
 
 class WebHistorySerializeTest(unittest.TestCase):
-    def test_serialize_adds_has_media_from_tweet_media(self):
-        record = PushHistoryRecord(
-            id=1,
-            group_id=GROUP,
-            username=USER,
-            status_id="101",
-            original_link="",
-            target_umo="aiocqhttp:GroupMessage:1",
-            source="blogger",
-            instance="",
-            pushed_at=0,
-            tweet=make_tweet(with_media=True),
-        )
-        item = WebAPIHistoryMixin._serialize_history_record(
-            record, {GROUP: "默认分组"}, "blogger"
-        )
-        assert item["has_media"] is True
-
-    def test_serialize_reports_no_media_for_plain_tweet(self):
-        record = PushHistoryRecord(
-            id=2,
-            group_id=GROUP,
-            username=USER,
-            status_id="102",
-            original_link="",
-            target_umo="aiocqhttp:GroupMessage:1",
-            source="blogger",
-            instance="",
-            pushed_at=0,
-            tweet=make_tweet(with_media=False),
-        )
-        item = WebAPIHistoryMixin._serialize_history_record(
-            record, {GROUP: "默认分组"}, "blogger"
-        )
-        assert item["has_media"] is False
+    def test_serialize_has_media_matches_tweet(self):
+        for with_media in (True, False):
+            with self.subTest(with_media=with_media):
+                record = PushHistoryRecord(
+                    id=1,
+                    group_id=GROUP,
+                    username=USER,
+                    status_id="101",
+                    original_link="",
+                    target_umo="aiocqhttp:GroupMessage:1",
+                    source="blogger",
+                    instance="",
+                    pushed_at=0,
+                    tweet=make_tweet(with_media=with_media),
+                )
+                item = WebAPIHistoryMixin._serialize_history_record(
+                    record, {GROUP: "默认分组"}, "blogger"
+                )
+                self.assertIs(item["has_media"], with_media)
 
 
 class _FakeReplayScheduler:
