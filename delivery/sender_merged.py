@@ -9,7 +9,12 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from astrbot.api import logger
+try:
+    from ..shared.delivery_trace import record_route, record_warning
+    from .diagnostics import log_delivery_result
+except ImportError:
+    from shared.delivery_trace import record_route, record_warning
+    from delivery.diagnostics import log_delivery_result
 
 try:
     from astrbot.api.all import MessageChain
@@ -23,7 +28,7 @@ except ImportError:
 
 try:
     from ..rendering import TweetBatch
-    from ..shared.observability import sanitize_sensitive_text
+    from ..shared.observability import safe_block_log
     from .default import build_message_chain
     from .outcomes import MergedSendOutcome, SendAttempt, send_chunk_with_receipts
 except ImportError:
@@ -31,12 +36,13 @@ except ImportError:
     from delivery.default import build_message_chain
     from delivery.outcomes import send_chunk_with_receipts
     from rendering import TweetBatch
-    from shared.observability import sanitize_sensitive_text
+    from shared.observability import safe_block_log
 
 
 class SenderMergedForwardMixin:
     """跨账号合并转发路径。"""
 
+    @log_delivery_result
     async def send_merged_to_umo(
         self,
         context,
@@ -55,20 +61,11 @@ class SenderMergedForwardMixin:
         if link_style == "plain":
             link_style = self.resolve_link_style(getattr(adapter, "name", ""))
         tweet_count = self._count_batch_tweets(batches)
-        if not self._should_use_merge_for_count(tweet_count):
-            return await self._send_merged_direct_to_umo(
-                context,
-                umo,
-                batches,
-                group_label,
-                batch_summary,
-                media_only=media_only,
-                omit_status_url=omit_status_url,
-                hide_original_when_translated=hide_original_when_translated,
-                link_style=link_style,
-            )
-
-        if not adapter.supports_merged_forward:
+        merged = adapter.supports_merged_forward and self._should_use_merge_for_count(
+            tweet_count
+        )
+        record_route(adapter, merged)
+        if not merged:
             return await self._send_merged_direct_to_umo(
                 context,
                 umo,
@@ -383,9 +380,10 @@ class SenderMergedForwardMixin:
                 "merged tweets without videos",
             )
             if raw_retry_attempt.success:
-                logger.warning(
-                    f"[NitterTweets] 初次失败后已向 {umo} 发送去除 "
-                    f"{omitted_videos} 个视频/GIF 附件的合并推文"
+                record_warning("已去除视频")
+                safe_block_log(
+                    "warning",
+                    f"[NitterTweets] 初次失败后已发送去除 {omitted_videos} 个视频/GIF 附件的合并推文",
                 )
                 return MergedSendOutcome(
                     success=not media_only,
@@ -428,9 +426,10 @@ class SenderMergedForwardMixin:
                 "merged tweets without videos",
             )
             if retry_attempt.success:
-                logger.warning(
-                    f"[NitterTweets] 初次失败后已向 {umo} 发送去除 "
-                    f"{omitted_videos} 个视频/GIF 附件的合并推文"
+                record_warning("已去除视频")
+                safe_block_log(
+                    "warning",
+                    f"[NitterTweets] 初次失败后已发送去除 {omitted_videos} 个视频/GIF 附件的合并推文",
                 )
                 return MergedSendOutcome(
                     success=not media_only,
@@ -470,9 +469,9 @@ class SenderMergedForwardMixin:
             parts = self._split_batches_for_forward_retry(batches)
             if parts:
                 split_rejected = False
-                logger.info(
-                    f"[NitterTweets] 定时多批次合并转发失败，拆成 {len(parts)} 段重试 "
-                    f"(tweets={self._count_batch_tweets(batches)}, target={umo})"
+                safe_block_log(
+                    "info",
+                    f"[NitterTweets] 定时多批次合并转发失败，拆成 {len(parts)} 段重试 (tweets={self._count_batch_tweets(batches)})",
                 )
                 index = tweet_start_index
                 for offset, part in enumerate(parts):
@@ -615,9 +614,9 @@ class SenderMergedForwardMixin:
                     rejected=True,
                 )
             delivered.extend(omitted_ids)
-            logger.warning(
-                f"[NitterTweets] 合并转发因内容风控被拒收 ({sanitize_sensitive_text(str(err_msg))})，"
-                f"跳过纯文本降级并标记已处理: {len(omitted_ids)} 条推文 (target={umo})"
+            safe_block_log(
+                "warning",
+                f"[NitterTweets] 合并转发因内容风控被拒收，跳过纯文本降级并标记已处理: {len(omitted_ids)} 条推文",
             )
             return MergedSendOutcome(
                 success=True,

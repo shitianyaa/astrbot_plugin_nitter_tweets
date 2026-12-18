@@ -58,6 +58,7 @@ TASK_FIELDS = {
     "target_success_ratio",
     "ai_translation",
     "media_summary",
+    "delivery_trace",
     "result_status",
     "warning_detail",
     "elapsed_ms",
@@ -104,7 +105,7 @@ _TASK_LABELS = {
 }
 
 _KEY_RE = re.compile(r"g2a_[A-Za-z0-9_]+")
-_B64_RE = re.compile(r"base64,[A-Za-z0-9+/=\s]+", re.IGNORECASE)
+_B64_RE = re.compile(r"base64(?:://|,)\s*[A-Za-z0-9+/=_-]+", re.IGNORECASE)
 _USERINFO_RE = re.compile(r"(://)([^/@\s]+)@")
 _BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+")
 _JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b")
@@ -114,10 +115,14 @@ _SENSITIVE_ASSIGNMENT_RE = re.compile(
     r"([\"']?\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s,;}\]]+)"
 )
 _URL_QUERY_RE = re.compile(r"(https?://[^\s/?#]+(?:/[^\s?#]*)?)\?[^\s)]+")
-_BARE_URL_RE = re.compile(r"https?://\S+")
+_BARE_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 _WS_RE = re.compile(r"\s+")
 _UMO_RE = re.compile(r"\b[\w.-]+:\w*Message:[^\s,;\]\)]+")
-_COOKIE_RE = re.compile(r"(?i)\b(?:set-cookie|cookie)\s*[:=].*$")
+_COOKIE_RE = re.compile(r"""(?im)\b(?:set-cookie|cookie)["']?\s*[:=].*$""")
+_FILE_RE = re.compile(
+    r"""(?i)(?:file://|(?<![\w/])[a-z]:[\\/]|(?<![\w:/])/(?:[^/\s]+/)+)[^\r\n"'<>]*"""
+)
+_TARGET_RE = re.compile(r"(?i)\b(?:target|umo|session_id|user_id)\s*=\s*[^,\s;)]+")
 
 
 def format_elapsed(milliseconds: float | int) -> str:
@@ -137,9 +142,9 @@ def sanitize_sensitive_text(text: str) -> str:
     """Mask tokens, passwords, and sensitive keys in log strings."""
     if not text:
         return ""
+    text = _B64_RE.sub("***", text)
     text = _USERINFO_RE.sub(r"\1***@", text)
     text = _URL_QUERY_RE.sub(r"\1?***", text)
-    text = _B64_RE.sub("***", text)
     text = _KEY_RE.sub("***", text)
     text = _JWT_RE.sub("***", text)
     text = _BEARER_RE.sub("Bearer ***", text)
@@ -158,9 +163,17 @@ def redact_instance_urls(text: str) -> str:
     return _BARE_URL_RE.sub("实例地址", str(text))
 
 
+def _redact_log_text(text: str) -> str:
+    text = _COOKIE_RE.sub("Cookie: ***", text)
+    text = _UMO_RE.sub("<会话已隐藏>", text)
+    text = _TARGET_RE.sub("target=***", text)
+    text = redact_instance_urls(sanitize_sensitive_text(text))
+    return _FILE_RE.sub("<路径已隐藏>", text)
+
+
 def sanitize_diagnostic(value: object) -> str:
     """Strip secrets and control characters from diagnostic values."""
-    text = sanitize_sensitive_text(str(value))
+    text = _redact_log_text(str(value))
     text = _WS_RE.sub(" ", text).strip()
     if len(text) > 500:
         text = text[:500].rstrip() + "..."
@@ -224,9 +237,7 @@ def safe_block_log(level: int | str, text: str, *, exc_info: bool = False) -> No
     """安全输出现成文本块；原始异常堆栈只交给宿主，不进入诊断环。"""
     lines = []
     for line in str(text or "").splitlines():
-        line = _COOKIE_RE.sub("Cookie: ***", line)
-        line = _UMO_RE.sub("<会话已隐藏>", line)
-        line = redact_instance_urls(sanitize_sensitive_text(line))
+        line = _redact_log_text(line)
         # 保留换行和缩进，不允许控制字符伪造终端内容。
         line = "".join(ch for ch in line if ch == "\t" or ord(ch) >= 32)
         lines.append(line)
@@ -240,7 +251,7 @@ def safe_task_log(level: int | str, title: str, **fields: object) -> None:
     ``level`` is a logger method name: "debug" / "info" / "warning" / "error".
     """
     fields = {key: value for key, value in fields.items() if key in TASK_FIELDS}
-    lines = [f"{LOG_PREFIX} {title}"]
+    lines = [f"{LOG_PREFIX} {sanitize_diagnostic(title)}"]
 
     # 1. Combined Group Name & ID
     group_name = fields.get("group_name")
@@ -299,6 +310,7 @@ def safe_task_log(level: int | str, title: str, **fields: object) -> None:
     # 7. Tweet Summary
     tweet_count = fields.get("tweet_count")
     sent_count = fields.get("sent_count")
+    trace = fields.get("delivery_trace")
     scanned_count = fields.get("scanned_count")
     filtered_count = fields.get("filtered_count")
     if tweet_count is not None or sent_count is not None or scanned_count is not None:
@@ -312,10 +324,13 @@ def safe_task_log(level: int | str, title: str, **fields: object) -> None:
             except (TypeError, ValueError):
                 parts.append(f"获取 {sanitize_diagnostic(tweet_count)} 条")
         if sent_count is not None:
+            sent_label = (
+                "已提交" if trace and "送达待核实" in trace.warnings else "实际发送"
+            )
             try:
-                parts.append(f"实际发送 {max(0, int(sent_count))} 条")
+                parts.append(f"{sent_label} {max(0, int(sent_count))} 条")
             except (TypeError, ValueError):
-                parts.append(f"实际发送 {sanitize_diagnostic(sent_count)} 条")
+                parts.append(f"{sent_label} {sanitize_diagnostic(sent_count)} 条")
         if filtered_count is not None:
             try:
                 fc = int(filtered_count)
@@ -331,7 +346,7 @@ def safe_task_log(level: int | str, title: str, **fields: object) -> None:
 
     # 8. Push Target Success Ratio
     target_success_ratio = fields.get("target_success_ratio")
-    if target_success_ratio is not None:
+    if target_success_ratio is not None and not (trace and trace.warnings):
         lines.append(f"  推送结果: 成功推送 {target_success_ratio} 个目标")
 
     # 9. AI Translation
@@ -345,6 +360,18 @@ def safe_task_log(level: int | str, title: str, **fields: object) -> None:
         lines.append(f"  媒体附件: {sanitize_diagnostic(media_summary)}")
 
     result_status = fields.get("result_status")
+    if trace is not None:
+        lines.extend(trace.lines())
+        if trace.warnings:
+            if _normalize_level(level) == "info":
+                level = "warning"
+            if result_status in {"成功", "成功（含告警）"}:
+                if "送达待核实" in trace.warnings:
+                    result_status = "待核实"
+                elif trace.warnings == {"遇到平台拒收"}:
+                    result_status = "已完成（曾遇拒收）"
+                else:
+                    result_status = "部分送达"
     if result_status:
         lines.append(f"  执行状态: {sanitize_diagnostic(result_status)}")
 
@@ -372,7 +399,7 @@ def safe_log(level: int | str, event_name: str, **fields: object) -> None:
 
     ``level`` is a logger method name: "debug" / "info" / "warning" / "error".
     """
-    parts = [f"event={event_name}"]
+    parts = [f"event={sanitize_diagnostic(event_name)}"]
     for key, value in fields.items():
         if key not in ALLOWED_DIAGNOSTIC_FIELDS:
             continue

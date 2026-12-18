@@ -1196,6 +1196,8 @@ class TweetMessageRenderer:
     @staticmethod
     def _format_tweet_quote(quote: TweetQuote, *, link_style: str) -> str:
         title = "引用" + (f" @{quote.username}" if quote.username else "")
+        if not quote.username and not quote.text.strip() and quote.url:
+            title = "引用（未获取到正文）"
         title = TweetMessageRenderer._tweet_heading(title, link_style)
         body = quote.text.strip()
         if not body:

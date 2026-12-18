@@ -794,3 +794,56 @@ async def test_forward_url_builder_gates_each_media_host():
 
     assert builder(allowed) is not None
     assert builder(blocked) is None
+
+
+@pytest.mark.asyncio
+async def test_forward_base64_filters_each_file_before_reading(tmp_path, monkeypatch):
+    sender = TweetSender({})
+    sender.transport_policy = _policy(base64_max_bytes=1024)
+    image = _image(tmp_path, size=1024)
+    video = _video(tmp_path, size=1025)
+    tweets = [_tweet_with(image), _tweet_with(video)]
+    read = MagicMock(return_value="base64://YWJj")
+    monkeypatch.setattr("delivery.sender_transport.read_base64_payload", read)
+    builder = await sender._forward_segment_builder(tweets, MediaEncoding.BASE64)
+    read.assert_called_once_with(str(image.path))
+    assert builder(image)["data"]["file"] == "base64://YWJj"
+    assert builder(video) is None
+    assert sender.renderer.raw_media(video, builder)["data"]["file"].startswith(
+        "file://"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["failed", "uncertain", "rejected"])
+async def test_forward_transport_never_reports_terminal_failure_as_sent(
+    tmp_path, monkeypatch, kind
+):
+    sender = TweetSender({})
+    adapter = OneBotDeliveryAdapter(sender, _onebot_profile())
+    attempt = SendAttempt(
+        success=False, rejected=kind == "rejected", uncertain=kind == "uncertain"
+    )
+    log = MagicMock()
+    monkeypatch.setattr("delivery.sender_transport.safe_log", log)
+    await sender._retry_forward_with_transport(
+        lambda: adapter,
+        [_tweet_with(_image(tmp_path))],
+        rebuild_and_send=AsyncMock(return_value=attempt),
+        last_error=RuntimeError("ENOENT"),
+    )
+    assert log.call_args.kwargs["status"] == kind
+
+
+def test_policy_diagnostics_explain_skips_without_urls(tmp_path, monkeypatch):
+    adapter = OneBotDeliveryAdapter(TweetSender({}), _onebot_profile())
+    log = MagicMock()
+    monkeypatch.setattr("delivery.sender_transport.safe_log", log)
+    adapter.media_transport_ladder(
+        _video(tmp_path, size=9 * 1024 * 1024, url=XDOWN_VIDEO)
+    )
+    assert [c.kwargs["status"] for c in log.call_args_list] == [
+        "over_limit",
+        "not_allowed",
+    ]
+    assert XDOWN_VIDEO not in str(log.mock_calls)

@@ -153,7 +153,7 @@ class MediaTransportPolicy:
         if self.config.mode == "path_only":
             return PATH_ONLY_LADDER
 
-        base64_ok = allow_base64 and self._base64_allowed(media)
+        base64_ok = allow_base64 and self.base64_allowed(media)
         if self.config.mode == "base64_first" and base64_ok:
             steps = [MediaEncoding.BASE64, MediaEncoding.PATH]
         else:
@@ -168,9 +168,8 @@ class MediaTransportPolicy:
             steps.append(MediaEncoding.SKIP)
         return tuple(steps)
 
-    def _base64_allowed(self, media) -> bool:
-        # 同一个上限同时管住图片和视频：默认 8MB 天然把视频排除在 base64 之外，
-        # 用户调高即表示明确接受更大的内存与 payload 开销。
+    def base64_allowed(self, media) -> bool:
+        # 图片与视频共用单文件上限，合并转发也必须逐文件检查。
         size = media_size_bytes(media)
         return size is not None and 0 < size <= self.config.base64_max_bytes
 

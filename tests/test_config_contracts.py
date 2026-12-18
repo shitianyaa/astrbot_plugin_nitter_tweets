@@ -930,3 +930,15 @@ def test_retired_retry_values_are_ignored_without_migration():
         }
     )
     assert (client.retry_attempts, client.retry_delay_seconds) == (2, 5.0)
+
+
+def test_link_preview_source_schema_and_migration():
+    schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+    key = "link_preview_preferred_source"
+    item = schema["basic"]["items"][key]
+    assert item["default"] == "FxTwitter"
+    assert item["options"] == ["FxTwitter", "VxTwitter"]
+    config = {key: "VxTwitter"}
+    assert migrate_legacy_grouped_config(config)
+    assert config["basic"][key] == "VxTwitter"
+    assert compat.config_get(config, key) == "VxTwitter"

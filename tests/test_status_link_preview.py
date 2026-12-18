@@ -481,7 +481,9 @@ async def test_handler_processes_and_sends(monkeypatch, host):
     plugin = _FakePlugin(enabled=True)
     event = _make_event(text=f"看 https://{host}/ErroR_eroi/status/2081668333762687236")
 
-    async def fake_resolve(link, *, timeout=20.0, media_quality="high", proxy_url=None):
+    async def fake_resolve(
+        link, *, timeout=20.0, media_quality="high", proxy_url=None, **kwargs
+    ):
         assert (
             link.canonical_url == "https://x.com/ErroR_eroi/status/2081668333762687236"
         )
@@ -489,14 +491,20 @@ async def test_handler_processes_and_sends(monkeypatch, host):
             text="#ブルアカ",
             link=link.canonical_url,
             published="t",
-            media=[],
+            media=[
+                TweetMedia("image", "https://pbs.twimg.com/media/example.jpg"),
+                TweetMedia("dynamic", "https://video.twimg.com/example.mp4"),
+            ],
         )
 
     monkeypatch.setattr(
         "command_handlers.link_preview.resolve_status_tweet_async",
         fake_resolve,
     )
+    log = MagicMock()
+    monkeypatch.setattr("command_handlers.link_preview.safe_task_log", log)
     await plugin._cmd_link_preview_impl(event)
+    assert log.call_args.kwargs["media_summary"] == "图片 1 张, 视频 1 条"
     event.stop_event.assert_called_once()
     plugin.translator.attach_translations.assert_awaited()
     plugin.media.attach_media_with_results.assert_awaited()
@@ -566,7 +574,9 @@ async def test_handler_forwards_media_quality_and_proxy_to_resolver(monkeypatch)
     plugin.config["basic"] = {"http_proxy_scope": "api", "http_proxy_url": proxy}
     seen = []
 
-    async def fake_resolve(link, *, timeout=20.0, media_quality="high", proxy_url=None):
+    async def fake_resolve(
+        link, *, timeout=20.0, media_quality="high", proxy_url=None, **kwargs
+    ):
         seen.append((media_quality, proxy_url))
         return TweetItem(text="t", link=link.canonical_url, published="t", media=[])
 
@@ -586,7 +596,9 @@ async def test_handler_caps_links_and_debounces(monkeypatch):
     event = _make_event(text=text)
     seen: list[str] = []
 
-    async def fake_resolve(link, *, timeout=20.0, media_quality="high", proxy_url=None):
+    async def fake_resolve(
+        link, *, timeout=20.0, media_quality="high", proxy_url=None, **kwargs
+    ):
         seen.append(link.status_id)
         return TweetItem(text="t", link=link.canonical_url, published="t", media=[])
 
@@ -612,7 +624,9 @@ async def test_handler_deduplicates_concurrent_same_link(monkeypatch):
     release_resolve = asyncio.Event()
     calls = 0
 
-    async def resolve(link, *, timeout=20.0, media_quality="high", proxy_url=None):
+    async def resolve(
+        link, *, timeout=20.0, media_quality="high", proxy_url=None, **kwargs
+    ):
         nonlocal calls
         calls += 1
         resolve_started.set()
@@ -645,7 +659,7 @@ async def test_handler_can_retry_after_resolve_failure(monkeypatch):
     calls = 0
 
     async def flaky_resolve(
-        link, *, timeout=20.0, media_quality="high", proxy_url=None
+        link, *, timeout=20.0, media_quality="high", proxy_url=None, **kwargs
     ):
         nonlocal calls
         calls += 1
@@ -670,7 +684,9 @@ async def test_handler_can_retry_after_send_failure(monkeypatch):
     plugin.sender.send = AsyncMock(side_effect=[False, True])
     link_text = "https://x.com/u/status/9"
 
-    async def resolve(link, *, timeout=20.0, media_quality="high", proxy_url=None):
+    async def resolve(
+        link, *, timeout=20.0, media_quality="high", proxy_url=None, **kwargs
+    ):
         return TweetItem(text="ok", link=link.canonical_url, published="t", media=[])
 
     monkeypatch.setattr(
@@ -681,3 +697,214 @@ async def test_handler_can_retry_after_send_failure(monkeypatch):
     await plugin._cmd_link_preview_impl(_make_event(text=link_text))
 
     assert plugin.sender.send.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "source,first,second",
+    [
+        ("VxTwitter", "VxTwitter", "FxTwitter"),
+        ("FxTwitter", "FxTwitter", "VxTwitter"),
+        ("invalid", "FxTwitter", "VxTwitter"),
+    ],
+)
+async def test_preview_source_order_and_summary(monkeypatch, source, first, second):
+    plugin = _FakePlugin()
+    plugin.config["basic"] = {"link_preview_preferred_source": source}
+    log = MagicMock()
+    fetch = MagicMock(
+        side_effect=[
+            TimeoutError(),
+            {},
+            {"text": "fallback", "user": {"screen_name": "u"}},
+        ]
+    )
+    monkeypatch.setattr("media_support.status_resolve._fetch_json", fetch)
+    monkeypatch.setattr("command_handlers.link_preview.safe_task_log", log)
+    await plugin._cmd_link_preview_impl(_make_event(text="https://x.com/u/status/9"))
+    assert [call.args[0].split("/")[2] for call in fetch.call_args_list] == [
+        f"api.{first.lower()}.com",
+        f"api.{second.lower()}.com",
+        "cdn.syndication.twimg.com",
+    ]
+    assert log.call_args.kwargs["instance"] == "Syndication"
+    assert log.call_args.kwargs["failover_trace"] == f"{first} → {second} → Syndication"
+    plugin.sender.send.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["FxTwitter", "VxTwitter", "Syndication"])
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_quote_sensitivity_independent_of_outer_post(
+    monkeypatch, source, enabled
+):
+    plugin = _FakePlugin()
+    plugin.config["basic"] = {
+        "link_preview_preferred_source": source,
+        "filter_manual_and_preview_sensitive_enabled": enabled,
+    }
+    quoted = {"text": "private quote", "possibly_sensitive": True}
+    if source == "FxTwitter":
+        responses = [
+            {
+                "tweet": {
+                    "text": "comment",
+                    "quote": dict(quoted, author={"screen_name": "quoted"}, id="8"),
+                }
+            }
+        ]
+    elif source == "VxTwitter":
+        responses = [
+            {
+                "text": "comment",
+                "qrt": dict(quoted, user_screen_name="quoted", tweetID="8"),
+                "qrtURL": "https://twitter.com/i/status/8",
+            }
+        ]
+    else:
+        responses = [
+            {},
+            {},
+            {
+                "text": "comment",
+                "quoted_tweet": dict(
+                    quoted, user={"screen_name": "quoted"}, id_str="8"
+                ),
+            },
+        ]
+    fetch = MagicMock(side_effect=responses)
+    monkeypatch.setattr("media_support.status_resolve._fetch_json", fetch)
+    await plugin._cmd_link_preview_impl(_make_event(text="https://x.com/u/status/9"))
+    assert fetch.call_count == len(responses)
+    tweet = plugin.sender.send.await_args.args[3][0]
+    assert tweet.text == "comment"
+    if enabled:
+        assert tweet.quote is None
+    else:
+        assert tweet.quote.username == "quoted"
+        assert tweet.quote.text == "private quote"
+        assert tweet.quote.possibly_sensitive is True
+        assert tweet.quote.url.endswith("/status/8")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"text": "unsafe", "possibly_sensitive": True},
+        {"text": "", "qrt": {"text": "unsafe", "possibly_sensitive": True}},
+        {
+            "text": "RT",
+            "possibly_sensitive": False,
+            "retweet": {"tweetID": "7", "text": "unsafe", "possibly_sensitive": True},
+        },
+    ],
+)
+async def test_vx_sensitive_result_skips_without_fallback_or_translation(
+    payload, monkeypatch
+):
+    plugin = _FakePlugin()
+    plugin.config["basic"] = {"link_preview_preferred_source": "VxTwitter"}
+    fetch = MagicMock(return_value=payload)
+    monkeypatch.setattr("media_support.status_resolve._fetch_json", fetch)
+    await plugin._cmd_link_preview_impl(_make_event(text="https://x.com/u/status/9"))
+    fetch.assert_called_once()
+    assert "api.vxtwitter.com" in fetch.call_args.args[0]
+    plugin.translator.attach_translations.assert_not_awaited()
+    plugin.media.attach_media_with_results.assert_not_awaited()
+    plugin.sender.send.assert_not_awaited()
+
+
+def test_vx_repost_uses_original_and_keeps_nested_quote(monkeypatch):
+    from media_support.status_resolve import resolve_status_tweet
+
+    payload = {
+        "text": "RT shortened",
+        "user_screen_name": "reader",
+        "retweet": {
+            "user_screen_name": "writer",
+            "tweetID": "7",
+            "text": "original",
+            "media_extended": [
+                {
+                    "type": "video",
+                    "url": "https://video.twimg.com/file.mp4",
+                    "duration_millis": 10333,
+                }
+            ],
+            "qrt": {
+                "text": "quote",
+                "tweetID": "6",
+                "user_screen_name": "quoted",
+                "mediaURLs": ["https://pbs.twimg.com/media/b.jpg"],
+            },
+        },
+    }
+    fetch = MagicMock(return_value=payload)
+    monkeypatch.setattr("media_support.status_resolve._fetch_json", fetch)
+    tweet = resolve_status_tweet(
+        parse_status_link("https://x.com/reader/status/9"), preferred_source="VxTwitter"
+    )
+    fetch.assert_called_once()
+    assert tweet.is_retweet and tweet.reposted_by == "reader"
+    assert tweet.x_url == "https://x.com/writer/status/7"
+    assert tweet.text == "original"
+    assert tweet.quote.url == "https://x.com/quoted/status/6"
+    assert len(tweet.media) == len(tweet.media_candidates) == 1
+    assert (
+        tweet.media[0].duration_seconds
+        == tweet.media_candidates[0].duration_seconds
+        == 10.333
+    )
+    assert (
+        TweetMessageRenderer.format_tweet(0, "reader", tweet)
+        == "🔁 @reader 转推\n@writer\n\noriginal\n\n引用 @quoted\nquote\n\n📎 视频/GIF 1 个"
+    )
+
+
+@pytest.mark.parametrize(
+    "url,expected",
+    [
+        ("https://twitter.com/i/status/8", "https://x.com/i/status/8"),
+        ("https://invalid.example/i/status/8", ""),
+    ],
+)
+def test_vx_quote_url_only_is_validated(url, expected):
+    from media_support.status_resolve import _tweet_from_vx
+
+    tweet = _tweet_from_vx(
+        parse_status_link("https://x.com/user/status/9"),
+        {"text": "comment", "qrtURL": url},
+    )
+    assert (tweet.quote.url if tweet.quote else "") == expected
+    if expected:
+        text = TweetMessageRenderer.format_tweet(0, "user", tweet, omit_status_url=True)
+        assert "引用（未获取到正文）" in text and "https://" not in text
+
+
+def test_media_short_links_preserve_real_external_links():
+    from media_support.status_resolve import _tweet_from_vx, _tweet_from_syndication
+
+    link = parse_status_link("https://x.com/u/status/1")
+    short = "https://t.co/abc"
+    photo = "https://pbs.twimg.com/media/a.jpg"
+    assert _tweet_from_vx(link, {"text": short, "mediaURLs": [photo]}).text == ""
+    assert _tweet_from_vx(link, {"text": short}).text == short
+    assert (
+        _tweet_from_vx(link, {"text": "go " + short, "mediaURLs": [photo]}).text
+        == "go " + short
+    )
+    assert (
+        _tweet_from_syndication(
+            link,
+            {"text": short, "photos": [photo], "entities": {"urls": [{"url": short}]}},
+        ).text
+        == short
+    )
+    quoted = {
+        "text": "title " + short,
+        "photos": [photo],
+        "entities": {"media": [{"url": short}]},
+    }
+    tweet = _tweet_from_syndication(link, {"quoted_tweet": quoted})
+    assert tweet.quote.text == "title" and not tweet.media

@@ -371,3 +371,41 @@ async def test_video_error_survives_fallback_and_later_tweet_failure(
         ):
             text = "".join(component.text for component in call.args[0])
             assert f"body {number}" in text
+
+
+@pytest.mark.asyncio
+async def test_direct_image_recovery_logged_without_raw_exception(
+    tmp_path, monkeypatch
+):
+    from shared.delivery_trace import trace_delivery_task, take_delivery_trace
+    from shared.observability import safe_task_log
+
+    adapter, sender, action, event = _adapter()
+    sender._delivery_adapter_for_event = lambda _: adapter
+    logger = MagicMock()
+    buffer = MagicMock()
+    monkeypatch.setattr("shared.observability.logger", logger)
+    monkeypatch.setattr("shared.observability.log_buffer.append", buffer)
+    action.side_effect = [
+        RuntimeError("ENOENT secret-response base64://YWJj target=321654"),
+        None,
+    ]
+
+    @trace_delivery_task
+    async def send():
+        assert await sender.send(event, "author", "", [_tweet(tmp_path)])
+        safe_task_log(
+            "info", "发送完成", sent_count=1, delivery_trace=take_delivery_trace()
+        )
+
+    await send()
+    logger.warning.assert_not_called()
+    summary = logger.info.call_args.args[0]
+    assert "OneBot 直发" in summary
+    assert "本地路径 → Base64" in summary
+    debug = "\n".join(c.args[0] for c in logger.debug.call_args_list)
+    assert "encoding=path" in debug and "status=retryable" in debug
+    assert "encoding=base64" in debug and "status=sent" in debug
+    assert "协议端无法读取文件" in debug
+    for value in ("secret-response", "YWJj", "321654", str(tmp_path)):
+        assert value not in str(logger.mock_calls) + str(buffer.mock_calls)

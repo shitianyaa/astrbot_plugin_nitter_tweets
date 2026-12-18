@@ -1,6 +1,10 @@
 from __future__ import annotations
 
-from astrbot.api import logger
+try:
+    from ..shared.delivery_trace import record_warning, delivery_reason
+except ImportError:
+    from shared.delivery_trace import record_warning, delivery_reason
+
 
 try:
     from astrbot.api.all import MessageChain
@@ -16,9 +20,9 @@ from .base import DeliveryAdapter
 from .outcomes import SendOutcome
 
 try:
-    from ..shared.observability import sanitize_sensitive_text
+    from ..shared.observability import safe_block_log
 except ImportError:
-    from shared.observability import sanitize_sensitive_text
+    from shared.observability import safe_block_log
 
 
 def build_message_chain(components, *, link_style: str = "plain") -> MessageChain:
@@ -111,7 +115,10 @@ class DefaultDeliveryAdapter(DeliveryAdapter):
                 "manual direct tweets without videos",
             )
             if retry_attempt.success:
-                logger.info("[NitterTweets] 初次失败后已发送去除视频的直发推文")
+                record_warning("已去除视频")
+                safe_block_log(
+                    "warning", "[NitterTweets] 初次失败后已发送去除视频的直发推文"
+                )
                 return True
             if retry_attempt.uncertain:
                 return True
@@ -245,8 +252,9 @@ class DefaultDeliveryAdapter(DeliveryAdapter):
                 "direct scheduled tweets without videos",
             )
             if retry_attempt.success:
-                logger.info(
-                    f"[NitterTweets] 初次失败后已向 {umo} 发送去除视频的定时直发推文"
+                record_warning("已去除视频")
+                safe_block_log(
+                    "warning", "[NitterTweets] 初次失败后已发送去除视频的定时直发推文"
                 )
                 return SendOutcome(
                     success=not media_only,
@@ -371,10 +379,10 @@ class DefaultDeliveryAdapter(DeliveryAdapter):
                 continue
             image_error = image_attempt.error
             image_rejected = bool(getattr(image_attempt, "rejected", False))
-            logger.warning(
-                "[NitterTweets] QQ 直发图片附件失败，主体文本已发送: "
-                f"target={umo}, image={offset}/{len(image_items)}, "
-                f"rejected={image_rejected}, error={image_error}"
+            record_warning("图片未送达")
+            safe_block_log(
+                "warning",
+                f"[NitterTweets] QQ 直发图片附件失败，主体文本已发送: image={offset}/{len(image_items)}, rejected={image_rejected}, error={delivery_reason(image_error)}",
             )
             break
 
@@ -539,10 +547,10 @@ class DefaultDeliveryAdapter(DeliveryAdapter):
             if image_attempt.success or image_attempt.uncertain:
                 continue
             image_rejected = bool(getattr(image_attempt, "rejected", False))
-            logger.warning(
-                "[NitterTweets] QQ 手动直发图片附件失败，正文已发送: "
-                f"image={offset}/{len(image_items)}, "
-                f"rejected={image_rejected}, error={image_attempt.error}"
+            record_warning("图片未送达")
+            safe_block_log(
+                "warning",
+                f"[NitterTweets] QQ 手动直发图片附件失败，正文已发送: image={offset}/{len(image_items)}, rejected={image_rejected}, error={delivery_reason(image_attempt.error)}",
             )
             image_failed = True
             break
@@ -800,10 +808,9 @@ class DefaultDeliveryAdapter(DeliveryAdapter):
         if getattr(sender, "last_send_rejected", False) and not getattr(
             sender, "forward_reject_plain_fallback_enabled", False
         ):
-            target = getattr(sender, "_event_target", lambda _e: "")(event)
-            logger.warning(
-                f"[NitterTweets] 发送因内容风控被拒收，跳过纯文本降级: "
-                f"{len(tweets)} 条推文 (target={sanitize_sensitive_text(str(target or '-'))})"
+            safe_block_log(
+                "warning",
+                f"[NitterTweets] 发送因内容风控被拒收，跳过纯文本降级: {len(tweets)} 条推文",
             )
             return False
         attempt = await sender._send_event_chain(

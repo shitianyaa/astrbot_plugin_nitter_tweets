@@ -54,6 +54,7 @@ class TweetQuote:
     username: str
     text: str
     url: str
+    possibly_sensitive: bool | None = None
 
 
 @dataclass(slots=True)

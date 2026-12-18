@@ -1,10 +1,24 @@
 from __future__ import annotations
 
+try:
+    from ..shared.delivery_trace import (
+        trace_delivery_task,
+        take_delivery_trace,
+        delivery_reason,
+        record_warning,
+    )
+except ImportError:
+    from shared.delivery_trace import (
+        trace_delivery_task,
+        take_delivery_trace,
+        delivery_reason,
+        record_warning,
+    )
+
 import asyncio
 import re
 import time
 
-from astrbot.api import logger
 from astrbot.api.all import At, MessageChain, Plain
 from astrbot.api.event import AstrMessageEvent
 from astrbot.core.star.filter.command import GreedyStr
@@ -131,6 +145,7 @@ class ManualCommandMixin:
             instance=instance,
             tweet_count=total,
             sent_count=sent,
+            delivery_trace=take_delivery_trace(),
             filtered_count=sensitive_filtered,
             filtered_label="过滤敏感推文",
             target_success_ratio=f"{int(fully_sent)}/1",
@@ -176,6 +191,7 @@ class ManualCommandMixin:
             True,
         )
 
+    @trace_delivery_task
     async def _cmd_tweets_impl(
         self,
         event: AstrMessageEvent,
@@ -423,6 +439,7 @@ class ManualCommandMixin:
             sensitive_filtered=sensitive_filtered,
         )
 
+    @trace_delivery_task
     async def _cmd_tweet_search_impl(
         self,
         event: AstrMessageEvent,
@@ -669,9 +686,10 @@ class ManualCommandMixin:
             sensitive_filtered += len(fetched_list) - len(allowed)
             fetched_list = allowed
         added = buf.add_tweets(fetched_list, instance=instance or "")
-        logger.info(
-            f"[NitterTweets] search buffer session={session_id!r} query={effective_query!r} "
-            f"fetched={len(fetched or [])} added={added} pool={len(buf)}"
+        safe_block_log(
+            "debug",
+            f"[NitterTweets] 搜索缓冲 query_length={len(effective_query)} "
+            f"fetched={len(fetched or [])} added={added} pool={len(buf)}",
         )
 
         reservation_token, tweets = buf.reserve(limit)
@@ -894,9 +912,9 @@ class ManualCommandMixin:
                 instance_text, username, limit, filter_reposts=False
             )
         except Exception as exc:
-            logger.warning(
-                f"[NitterTweets] 测试 Nitter 实例失败: instance={instance_text}, "
-                f"username={username}, error={exc}"
+            safe_block_log(
+                "warning",
+                f"[NitterTweets] 测试 Nitter 实例失败: username={username}, error={type(exc).__name__}",
             )
             await event.send(
                 event.plain_result(
@@ -931,8 +949,9 @@ class ManualCommandMixin:
         try:
             trends = await asyncio.to_thread(client.fetch_trends)
         except Exception as exc:
-            logger.warning(
-                f"[NitterTweets] 手动获取推特热搜失败: {sanitize_sensitive_text(str(exc))}"
+            safe_block_log(
+                "warning",
+                f"[NitterTweets] 手动获取推特热搜失败: {sanitize_sensitive_text(str(exc))}",
             )
             self._log_manual_no_send_task(
                 "推特热搜查询",
@@ -970,8 +989,8 @@ class ManualCommandMixin:
             await event.send(event.plain_result(formatted_text))
             sent = len(trends)
         except Exception as exc:
-            logger.warning(
-                f"[NitterTweets] 发送推特热搜失败: {sanitize_sensitive_text(str(exc))}"
+            safe_block_log(
+                "warning", f"[NitterTweets] 发送推特热搜失败: {delivery_reason(exc)}"
             )
         finally:
             self._log_manual_send_task(
@@ -1011,7 +1030,10 @@ class ManualCommandMixin:
                     try:
                         on_sent_progress(sent_count)
                     except Exception as exc:
-                        logger.warning(f"[NitterTweets] 手动发送进度记录失败: {exc}")
+                        safe_block_log(
+                            "warning",
+                            f"[NitterTweets] 手动发送进度记录失败: {delivery_reason(exc)}",
+                        )
 
             try:
                 for tweet_index, tweet in enumerate(tweets, 1):
@@ -1080,9 +1102,10 @@ class ManualCommandMixin:
                 if callable(on_sent_progress):
                     on_sent_progress(sent_count)
             except Exception as exc:
-                logger.warning(
+                safe_block_log(
+                    "warning",
                     f"[NitterTweets] 手动推文准备/发送失败: username={username}, "
-                    f"index={index}, error={exc}"
+                    f"index={index}, error={delivery_reason(exc)}",
                 )
                 break
             finally:
@@ -1094,7 +1117,10 @@ class ManualCommandMixin:
         try:
             await asyncio.to_thread(self.media.cleanup_after_send, tweets)
         except Exception as exc:
-            logger.warning(f"[NitterTweets] 手动推文媒体清理失败: {exc}")
+            safe_block_log(
+                "warning",
+                f"[NitterTweets] 手动推文媒体清理失败: {delivery_reason(exc)}",
+            )
 
     async def _prepare_manual_tweets(
         self,
@@ -1135,14 +1161,15 @@ class ManualCommandMixin:
         total = progress_total or len(tweets)
         start = progress_index or 1
         for offset, tweet in enumerate(tweets):
-            logger.info(
+            safe_block_log(
+                "debug",
                 format_ai_tweet_summary(
                     username,
                     tweet,
                     translation_report,
                     start + offset,
                     total,
-                )
+                ),
             )
 
     async def _send_manual_tweets_with_fallback(
@@ -1205,8 +1232,9 @@ class ManualCommandMixin:
                 else:
                     await event.send(MessageChain([Plain(notice)]))
             except Exception as exc:
-                logger.warning(
-                    f"[NitterTweets] 发送风控略过提示失败: {sanitize_sensitive_text(str(exc))}"
+                safe_block_log(
+                    "warning",
+                    f"[NitterTweets] 发送风控略过提示失败: {delivery_reason(exc)}",
                 )
             return sent_count > 0
 
@@ -1224,10 +1252,14 @@ class ManualCommandMixin:
         )
         try:
             await event.send(MessageChain([Plain(fallback_text)]))
+            record_warning("已降级为纯文本")
             record_sent(len(tweets))
             return True
         except Exception as exc:
-            logger.warning(f"[NitterTweets] 发送手动推文降级消息失败: {exc}")
+            safe_block_log(
+                "warning",
+                f"[NitterTweets] 发送手动推文降级消息失败: {delivery_reason(exc)}",
+            )
             try:
                 await event.send(
                     MessageChain(
@@ -1240,7 +1272,10 @@ class ManualCommandMixin:
                     )
                 )
             except Exception as notice_exc:
-                logger.warning(f"[NitterTweets] 发送手动推文失败提示失败: {notice_exc}")
+                safe_block_log(
+                    "warning",
+                    f"[NitterTweets] 发送手动推文失败提示失败: {delivery_reason(notice_exc)}",
+                )
             return False
 
     @staticmethod

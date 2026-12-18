@@ -19,7 +19,7 @@ def test_snowluma_receipt_rejection(wording):
     exc = Exception("ActionFailed")
     exc.retcode = 100
     exc.wording = wording
-    with patch("delivery.sender.logger.warning") as warning:
+    with patch("shared.observability.logger.warning") as warning:
         attempt = sender._send_exception_attempt(exc, "test")
     assert attempt.rejected and attempt.retryable and not attempt.uncertain
     assert attempt.forward_rejected
@@ -64,7 +64,7 @@ async def test_send_umo_forward_uses_unified_rejection_handling():
         raise exc
 
     sender._onebot_call_action_for_umo = MagicMock(return_value=call_action)
-    with patch("delivery.sender.logger.warning") as warning:
+    with patch("shared.observability.logger.warning") as warning:
         attempt = await adapter.send_umo_forward(
             None, "aiocqhttp:GroupMessage:1", [{"type": "node"}], "test"
         )
@@ -119,7 +119,7 @@ def test_uncertain_delivery_warning_constant():
 
 
 def test_log_uncertain_delivery_with_timeout_logs_tuning_advice():
-    with patch("delivery.sender.logger.warning") as mock_warn:
+    with patch("shared.observability.logger.warning") as mock_warn:
         TweetSender._log_uncertain_delivery(
             label="test",
             target="target:1",
@@ -133,7 +133,7 @@ def test_log_uncertain_delivery_with_timeout_logs_tuning_advice():
 
 
 def test_log_uncertain_delivery_without_timeout_omits_advice():
-    with patch("delivery.sender.logger.warning") as mock_warn:
+    with patch("shared.observability.logger.warning") as mock_warn:
         TweetSender._log_uncertain_delivery(
             label="test",
             target="target:1",
@@ -145,7 +145,7 @@ def test_log_uncertain_delivery_without_timeout_omits_advice():
 
 
 def test_log_uncertain_delivery_none_exc():
-    with patch("delivery.sender.logger.warning") as mock_warn:
+    with patch("shared.observability.logger.warning") as mock_warn:
         TweetSender._log_uncertain_delivery(label="test", target="target:1", exc=None)
         assert mock_warn.called
         msg = mock_warn.call_args[0][0]

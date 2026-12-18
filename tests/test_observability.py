@@ -177,19 +177,19 @@ def test_emit_covers_all_level_names_and_unknown_falls_back_to_info(monkeypatch)
 def test_manual_log_ai_skipped_when_translation_disabled(monkeypatch):
     """Manual path: translator.enabled=False suppresses all per-tweet AI logs."""
     mock_logger = MagicMock()
-    monkeypatch.setattr("command_handlers.manual.logger", mock_logger)
+    monkeypatch.setattr("shared.observability.logger", mock_logger)
 
     host = ManualCommandMixin()
     host.translator = SimpleNamespace(enabled=False)
 
     host._log_ai_process_results("test", [MagicMock(), MagicMock()], None)
-    mock_logger.info.assert_not_called()
+    mock_logger.debug.assert_not_called()
 
 
 def test_manual_log_ai_emits_when_translation_enabled(monkeypatch):
     """Manual path: translator.enabled=True still logs per-tweet AI summaries."""
     mock_logger = MagicMock()
-    monkeypatch.setattr("command_handlers.manual.logger", mock_logger)
+    monkeypatch.setattr("shared.observability.logger", mock_logger)
     monkeypatch.setattr(
         "command_handlers.manual.format_ai_tweet_summary",
         lambda *a, **kw: "dummy",
@@ -199,7 +199,8 @@ def test_manual_log_ai_emits_when_translation_enabled(monkeypatch):
     host.translator = SimpleNamespace(enabled=True)
 
     host._log_ai_process_results("test", [MagicMock()], None)
-    assert mock_logger.info.call_count == 1
+    assert mock_logger.debug.call_count == 1
+    mock_logger.info.assert_not_called()
 
 
 def test_scheduler_log_ai_skipped_when_translation_disabled(monkeypatch):
@@ -452,3 +453,86 @@ def test_scheduler_log_fxtwitter_instance_and_fallback_trace():
     assert "生效实例: Nitter" in log_fallback
     assert "轮换轨迹" in log_fallback
     assert "FxTwitter[失败] ➔ Nitter[成功]" in log_fallback
+
+
+def test_log_destinations_hide_media_and_target(monkeypatch):
+    from shared.observability import safe_block_log
+
+    host, ring = MagicMock(), MagicMock()
+    monkeypatch.setattr("shared.observability.logger", host)
+    monkeypatch.setattr("shared.observability.log_buffer.append", ring)
+    secret = (
+        "base64://YWJj+123== data:image/png;base64,XXYZ "
+        "bot:GroupMessage:98765 target=54321 https://private.example/path "
+        "Cookie: hidden-session"
+    )
+    for text in [
+        secret,
+        r"C:\Users\private\cache.jpg",
+        "/srv/private/cache.gif",
+        "file:///private/cache.png",
+    ]:
+        safe_block_log("warning", text)
+        safe_log("debug", "failure", error=text)
+        safe_task_log("warning", "失败", warning_detail=text)
+    assert ring.call_count == 12
+    for value in ("YWJj", "XXYZ", "98765", "54321", "private", "hidden-session"):
+        assert value not in str(host.mock_calls) + str(ring.mock_calls)
+
+
+def test_delivery_trace_isolated_between_tasks_and_previews():
+    import asyncio
+    from shared.delivery_trace import (
+        record_warning,
+        take_delivery_trace,
+        trace_delivery_task,
+    )
+
+    @trace_delivery_task
+    async def check(reason):
+        record_warning(reason)
+        await asyncio.sleep(0)
+        assert take_delivery_trace().warnings == {reason}
+        assert not take_delivery_trace().lines()
+
+    async def run():
+        await asyncio.gather(check("图片未送达"), check("送达待核实"))
+        assert not take_delivery_trace().lines()
+
+    asyncio.run(run())
+
+
+def test_scheduled_summary_distinguishes_recovery_from_partial_delivery():
+    from shared.delivery_trace import DeliveryTrace
+
+    result = ScheduledCheckResult(reason="interval", users=["nasa"])
+    trace = DeliveryTrace(routes={"OneBot 合并转发"}, recoveries={"本地路径 → Base64"})
+    summary = result.format_structured_task_log(delivery_trace=trace)
+    assert "发送方式: OneBot 合并转发" in summary
+    assert "传输恢复: 本地路径 → Base64" in summary
+    assert "执行状态: 正常完成" in summary
+    trace.warnings.add("部分内容未送达")
+    summary = result.format_structured_task_log(delivery_trace=trace)
+    assert "执行状态: 需关注" in summary
+    assert "投递提示: 部分内容未送达" in summary
+    assert "正常完成" not in summary
+
+
+def test_uncertain_preview_does_not_claim_success(monkeypatch):
+    from shared.delivery_trace import DeliveryTrace
+
+    logger = MagicMock()
+    monkeypatch.setattr("shared.observability.logger", logger)
+    safe_task_log(
+        "info",
+        "推文链接解析完成",
+        sent_count=1,
+        target_success_ratio="1/1",
+        result_status="成功",
+        delivery_trace=DeliveryTrace(warnings={"送达待核实"}),
+    )
+    text = logger.warning.call_args.args[0]
+    assert "送达待核实" in text
+    assert "已提交 1 条" in text
+    assert "实际发送" not in text
+    assert "成功" not in text

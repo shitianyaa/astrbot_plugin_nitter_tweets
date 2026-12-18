@@ -4,9 +4,15 @@ from dataclasses import replace
 import inspect
 
 from .default import DefaultDeliveryAdapter
-from .media_transport import apply_memo
+from .media_transport import (
+    MediaEncoding,
+    apply_memo,
+    media_kind,
+    media_size_bytes,
+    size_bucket,
+)
 from .outcomes import SendAttempt, SendOutcome
-from .sender_transport import _build_media_segment
+from .sender_transport import _build_media_segment, _log_transport, transport_status
 
 try:
     from ..shared.push_control import before_platform_send
@@ -15,8 +21,12 @@ except ImportError:
 
 try:
     from ..shared import safe_call
+    from ..shared.delivery_trace import record_recovery, record_warning
+    from ..shared.observability import safe_block_log
 except ImportError:
     from shared import safe_call
+    from shared.delivery_trace import record_recovery, record_warning
+    from shared.observability import safe_block_log
 
 
 class OneBotDeliveryAdapter(DefaultDeliveryAdapter):
@@ -44,7 +54,35 @@ class OneBotDeliveryAdapter(DefaultDeliveryAdapter):
         policy = getattr(self.sender, "transport_policy", None)
         if policy is None:
             return super().media_transport_ladder(media, **kwargs)
-        return policy.ladder_for(media, **kwargs)
+        ladder = policy.ladder_for(media, **kwargs)
+        if policy.config.mode != "path_only":
+            if kwargs.get("allow_base64", True) and MediaEncoding.BASE64 not in ladder:
+                size = media_size_bytes(media)
+                reason = (
+                    "over_limit"
+                    if size and size > policy.config.base64_max_bytes
+                    else "unavailable"
+                )
+                _log_transport(
+                    media_kind(media),
+                    "base64",
+                    size_bucket(size),
+                    reason,
+                    "encoding policy",
+                )
+            if (
+                policy.config.url_fallback
+                and getattr(media, "url", "")
+                and MediaEncoding.URL not in ladder
+            ):
+                _log_transport(
+                    media_kind(media),
+                    "url",
+                    "unknown",
+                    "not_allowed",
+                    "encoding policy",
+                )
+        return ladder
 
     def _event_call_action(self, event):
         client = getattr(event, "bot", None)
@@ -336,21 +374,31 @@ class OneBotDeliveryAdapter(DefaultDeliveryAdapter):
         memo = getattr(self.sender, "transport_memo", None)
         platform_id = self.profile.platform_id
         ladders = []
+        preferred = memo.preferred(platform_id, "image") if memo else ""
         for media, _component in image_items:
             ladder = self.media_transport_ladder(media, allow_skip=False)
-            if memo is not None:
-                ladder = apply_memo(ladder, memo.preferred(platform_id, "image"))
-            ladders.append(ladder)
+            ladders.append(apply_memo(ladder, preferred))
+        if (
+            preferred
+            and preferred != "path"
+            and any(row[0] == preferred for row in ladders)
+        ):
+            _log_transport("image", preferred, "batch", "preferred", "direct images")
         last = SendAttempt(
             success=False, retryable=True, error="no usable image encoding"
         )
         mixed_components = components + [component for _media, component in image_items]
+        attempted = []
         for step in range(max(map(len, ladders))):
             encodings = [ladder[min(step, len(ladder) - 1)] for ladder in ladders]
+            encoding_name = encodings[0] if len(set(encodings)) == 1 else "mixed"
             segments = [self.sender.renderer.raw_text(c.text) for c in components]
             for (media, _component), encoding in zip(image_items, encodings):
                 segment = await _build_media_segment(media, encoding)
                 if segment is None:
+                    _log_transport(
+                        "image", encoding, "batch", "unavailable", "direct images"
+                    )
                     break
                 segments.append(segment)
             else:
@@ -359,10 +407,27 @@ class OneBotDeliveryAdapter(DefaultDeliveryAdapter):
                 )
                 if attempt is None:
                     # No raw action: AstrBot supports a mixed Plain/Image chain.
-                    return await send_chain(
+                    result = await send_chain(
                         mixed_components, "OneBot direct tweet with images"
                     )
+                    _log_transport(
+                        "image",
+                        "component",
+                        "batch",
+                        transport_status(result),
+                        "direct images",
+                    )
+                    return result
+                attempted.append(encoding_name)
+                _log_transport(
+                    "image",
+                    encoding_name,
+                    "batch",
+                    transport_status(attempt),
+                    "direct images",
+                )
                 if attempt.success:
+                    record_recovery(attempted)
                     if memo is not None and len(set(encodings)) == 1:
                         memo.record_success(platform_id, "image", encodings[0])
                     return attempt
@@ -429,6 +494,7 @@ class OneBotDeliveryAdapter(DefaultDeliveryAdapter):
                             await send_chain(
                                 notice, "OneBot direct image rejected notice"
                             )
+                    record_warning("图片被拒收")
                     fallback_error = outcome.delivery_error or outcome.error
                     outcome.error = outcome.delivery_error = (
                         f"{fallback_error}; image rejected: {body.error}"
@@ -465,6 +531,8 @@ class OneBotDeliveryAdapter(DefaultDeliveryAdapter):
                     outcome.success = not media_only and (
                         not event_mode or video.retryable
                     )
+                    record_warning("视频未送达")
+                    safe_block_log("warning", "[NitterTweets] 直发视频未送达")
                     outcome.error = outcome.delivery_error = video.error
                     outcome.delivery_status = "partial_failed"
                     if not media_only and outcome.success:

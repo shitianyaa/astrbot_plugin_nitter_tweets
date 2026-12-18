@@ -4,7 +4,12 @@ import asyncio
 import re
 from copy import copy
 
-from astrbot.api import logger
+try:
+    from ..shared.delivery_trace import record_route, record_warning, delivery_reason
+    from .diagnostics import log_delivery_result
+except ImportError:
+    from shared.delivery_trace import record_route, record_warning, delivery_reason
+    from delivery.diagnostics import log_delivery_result
 
 try:
     from ..shared.push_control import before_platform_send
@@ -42,7 +47,8 @@ try:
         resolve_send_video_attachments,
     )
     from ..rendering import TweetMessageRenderer
-    from ..shared import TweetItem, sanitize_sensitive_text
+    from ..shared import TweetItem
+    from ..shared.observability import safe_block_log
     from .media_transport import MediaTransportPolicy, TransportConfig, TransportMemo
     from .outcomes import UNCERTAIN_DELIVERY_WARNING, SendAttempt, SendOutcome
     from .platforms import PlatformDeliveryRegistry, PlatformResolver
@@ -79,7 +85,8 @@ except ImportError:
     from delivery.sender_merged import SenderMergedForwardMixin
     from delivery.sender_transport import SenderTransportMixin
     from rendering import TweetMessageRenderer
-    from shared import TweetItem, sanitize_sensitive_text
+    from shared import TweetItem
+    from shared.observability import safe_block_log
 
 
 class TweetSender(
@@ -155,6 +162,7 @@ class TweetSender(
         sender.renderer.hide_media_text = True
         return sender
 
+    @log_delivery_result
     async def send(
         self,
         event,
@@ -227,9 +235,11 @@ class TweetSender(
         if link_style == "plain":
             platform_name = getattr(adapter, "name", "") or ""
             link_style = self.resolve_link_style(platform_name)
-        if not adapter.supports_merged_forward or not self._should_use_merge_for_count(
+        merged = adapter.supports_merged_forward and self._should_use_merge_for_count(
             len(tweets)
-        ):
+        )
+        record_route(adapter, merged)
+        if not merged:
             accepted = await self._send_direct_event(
                 event,
                 username,
@@ -321,6 +331,7 @@ class TweetSender(
             )
         ).success
 
+    @log_delivery_result
     async def send_to_umo_with_outcome(
         self,
         context,
@@ -340,9 +351,11 @@ class TweetSender(
         adapter = self._delivery_adapter_for_umo(context, umo)
         if link_style == "plain":
             link_style = self.resolve_link_style(getattr(adapter, "name", ""))
-        if not adapter.supports_merged_forward or not self._should_use_merge_for_count(
+        merged = adapter.supports_merged_forward and self._should_use_merge_for_count(
             len(tweets)
-        ):
+        )
+        record_route(adapter, merged)
+        if not merged:
             return await self._send_direct_to_umo(
                 context,
                 umo,
@@ -433,9 +446,7 @@ class TweetSender(
 
         if sent is False:
             error = "未找到目标平台或平台不支持主动发送"
-            logger.warning(
-                f"[NitterTweets] 发送失败: label={label}, target={umo}, error={error}"
-            )
+            safe_block_log("warning", f"[NitterTweets] 发送失败: {error}")
             return SendAttempt(success=False, retryable=True, error=error)
 
         return SendAttempt(success=True)
@@ -498,7 +509,6 @@ class TweetSender(
         # 优先识别拒收签名，避免其中的 Timeout 字样触发普通超时处理。
         if self._is_content_rejected_error(exc) or forward_rejected:
             self.last_send_rejected = True
-            clean_target = sanitize_sensitive_text(str(target or "-"))
             if self._is_snowluma_receipt_error(exc):
                 # 后台拆分会从 SendAttempt.error 重新判定，异常文本可能不含结构化字段。
                 clean_reason = self._forward_rejection_description(exc)
@@ -509,12 +519,10 @@ class TweetSender(
                     if ("res_id" in error.lower() or "1200" in error)
                     else "内容被目标平台拒收"
                 )
-            logger.warning(
-                "[NitterTweets] 发送被目标平台拒收，不再重发相同内容: "
-                f"label={label}, target={clean_target}, reason={clean_reason}"
-            )
-            logger.debug(
-                f"[NitterTweets] 发送被目标平台拒收详情: label={label}, target={clean_target}, error={sanitize_sensitive_text(str(exc))}"
+            record_warning("遇到平台拒收")
+            safe_block_log(
+                "warning",
+                f"[NitterTweets] 发送被目标平台拒收，不再重发相同内容: {clean_reason}",
             )
             # 只表达「同样的字节别再发一遍」。retryable 保持 True，让既有的
             # 有损降级链（去视频、拆分、降级直发、纯文本）照常运行——那些都是
@@ -536,13 +544,9 @@ class TweetSender(
                 error=error,
                 warning=warning,
             )
-        clean_target = sanitize_sensitive_text(str(target or ""))
-        if clean_target:
-            logger.warning(
-                f"[NitterTweets] 发送失败: label={label}, target={clean_target}, error={error}"
-            )
-        else:
-            logger.warning(f"[NitterTweets] 发送失败: label={label}, error={error}")
+        safe_block_log(
+            "debug", f"[NitterTweets] 本次发送尝试失败: {delivery_reason(exc)}"
+        )
         return SendAttempt(success=False, retryable=True, error=error)
 
     def _is_rejected_send_error(self, exc: Exception | None) -> bool:
@@ -649,12 +653,10 @@ class TweetSender(
                 "；若因大文件/视频发送超时，建议在配置中将「媒体画质偏好」(media_quality) "
                 "设为 medium/low，或调小「单个媒体大小上限 MB」(media_max_size_mb)"
             )
-        logger.warning(f"[NitterTweets] 发送状态不确定，跳过降级重试{advice}")
-        if label or target or exc is not None:
-            logger.debug(
-                "[NitterTweets] 发送状态不确定详情: "
-                f"label={label}, target={target}, error={exc}"
-            )
+        record_warning("送达待核实")
+        safe_block_log(
+            "warning", f"[NitterTweets] 发送状态不确定，跳过降级重试{advice}"
+        )
 
     @classmethod
     def _is_uncertain_delivery_error(cls, exc: Exception) -> bool:

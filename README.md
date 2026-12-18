@@ -123,7 +123,7 @@ tweet_groups:
 
 | 需求 | 做法 |
 | --- | --- |
-| 聊天里自动解析推文链接 | 打开 `auto_parse_tweet_links_enabled`（群聊多 Bot 默认按表情仲裁防重复） |
+| 聊天里自动解析推文链接 | 打开 `auto_parse_tweet_links_enabled`，可在「自动解析优先来源」选择 FxTwitter（默认）或 VxTwitter。群聊多 Bot 默认按表情仲裁防重复。 |
 | 批量把关注加入 Public List | 见 [List 指南](./docs/twitter-lists.md)（第三方扩展；X 约 24h ~100 次量级限额） |
 | WebUI 管分组 / 历史 / 实例诊断 / 配置 | AstrBot 插件页「Nitter 推文面板」 |
 

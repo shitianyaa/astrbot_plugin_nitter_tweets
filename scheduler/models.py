@@ -12,6 +12,7 @@ try:
         redact_instance_urls,
         sanitize_diagnostic,
     )
+    from ..shared.delivery_trace import DeliveryTrace
     from ..shared.group_ids import DEFAULT_GROUP_NAME, GLOBAL_GROUP_ID
     from .formatting import _format_limited_values
 except ImportError:
@@ -23,6 +24,7 @@ except ImportError:
         redact_instance_urls,
         sanitize_diagnostic,
     )
+    from shared.delivery_trace import DeliveryTrace
     from shared.group_ids import DEFAULT_GROUP_NAME, GLOBAL_GROUP_ID
 
 if TYPE_CHECKING:
@@ -389,7 +391,12 @@ class ScheduledCheckResult:
             f"{filtered_part}{retweet_part}{sensitive_part}{target_blocked_part}{media_part}"
         )
 
-    def format_structured_task_log(self, duration_ms: float | None = None) -> str:
+    def format_structured_task_log(
+        self,
+        duration_ms: float | None = None,
+        *,
+        delivery_trace: DeliveryTrace | None = None,
+    ) -> str:
         """Format a complete, sanitized multi-line check summary."""
         type_map = {
             "blogger": "博主推文",
@@ -437,9 +444,10 @@ class ScheduledCheckResult:
             )
 
         if not self.skipped_reason:
-            lines.append(
-                f"  执行状态: {'需关注' if self.needs_attention else '正常完成'}"
+            attention = self.needs_attention or (
+                delivery_trace and delivery_trace.warnings
             )
+            lines.append(f"  执行状态: {'需关注' if attention else '正常完成'}")
             if self.users:
                 lines.append(f"  抓取状态: {self._source_status_message()}")
 
@@ -618,6 +626,9 @@ class ScheduledCheckResult:
                 "  发送状态提示: "
                 + _format_limited_values(warning_items, limit=5, separator="; ")
             )
+
+        if delivery_trace:
+            lines.extend(delivery_trace.lines())
 
         if self.prepare_exhausted_details:
             lines.append(

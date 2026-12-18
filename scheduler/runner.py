@@ -1,5 +1,18 @@
 from __future__ import annotations
 
+try:
+    from ..shared.delivery_trace import (
+        trace_delivery_task,
+        take_delivery_trace,
+        delivery_reason,
+    )
+except ImportError:
+    from shared.delivery_trace import (
+        trace_delivery_task,
+        take_delivery_trace,
+        delivery_reason,
+    )
+
 import asyncio
 import copy
 import datetime as dt
@@ -206,7 +219,10 @@ class NitterTweetScheduler(
                 except asyncio.CancelledError:
                     pass
         except Exception as exc:
-            logger.warning(f"[NitterTweets] 批量重推任务停止时异常: {exc}")
+            safe_block_log(
+                "warning",
+                f"[NitterTweets] 批量重推任务停止时异常: {type(exc).__name__}",
+            )
         finally:
             self._replay_batch_task = None
 
@@ -325,9 +341,13 @@ class NitterTweetScheduler(
                 f"[NitterTweets] 抓取来源异常，后备已恢复: group={result.group_id}, "
                 f"恢复源数={recovered_sources}，原因见本轮任务摘要",
             )
+        trace = take_delivery_trace()
+        summary = result.format_structured_task_log(
+            duration_ms=duration_ms, delivery_trace=trace
+        )
         safe_block_log(
-            "warning" if result.needs_attention else "info",
-            result.format_structured_task_log(duration_ms=duration_ms),
+            "warning" if result.needs_attention or trace.warnings else "info",
+            summary,
         )
 
     def _log_enabled_state(self, enabled: bool) -> None:
@@ -432,6 +452,7 @@ class NitterTweetScheduler(
                     daily_slots.add(slot_key)
             self._last_daily_check[group_id] = now
 
+    @trace_delivery_task
     async def run_check(
         self,
         reason: str = "manual",
@@ -616,9 +637,9 @@ class NitterTweetScheduler(
             )
             await self.media.attach_media(batch.tweets)
         except Exception as exc:
-            logger.warning(
-                "[NitterTweets] 重新推送媒体准备失败，继续发送文本: "
-                f"record={record_id}, error={exc}"
+            safe_block_log(
+                "warning",
+                f"[NitterTweets] 重新推送媒体准备失败，继续发送文本: record={record_id}, error={type(exc).__name__}",
             )
         except BaseException:
             await self._cleanup_batch_media(batch)
@@ -669,9 +690,10 @@ class NitterTweetScheduler(
                         )
                 except Exception as exc:
                     failed_targets[target] = str(exc)
-                    logger.warning(
+                    safe_block_log(
+                        "warning",
                         "[NitterTweets] 重新推送失败: "
-                        f"record={record_id}, target={target}, error={exc}"
+                        f"record={record_id}, error={delivery_reason(exc)}",
                     )
                 if target_index < len(targets) - 1 and group.send_target_interval > 0:
                     await asyncio.sleep(group.send_target_interval)
@@ -873,9 +895,9 @@ class NitterTweetScheduler(
     ) -> None:
         started = time.perf_counter()
         total_records = sum(len(records) for _group, records, _targets in group_plans)
-        logger.info(
-            "[NitterTweets] 批量重推开始: "
-            f"groups={len(group_plans)}, records={total_records}"
+        safe_block_log(
+            "info",
+            f"[NitterTweets] 批量重推开始: groups={len(group_plans)}, records={total_records}",
         )
         try:
             for group, records, targets in group_plans:
@@ -884,22 +906,22 @@ class NitterTweetScheduler(
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
-                    logger.error(
-                        "[NitterTweets] 批量重推分组异常，继续其余分组: "
-                        f"group_id={group.group_id}, error={exc}",
-                        exc_info=True,
+                    safe_block_log(
+                        "error",
+                        f"[NitterTweets] 批量重推分组异常，继续其余分组: group_id={group.group_id}, error={type(exc).__name__}",
                     )
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            logger.error(f"[NitterTweets] 批量重推异常终止: error={exc}", exc_info=True)
+            safe_block_log(
+                "error", f"[NitterTweets] 批量重推异常终止: error={type(exc).__name__}"
+            )
         finally:
             self._replay_inflight_ids.difference_update(inflight_ids)
             duration_ms = (time.perf_counter() - started) * 1000
-            logger.info(
-                "[NitterTweets] 批量重推结束: "
-                f"groups={len(group_plans)}, records={total_records}, "
-                f"duration_ms={duration_ms:.1f}"
+            safe_block_log(
+                "info",
+                f"[NitterTweets] 批量重推结束: groups={len(group_plans)}, records={total_records}, duration_ms={duration_ms:.1f}",
             )
 
     async def _replay_push_history_group(
@@ -957,9 +979,9 @@ class NitterTweetScheduler(
                 )
                 await self.media.attach_media(all_tweets)
             except Exception as exc:
-                logger.warning(
-                    "[NitterTweets] 批量重推媒体准备失败，继续发送文本: "
-                    f"group={group.group_id}, records={len(all_tweets)}, error={exc}"
+                safe_block_log(
+                    "warning",
+                    f"[NitterTweets] 批量重推媒体准备失败，继续发送文本: group={group.group_id}, records={len(all_tweets)}, error={type(exc).__name__}",
                 )
             except BaseException:
                 await self._cleanup_batch_media_many(batches)
@@ -986,9 +1008,10 @@ class NitterTweetScheduler(
                         )
                 except Exception as exc:
                     failed_targets[target] = str(exc)
-                    logger.warning(
+                    safe_block_log(
+                        "warning",
                         "[NitterTweets] 批量重推失败: "
-                        f"group={group.group_id}, target={target}, error={exc}"
+                        f"group={group.group_id}, error={delivery_reason(exc)}",
                     )
                 if target_index < len(targets) - 1 and group.send_target_interval > 0:
                     await asyncio.sleep(group.send_target_interval)
@@ -996,12 +1019,9 @@ class NitterTweetScheduler(
             await self._cleanup_batch_media_many(batches)
 
         duration_ms = (time.perf_counter() - started) * 1000
-        logger.info(
-            "[NitterTweets] 批量重推分组完成: "
-            f"group_id={group.group_id}, group_type={group.group_type}, "
-            f"sources={len(batches)}, records={len(all_tweets)}, "
-            f"targets={len(targets)}, success_targets={success_targets}, "
-            f"failed_targets={len(failed_targets)}, duration_ms={duration_ms:.1f}"
+        safe_block_log(
+            "info",
+            f"[NitterTweets] 批量重推分组完成: group_id={group.group_id}, group_type={group.group_type}, sources={len(batches)}, records={len(all_tweets)}, targets={len(targets)}, success_targets={success_targets}, failed_targets={len(failed_targets)}, duration_ms={duration_ms:.1f}",
         )
 
     def _new_check_result(

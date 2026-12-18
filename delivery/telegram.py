@@ -1,10 +1,17 @@
 from __future__ import annotations
 
+try:
+    from ..shared.observability import safe_block_log
+    from ..shared.delivery_trace import delivery_reason
+except ImportError:
+    from shared.observability import safe_block_log
+    from shared.delivery_trace import delivery_reason
+
+
 import asyncio
 import re
 from typing import Any
 
-from astrbot.api import logger
 
 from .default import DefaultDeliveryAdapter
 from .outcomes import SendAttempt
@@ -187,10 +194,9 @@ class TelegramDeliveryAdapter(DefaultDeliveryAdapter):
 
         if delay > self.FLOOD_CONTROL_MAX_WAIT_SECONDS:
             warning = f"Telegram 限流，需等待 {delay:g} 秒，已跳过降级重试。"
-            logger.warning(
-                "[NitterTweets] Telegram 限流等待过长，跳过降级重试: "
-                f"label={label}, target={target}, retry_after={delay:g}s, "
-                f"error={exc}"
+            safe_block_log(
+                "warning",
+                f"[NitterTweets] Telegram 限流等待过长，跳过降级重试: retry_after={delay:g}s, error={delivery_reason(exc)}",
             )
             return SendAttempt(
                 success=False,
@@ -200,10 +206,9 @@ class TelegramDeliveryAdapter(DefaultDeliveryAdapter):
             )
 
         wait_seconds = delay + self.FLOOD_CONTROL_RETRY_PADDING_SECONDS
-        logger.info(
-            "[NitterTweets] Telegram 限流，等待后重试同一条消息: "
-            f"label={label}, target={target}, retry_after={delay:g}s, "
-            f"wait={wait_seconds:g}s"
+        safe_block_log(
+            "info",
+            f"[NitterTweets] Telegram 限流，等待后重试同一条消息: retry_after={delay:g}s, wait={wait_seconds:g}s",
         )
         await wait_before_platform_retry(wait_seconds, asyncio.sleep)
 
@@ -216,10 +221,9 @@ class TelegramDeliveryAdapter(DefaultDeliveryAdapter):
                     f"Telegram 限流仍未解除，需等待 {retry_delay:g} 秒，"
                     "已跳过降级重试。"
                 )
-                logger.warning(
-                    "[NitterTweets] Telegram 限流仍未解除，跳过降级重试: "
-                    f"label={label}, target={target}, retry_after={retry_delay:g}s, "
-                    f"error={retry_exc}"
+                safe_block_log(
+                    "warning",
+                    f"[NitterTweets] Telegram 限流仍未解除，跳过降级重试: retry_after={retry_delay:g}s, error={delivery_reason(retry_exc)}",
                 )
                 return SendAttempt(
                     success=False,
@@ -231,9 +235,9 @@ class TelegramDeliveryAdapter(DefaultDeliveryAdapter):
 
         if sent is False:
             error = "未找到目标平台或平台不支持主动发送"
-            logger.warning(
-                f"[NitterTweets] Telegram 发送失败: "
-                f"label={label}, target={target}, error={error}"
+            safe_block_log(
+                "warning",
+                f"[NitterTweets] Telegram 发送失败: error={delivery_reason(error)}",
             )
             return SendAttempt(success=False, retryable=True, error=error)
         return SendAttempt(success=True)

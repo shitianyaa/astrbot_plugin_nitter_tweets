@@ -59,13 +59,23 @@
         "description": "链接预览和手动查询过滤敏感推文",
         "type": "bool",
         "default": true,
-        "hint": "适用于自动解析链接、推文、推图、推文搜索和推文搜图。仅跳过明确带敏感标记的推文。仅 Nitter 时，手动查询的新结果缺少标记，链接解析仍使用独立来源。"
+        "hint": "适用于自动解析链接、推文、推图、推文搜索和推文搜图。仅跳过明确带敏感标记的推文。链接预览会单独隐藏标记为敏感的引用内容。仅 Nitter 时，手动查询的新结果缺少标记，链接解析仍使用独立来源。"
       },
       "auto_parse_tweet_links_enabled": {
         "description": "自动解析推文链接",
         "type": "bool",
         "default": false,
         "hint": "群里或私聊发 X/Twitter 链接时，自动解析并带图或视频回复（不受全局图片、视频开关限制，仍受大小和时长上限）。如果装了同类解析插件，请只开启一个。"
+      },
+      "link_preview_preferred_source": {
+        "description": "自动解析优先来源",
+        "type": "string",
+        "default": "FxTwitter",
+        "options": [
+          "FxTwitter",
+          "VxTwitter"
+        ],
+        "hint": "仅影响聊天中的推文链接预览。FxTwitter 通常提供更多视频画质，VxTwitter 在部分推文中能获取更完整的引用。优先来源不可用时尝试另一来源，最后尝试 Syndication。"
       },
       "link_preview_arbiter_enabled": {
         "description": "防止多个机器人重复解析",

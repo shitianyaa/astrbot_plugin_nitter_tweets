@@ -142,8 +142,9 @@ AstrBot 设置界面分为「抓取与查询」「订阅与发送」「媒体与
 | `default_limit` | 手动 `/推文` 和 `/镜像测试` 未填写数量时的默认获取条数；填写数量时不额外截断。 |
 | `cooldown_seconds` | 同一会话同一用户的命令冷却时间。 |
 | `filter_reposts_enabled` | 手动 `/推文`、`/推图` 的转推过滤开关，默认开启。带评论的引用推文仍会保留。订阅推送由各分组独立设置。 |
-| `filter_manual_and_preview_sensitive_enabled` | 链接预览和手动查询共用的敏感过滤开关，默认开启。覆盖自动解析链接、`/推文`、`/推图`、`/推文搜索`、`/推文搜图`。只有 `possibly_sensitive: true` 会被过滤，命中条数写入任务日志。仅 Nitter 时手动查询的新结果缺少标记；链接预览使用独立来源，可识别 FxTwitter 或 Syndication 返回的标记。 |
+| `filter_manual_and_preview_sensitive_enabled` | 链接预览和手动查询共用的敏感过滤开关，默认开启。覆盖自动解析链接、`/推文`、`/推图`、`/推文搜索`、`/推文搜图`。只有 `possibly_sensitive: true` 会被过滤，命中条数写入任务日志。仅 Nitter 时手动查询的新结果缺少标记；链接预览使用独立来源，可识别 FxTwitter、VxTwitter 和 Syndication 返回的标记。 |
 | `auto_parse_tweet_links_enabled` | 是否被动解析聊天中的公开 X/Twitter status 链接，默认关闭。开启后无需命令；忽略 Bot 自身消息；翻译与「有译文时显示原文」跟随全局；不写 seen/push history；不受订阅、冷却和全局图/视频开关限制。同会话同帖约 60 秒防抖，单条消息最多 3 个不同链接。勿与同类链接解析插件同时开启以免重复回复。 |
+| `link_preview_preferred_source` | 自动解析优先来源，可选 `FxTwitter`（默认）或 `VxTwitter`。仅影响聊天链接预览。 |
 | `link_preview_arbiter_enabled` | 跨 Bot 仲裁，默认开启。OneBot 群聊中多个同类 Bot 只有赢的 Bot 解析回复，避免重复。通过 QQ 表情回应实现（会给消息贴永久表情标记）。单 Bot 环境可关闭以省去约 1s 延迟。协议移植自 [astrbot_plugin_parser](https://github.com/Zhalslar/astrbot_plugin_parser) 的 EmojiLikeArbiter。 |
 
 插件对 RSS、HTML/List、状态解析、媒体解析和下载统一使用内置浏览器请求标识；User-Agent 不再作为配置项，避免不同请求链路使用互相冲突的身份。各协议所需的 `Accept`、`Referer`、`Origin` 和 `Content-Type` 仍分别设置。
@@ -270,6 +271,10 @@ Dashboard 分组的「最近检查」分别显示恢复扫描观察到的推文�
 
 调度准备、AI 处理状态、RSS 重试、合并 RSS 批次准备和补查、来源切换、逐源完整轨迹，以及 HTML 的单次失败、try、空页轮换、冷却和逐次重试进入 DEBUG。HTML 失败日志包含账号或列表 ID，搜索只记录查询长度和类型，并区分继续轮换与实例已耗尽。后备全部恢复时按分组告警一次并用 INFO 输出完成摘要；仍有失败或其他需关注情况时，由 WARN 任务摘要汇总。处罚、轮换成功和最终结果保留重要输出。推文链接解析的各次来源尝试不单独记录。手动查询和聊天链接解析通过任务摘要报告最终结果。聊天链接的所有解析来源均失败时，失败原因合并在同一条告警中。`session load` 始终抑制，不暴露 Cookie 加载内容。
 
+手动查询、链接预览和定时检查的摘要会列出发送方式。OneBot 更换编码后成功时，摘要显示「传输恢复」，例如「本地路径 → Base64」。同一任务内相同的恢复过程只列一次。图片或视频缺失、平台拒收、送达待核实等情况会给出告警。待核实表示缺少明确回执，请先确认是否已经送达，避免重复推送。
+
+排查图片或视频未送达时，在「DEBUG 过程」中查找 `media_transport`。编码包括 `path`（本地路径）、`base64`、`url` 和 `mixed`（多图使用不同编码）。`preferred` 表示优先尝试上次成功的编码，单文件超限显示「over_limit」，媒体地址不允许直传显示「not_allowed」，`retryable` 表示本次尝试失败，`sent` 表示该次发送成功。发送诊断不输出原始协议响应、会话地址或媒体文件内容。
+
 宿主是否显示 DEBUG 由宿主日志级别决定，不影响插件 DEBUG 环收集。诊断消息会脱敏，原始异常堆栈仍交给宿主，不进入页面环缓冲。
 
 ### 后台执行顺序
@@ -288,11 +293,13 @@ Dashboard 分组的「最近检查」分别显示恢复扫描观察到的推文�
 
 - 配置 `auto_parse_tweet_links_enabled=true` 后，插件会自动解析消息中的 `x.com`、`twitter.com` 和 FxEmbed 分享链接（`fxtwitter.com`、`fixupx.com`、`twittpr.com`）。同一条推文的不同域名链接按推文 ID 去重。
 - 忽略 Bot 自己发送的消息；开关关闭或未识别到合法链接时不 `stop_event`。
-- 解析顺序：FxTwitter → VxTwitter → Syndication；媒体直链优先，缺失时 xdown 兜底。
+- 「自动解析优先来源」默认按 FxTwitter → VxTwitter → Syndication 解析。选择 VxTwitter 后，按 VxTwitter → FxTwitter → Syndication 解析。每次只请求一个来源，得到可用内容就停止。即使缺少引用信息也不会再请求其他来源补齐。任务摘要显示生效来源和实际回退顺序。
+- FxTwitter 通常提供更多视频画质。VxTwitter 可以识别部分 FxTwitter 未返回的引用，但视频可能只有一种画质，部分长文也可能不完整。只有引用链接时，预览不会额外抓取被引用的推文。订阅、手动查询和媒体补全的来源顺序不受此设置影响。媒体直链优先，缺失时 xdown 兜底。
+- 开启「链接预览和手动查询过滤敏感推文」后，外层推文或转推原帖明确标记为敏感时跳过预览。只有引用带敏感标记时，隐藏这段引用并保留外层内容。如果隐藏后没有正文或媒体，则不发送。标记缺失时不推断敏感性。
 - 强制准备图片/视频（无视全局图视频开关与 `max_media_per_tweet`），仍受大小、时长、超时限制。
 - 翻译走现有 `TweetTranslator`；原文显隐仅看全局 `show_original_when_translated`（与手动一致，无分组覆盖）。
 - 发送版式复用现有 Sender。有译文时以译文为主文，保留原文时在「原文」标题下显示。预览保留正文里的链接，省略额外附加的原帖入口。
-- 展示时间统一为 **Asia/Shanghai（UTC+8）** `YYYY-MM-DD HH:MM:SS`（RSS、链接解析、HTML 搜索、List RSS、渲染兜底）。
+- 发布时间统一转换为 **Asia/Shanghai（UTC+8）**，消息显示到分钟。
 - 同会话同 status 约 60 秒防抖（成功发送后记录）；单条消息最多 3 个不同链接。
 
 - 首次启用某个订阅源时，会初始化当前扫描到的 seen ID 和独立扫描基准组，不推送历史内容；Tag/List 首轮边界见「Tag 搜索与 List 分组调度」。
