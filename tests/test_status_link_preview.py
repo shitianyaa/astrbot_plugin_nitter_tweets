@@ -568,20 +568,17 @@ async def test_handler_forwards_media_quality_and_proxy_to_resolver(monkeypatch)
     plugin.config["media_quality"] = "low"
     proxy = "http://proxy.example:8080"
     plugin.config["basic"] = {"http_proxy_scope": "api", "http_proxy_url": proxy}
-    seen = []
-
-    async def fake_resolve(
-        link, *, timeout=20.0, media_quality="high", proxy_url=None, **kwargs
-    ):
-        seen.append((media_quality, proxy_url))
-        return TweetItem(text="t", link=link.canonical_url, published="t", media=[])
-
+    resolve = AsyncMock(
+        return_value=TweetItem(
+            text="ok", link="https://x.com/u/status/77", published=""
+        )
+    )
     monkeypatch.setattr(
-        "command_handlers.link_preview.resolve_status_tweet_async",
-        fake_resolve,
+        "command_handlers.link_preview.resolve_status_tweet_async", resolve
     )
     await plugin._cmd_link_preview_impl(_make_event(text="https://x.com/u/status/77"))
-    assert seen == [("low", proxy)]
+    assert resolve.await_args.kwargs["media_quality"] == "low"
+    assert resolve.await_args.kwargs["proxy_url"] == proxy
 
 
 @pytest.mark.asyncio
@@ -649,50 +646,24 @@ async def test_handler_deduplicates_concurrent_same_link(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_handler_can_retry_after_resolve_failure(monkeypatch):
+@pytest.mark.parametrize("failure", ["resolve", "send"])
+async def test_preview_debounces_only_after_success(monkeypatch, failure):
     plugin = _FakePlugin(enabled=True)
-    link_text = "https://x.com/u/status/9"
-    calls = 0
-
-    async def flaky_resolve(
-        link, *, timeout=20.0, media_quality="high", proxy_url=None, **kwargs
-    ):
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            raise StatusResolveError("temporary failure")
-        return TweetItem(text="ok", link=link.canonical_url, published="t", media=[])
-
+    url = "https://x.com/u/status/9"
+    tweet = TweetItem(text="ok", link=url, published="")
+    resolve = AsyncMock(return_value=tweet)
+    if failure == "resolve":
+        resolve.side_effect = [StatusResolveError("temporary failure"), tweet]
+    else:
+        plugin.sender.send.side_effect = [False, True]
     monkeypatch.setattr(
-        "command_handlers.link_preview.resolve_status_tweet_async",
-        flaky_resolve,
+        "command_handlers.link_preview.resolve_status_tweet_async", resolve
     )
-    await plugin._cmd_link_preview_impl(_make_event(text=link_text))
-    await plugin._cmd_link_preview_impl(_make_event(text=link_text))
 
-    assert calls == 2
-    plugin.sender.send.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_handler_can_retry_after_send_failure(monkeypatch):
-    plugin = _FakePlugin(enabled=True)
-    plugin.sender.send = AsyncMock(side_effect=[False, True])
-    link_text = "https://x.com/u/status/9"
-
-    async def resolve(
-        link, *, timeout=20.0, media_quality="high", proxy_url=None, **kwargs
-    ):
-        return TweetItem(text="ok", link=link.canonical_url, published="t", media=[])
-
-    monkeypatch.setattr(
-        "command_handlers.link_preview.resolve_status_tweet_async",
-        resolve,
-    )
-    await plugin._cmd_link_preview_impl(_make_event(text=link_text))
-    await plugin._cmd_link_preview_impl(_make_event(text=link_text))
-
-    assert plugin.sender.send.await_count == 2
+    for _ in range(3):
+        await plugin._cmd_link_preview_impl(_make_event(text=url))
+    assert resolve.await_count == 2
+    assert plugin.sender.send.await_count == (1 if failure == "resolve" else 2)
 
 
 @pytest.mark.asyncio

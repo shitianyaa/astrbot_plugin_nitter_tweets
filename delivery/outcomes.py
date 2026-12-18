@@ -172,6 +172,10 @@ def delivery_history_error(outcome) -> str:
     )
 
 
+def combine_warnings(*warnings: str) -> str:
+    return "; ".join(dict.fromkeys(w for w in warnings if w))
+
+
 def split_delivery_status(previous: str, part) -> str:
     """Keep the worst final child result, excluding the superseded parent attempt."""
     if previous == "uncertain" or delivery_uncertain(part):

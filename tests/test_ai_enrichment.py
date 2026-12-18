@@ -91,25 +91,9 @@ async def test_translation_preserves_tags_and_default_prompt():
     )
     text = "#GirlsFrontline Happy birthday!"
     tweet = TweetItem(text=text, link="", published="")
-    await translator.attach_translations([tweet], "manual")
+    report = await translator.attach_translations([tweet], "manual")
     assert context.prompt.endswith(text)
-    assert tweet.translation == "translated"
-
-
-@pytest.mark.asyncio
-async def test_non_empty_tweet_body_still_calls_llm():
-    context = _Context()
-    translator = _translator(context)
-    tweet = TweetItem(
-        text="hello world",
-        link="https://x.com/user/status/1",
-        published="2026-07-29 15:15:37",
-    )
-
-    report = await translator.attach_translations([tweet], "telegram:GroupMessage:1")
-
-    assert context.provider_calls == 1
-    assert context.llm_calls == 1
+    assert context.provider_calls == context.llm_calls == 1
     assert tweet.translation == "translated"
     assert report.translated == 1
 

@@ -47,13 +47,18 @@ try:
         SendAttempt,
         SendOutcome,
         send_chunk_with_receipts,
+        combine_warnings,
         split_delivery_status,
     )
 except ImportError:
     from delivery import SendOutcome
     from delivery.outcomes import SendAttempt
     from delivery.default import build_message_chain
-    from delivery.outcomes import send_chunk_with_receipts, split_delivery_status
+    from delivery.outcomes import (
+        combine_warnings,
+        send_chunk_with_receipts,
+        split_delivery_status,
+    )
     from shared import TweetItem
     from shared.observability import safe_block_log, sanitize_sensitive_text
 
@@ -526,7 +531,7 @@ class SenderForwardMixin:
         warnings: list[str] = []
         delivery_errors: list[str] = []
         delivered: list[str] = []
-        partial_delivery = False
+        chunk_status = "success"
         for item in indexed_chunks:
             outcome = await send_chunk_with_receipts(
                 self._status_ids_from_tweets(item[2]),
@@ -551,8 +556,7 @@ class SenderForwardMixin:
             if outcome.warning:
                 warnings.append(outcome.warning)
             status = self._normalized_delivery_status(outcome)
-            if status in {"partial_failed", "failed"}:
-                partial_delivery = True
+            chunk_status = split_delivery_status(chunk_status, outcome)
             outcome_delivery_error = getattr(outcome, "delivery_error", "")
             if outcome_delivery_error:
                 delivery_errors.append(outcome_delivery_error)
@@ -567,9 +571,11 @@ class SenderForwardMixin:
                 return SendOutcome(
                     success=False,
                     error="; ".join(errors) or outcome.error,
-                    warning="; ".join(warnings),
+                    warning=combine_warnings(*warnings),
                     delivery_status=(
-                        "partial_failed"
+                        "uncertain"
+                        if chunk_status == "uncertain"
+                        else "partial_failed"
                         if delivered or status == "partial_failed"
                         else "failed"
                     ),
@@ -577,13 +583,13 @@ class SenderForwardMixin:
                     delivered_status_ids=self._dedupe_status_ids(delivered),
                 )
         final_delivery_error = "; ".join(delivery_errors)
-        if partial_delivery and not final_delivery_error:
+        if chunk_status != "success" and not final_delivery_error:
             final_delivery_error = "; ".join(errors)
         return SendOutcome(
             success=True,
             error="; ".join(errors),
-            warning="; ".join(warnings),
-            delivery_status="partial_failed" if partial_delivery else "success",
+            warning=combine_warnings(*warnings),
+            delivery_status=chunk_status,
             delivery_error=final_delivery_error,
             delivered_status_ids=self._dedupe_status_ids(delivered),
         )
@@ -732,6 +738,9 @@ class SenderForwardMixin:
                             link_style=link_style,
                         ),
                     )
+                    split_warning = combine_warnings(
+                        split_warning, part_outcome.warning
+                    )
                     split_status = split_delivery_status(split_status, part_outcome)
                     if split_status != "success":
                         split_error = (
@@ -739,7 +748,6 @@ class SenderForwardMixin:
                             or part_outcome.error
                             or split_error
                         )
-                        split_warning = part_outcome.warning or split_warning
                     part_delivered = tuple(
                         getattr(part_outcome, "delivered_status_ids", ()) or ()
                     )
@@ -753,7 +761,6 @@ class SenderForwardMixin:
                             getattr(part_outcome, "delivery_error", "")
                             or part_outcome.error
                         )
-                        split_warning = part_outcome.warning
                         tail = []
                         for later in parts[offset:]:
                             tail.extend(later)
@@ -827,7 +834,7 @@ class SenderForwardMixin:
             return SendOutcome(
                 success=True,
                 error=attempt.error or fallback.error or split_error,
-                warning=fallback.warning or split_warning,
+                warning=combine_warnings(split_warning, fallback.warning),
                 delivery_status=(
                     "partial_failed"
                     if attempt.error or fallback.error or split_error or any_part_sent
@@ -859,7 +866,7 @@ class SenderForwardMixin:
                 return SendOutcome(
                     success=False,
                     error=error,
-                    warning=fallback.warning or split_warning,
+                    warning=combine_warnings(split_warning, fallback.warning),
                     delivery_status="partial_failed",
                     delivery_error=error,
                     delivered_status_ids=self._dedupe_status_ids(delivered),
@@ -876,7 +883,7 @@ class SenderForwardMixin:
             return SendOutcome(
                 success=False,
                 error=error,
-                warning=fallback.warning or split_warning,
+                warning=combine_warnings(split_warning, fallback.warning),
                 delivery_status="partial_failed" if delivered else "failed",
                 delivery_error=error,
                 delivered_status_ids=self._dedupe_status_ids(delivered),
@@ -914,7 +921,9 @@ class SenderForwardMixin:
                 success=True,
                 mode="rejected_omitted",
                 error=err_msg,
-                warning="合并转发未获成功回执，已跳过相关推文并标记已处理",
+                warning=combine_warnings(
+                    split_warning, "合并转发未获成功回执，已跳过相关推文并标记已处理"
+                ),
                 delivery_status="partial_failed",
                 delivery_error=err_msg,
                 delivered_status_ids=self._dedupe_status_ids(delivered),
@@ -964,7 +973,9 @@ class SenderForwardMixin:
             return SendOutcome(
                 success=False,
                 error=error,
-                warning=plain.warning or fallback.warning or split_warning,
+                warning=combine_warnings(
+                    split_warning, fallback.warning, plain.warning
+                ),
                 delivery_status="partial_failed" if delivered else "failed",
                 delivery_error=error,
                 delivered_status_ids=self._dedupe_status_ids(delivered),
@@ -973,7 +984,9 @@ class SenderForwardMixin:
             return SendOutcome(
                 success=True,
                 error=attempt.error or plain.error or fallback.error or split_error,
-                warning=plain.warning or fallback.warning or split_warning,
+                warning=combine_warnings(
+                    split_warning, fallback.warning, plain.warning
+                ),
                 delivery_status=(
                     "partial_failed"
                     if attempt.error
@@ -992,7 +1005,7 @@ class SenderForwardMixin:
         return SendOutcome(
             success=False,
             error=error,
-            warning=plain.warning or fallback.warning or split_warning,
+            warning=combine_warnings(split_warning, fallback.warning, plain.warning),
             delivery_status=(
                 "partial_failed" if any_part_sent or delivered else "failed"
             ),

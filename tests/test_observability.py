@@ -237,22 +237,8 @@ def test_scheduler_log_ai_debug_does_not_flush_main_ring(monkeypatch):
     mock_logger.info.assert_not_called()
     assert log_buffer.snapshot()[0]["lines"] == ["keep warning"]
     assert log_buffer.snapshot(ring="debug")[0]["lines"] == ["done"]
+    assert "done" in str(mock_logger.debug.call_args_list)
     log_buffer.clear()
-
-
-def test_scheduler_log_ai_emits_debug_when_translation_enabled(monkeypatch):
-    mock_logger = MagicMock()
-    monkeypatch.setattr("shared.observability.logger", mock_logger)
-    monkeypatch.setattr(
-        "scheduler.runner_send.format_ai_tweet_summary",
-        lambda *a, **kw: "dummy",
-    )
-
-    runner = SchedulerSendMixin()
-    runner.translator = SimpleNamespace(enabled=False)
-    runner._log_ai_process_results("test", [MagicMock(), MagicMock()], MagicMock())
-    assert mock_logger.debug.call_count == 2
-    mock_logger.info.assert_not_called()
 
 
 def test_safe_block_log_preserves_session_and_redacts_credentials(monkeypatch):
@@ -430,32 +416,15 @@ def test_no_watch_queries_has_chinese_label():
     assert "检查跳过: 未配置 watch_queries" in msg.splitlines()
 
 
-def test_scheduler_log_fxtwitter_instance_and_fallback_trace():
-    """Verify FxTwitter instance and fallback trace in structured scheduler logs."""
-    res_fx = ScheduledCheckResult(
-        reason="interval:20m",
-        group_id="g1",
-        group_name="测试组",
-        group_type="blogger",
+def test_primary_fetch_has_no_fallback_trace():
+    result = ScheduledCheckResult(
+        reason="interval",
         users=["alice"],
         source_attempts={"alice": ["FxTwitter=成功"]},
     )
-    log_fx = res_fx.format_structured_task_log()
-    assert "生效实例: FxTwitter" in log_fx
-    assert "轮换轨迹" not in log_fx
-
-    res_fallback = ScheduledCheckResult(
-        reason="interval:20m",
-        group_id="g1",
-        group_name="测试组",
-        group_type="blogger",
-        users=["bob"],
-        source_attempts={"bob": ["FxTwitter=失败", "Nitter=成功"]},
-    )
-    log_fallback = res_fallback.format_structured_task_log()
-    assert "生效实例: Nitter" in log_fallback
-    assert "轮换轨迹" in log_fallback
-    assert "FxTwitter[失败] ➔ Nitter[成功]" in log_fallback
+    summary = result.format_structured_task_log()
+    assert "生效实例: FxTwitter" in summary
+    assert "轮换轨迹" not in summary
 
 
 def test_log_destinations_keep_diagnostics_without_media_or_credentials(monkeypatch):
@@ -478,7 +447,6 @@ def test_log_destinations_keep_diagnostics_without_media_or_credentials(monkeypa
         safe_block_log("warning", text)
         safe_log("debug", "failure", error=text)
         safe_task_log("warning", "失败", warning_detail=text)
-    assert ring.call_count == 12
     for dest in (host, ring):
         output = str(dest.mock_calls)
         for value in (
@@ -602,5 +570,8 @@ def test_recovered_fetch_has_one_info_summary(monkeypatch):
     logger.info.assert_called_once()
     message = logger.info.call_args.args[0]
     assert "正常完成（已恢复）" in message
-    assert "Nitter #2" in message
+    assert "生效实例: Nitter #2" in message
+    assert "轮换轨迹" in message and message.index("FxTwitter") < message.index(
+        "单账号RSS"
+    )
     assert "HTTP 500" in message

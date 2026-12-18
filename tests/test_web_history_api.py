@@ -21,7 +21,7 @@ from quart import Quart
 from plugin_api.api_history import WebAPIHistoryMixin
 from shared.utils import TweetItem, TweetMedia
 from storage import SQLiteStorage, StorageAdapter
-from storage.records import PushHistoryRecord
+from storage.records import PushHistoryRecord, history_author
 
 GROUP = "default"
 USER = "nasa"
@@ -201,13 +201,23 @@ async def test_history_author_search_keeps_sources_and_pages(tmp_path):
             assert item["username"] == source
             assert item["author_username"] == "Sky_Lab"
             assert item["target_count"] == 2
+        db.conn.execute(
+            "UPDATE push_history SET original_link = 'https://x.com/i/web/status/123' WHERE username='list:123'"
+        )
+        assert db.count_push_history(GROUP, "@web") == 0
+        assert db.count_push_history(GROUP, "123") == 1
     finally:
         db.close()
 
 
-def test_history_anonymous_link_falls_back_to_subscription():
+def test_web_is_a_valid_named_author():
+    assert history_author("https://x.com/web/status/123") == "web"
+
+
+@pytest.mark.parametrize("path", ["i/status", "i/web/status", "nitter/I/Web/STATUS"])
+def test_history_anonymous_link_falls_back_to_subscription(path):
     record = _history_record(record_id=1, target="a", pushed_at=1, status="success")
-    record.original_link = record.tweet.link = "https://x.com/i/status/123"
+    record.original_link = record.tweet.link = f"https://x.com/{path}/123"
     record.username = "list:123"
     (item,) = WebAPIHistoryMixin._group_history_records([record], {}, {})
     assert item["author_username"] == ""

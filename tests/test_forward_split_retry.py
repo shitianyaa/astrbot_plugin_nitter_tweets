@@ -10,7 +10,12 @@ import pytest
 from shared.delivery_trace import trace_delivery_task, take_delivery_trace
 
 from delivery.onebot import OneBotDeliveryAdapter
-from delivery.outcomes import MergedSendOutcome, SendAttempt, SendOutcome
+from delivery.outcomes import (
+    MergedSendOutcome,
+    SendAttempt,
+    SendOutcome,
+    delivery_history_status,
+)
 from delivery.sender import TweetSender
 from rendering.tweets import TweetMessageRenderer
 from shared.push_control import (
@@ -443,52 +448,6 @@ async def test_umo_media_only_skips_no_video_retry():
 
 
 @pytest.mark.asyncio
-async def test_umo_media_only_retcode_splits_original_video_payload():
-    sender = TweetSender.__new__(TweetSender)
-    sender.FORWARD_SPLIT_MIN_TWEETS = 1
-    sender.renderer = MagicMock()
-    sender.renderer.build_nodes_for_uin = MagicMock(return_value="nodes")
-    tweets = _tweets(2)
-    for tweet in tweets:
-        tweet.media = [MagicMock(path="video.mp4", is_video=True)]
-    sender._send_context_message = AsyncMock(
-        return_value=SendAttempt(
-            success=False,
-            retryable=True,
-            error="retcode=1200 res_id failed",
-        )
-    )
-    nested_payloads = []
-
-    async def send_part(context, umo, username, instance, part, **kwargs):
-        del context, umo, username, instance
-        nested_payloads.append((part, kwargs))
-        return SendOutcome(success=True)
-
-    sender._send_forward_chunk_to_umo = send_part
-    sender._send_direct_to_umo = AsyncMock()
-
-    outcome = await TweetSender._send_forward_chunk_to_umo(
-        sender,
-        MagicMock(),
-        "aiocqhttp:GroupMessage:1",
-        "u",
-        "https://nitter.example",
-        tweets,
-        media_only=True,
-    )
-
-    assert outcome.success is True
-    assert outcome.delivery_status == "success"
-    assert not outcome.delivery_error
-    assert [len(part) for part, _kwargs in nested_payloads] == [1, 1]
-    assert all(part[0].media[0].path == "video.mp4" for part, _ in nested_payloads)
-    assert all(kwargs["media_only"] is True for _part, kwargs in nested_payloads)
-    assert sender._send_context_message.await_count == 1
-    sender._send_direct_to_umo.assert_not_awaited()
-
-
-@pytest.mark.asyncio
 async def test_merged_media_only_plain_fallback_does_not_complete_delivery():
     sender = TweetSender.__new__(TweetSender)
     sender.renderer = MagicMock()
@@ -780,55 +739,82 @@ async def test_merged_replay_stops_when_recursive_chunk_is_uncertain(snowluma):
 
 
 @pytest.mark.asyncio
-async def test_chunked_forward_keeps_accepted_uncertain_status_complete():
-    sender = TweetSender.__new__(TweetSender)
+@pytest.mark.parametrize("merged", [False, True])
+@pytest.mark.parametrize(
+    "first, last, expected",
+    [
+        ("partial_failed", "success", "partial_failed"),
+        ("uncertain", "success", "uncertain"),
+        ("uncertain", "partial_failed", "uncertain"),
+        ("uncertain", "failed", "uncertain"),
+    ],
+)
+async def test_chunk_status_survives_later_receipts(merged, first, last, expected):
+    sender = TweetSender({})
     sender.FORWARD_TWEET_CHUNK_SIZE = 1
-    sender._send_forward_chunk_to_umo = AsyncMock(
+    kind = MergedSendOutcome if merged else SendOutcome
+    send = AsyncMock(
         side_effect=[
-            SendOutcome(success=True, error="timeout", warning="uncertain"),
-            SendOutcome(success=True),
+            kind(
+                True,
+                "split_forward",
+                delivery_status=first,
+                delivery_error="first error",
+            ),
+            kind(
+                last != "failed",
+                "split_forward",
+                delivery_status=last,
+                warning="later warning",
+            ),
         ]
     )
-
-    outcome = await sender._send_forward_chunks_to_umo(
-        object(),
-        "aiocqhttp:GroupMessage:1",
-        "user",
-        "instance",
-        _tweets(2),
-    )
-
-    assert outcome.success is True
-    assert outcome.delivery_status == "success"
-    assert outcome.delivered_status_ids == ("1000", "1001")
+    target = "aiocqhttp:GroupMessage:1"
+    if merged:
+        sender._send_merged_forward_chunk_to_umo = send
+        result = await sender._send_merged_forward_chunks_to_umo(
+            None, target, [("u", "", _tweets(2))]
+        )
+    else:
+        sender._send_forward_chunk_to_umo = send
+        result = await sender._send_forward_chunks_to_umo(
+            None, target, "u", "", _tweets(2)
+        )
+    assert result.delivery_status == expected
+    assert result.delivery_error == "first error"
+    assert result.warning == "later warning"
 
 
 @pytest.mark.asyncio
-async def test_chunked_forward_propagates_partial_status_without_generic_error():
-    sender = TweetSender.__new__(TweetSender)
-    sender.FORWARD_TWEET_CHUNK_SIZE = 1
-    sender._send_forward_chunk_to_umo = AsyncMock(
+@pytest.mark.parametrize("merged", [False, True])
+async def test_split_retains_both_child_warnings(merged):
+    sender = TweetSender({})
+    sender._send_context_message = AsyncMock(
         side_effect=[
-            SendOutcome(
-                success=True,
-                delivery_status="partial_failed",
-                delivery_error="media failed",
+            SendAttempt(
+                False,
+                retryable=True,
+                forward_rejected=True,
+                error="retcode=1200 res_id failed",
             ),
-            SendOutcome(success=True),
+            SendAttempt(
+                False, uncertain=True, warning=TweetSender.UNCERTAIN_DELIVERY_WARNING
+            ),
+            SendAttempt(False, uncertain=True, warning="second warning"),
         ]
     )
-
-    outcome = await sender._send_forward_chunks_to_umo(
-        object(),
-        "aiocqhttp:GroupMessage:1",
-        "user",
-        "instance",
-        _tweets(2),
-    )
-
-    assert outcome.success is True
-    assert outcome.delivery_status == "partial_failed"
-    assert outcome.delivery_error == "media failed"
+    target = "aiocqhttp:GroupMessage:1"
+    if merged:
+        result = await sender._send_merged_forward_chunk_to_umo(
+            None, target, [("u", "", _tweets(2))], ""
+        )
+    else:
+        result = await sender._send_forward_chunk_to_umo(
+            None, target, "u", "", _tweets(2)
+        )
+    assert result.delivery_status == "uncertain"
+    assert TweetSender.UNCERTAIN_DELIVERY_WARNING in result.warning
+    assert "second warning" in result.warning
 
 
 @pytest.mark.asyncio
@@ -915,31 +901,6 @@ async def test_send_forward_chunk_to_umo_reject_omits_plain_fallback_and_marks_s
     assert outcome.delivery_status == "partial_failed"
     assert outcome.delivered_status_ids == ("1000", "1001")
     sender.renderer.format_plain.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_manual_forward_reject_skips_direct_fallback(monkeypatch):
-    """When forward is rejected with retcode 1200 and fallback is disabled, skip direct fallback."""
-    sender = _event_sender(monkeypatch)
-    sender.forward_reject_plain_fallback_enabled = False
-
-    event = MagicMock()
-    event.chain_result = MagicMock(side_effect=lambda x: x)
-    event.send = AsyncMock(side_effect=_FakeActionFailed(1200))
-    sender._send_onebot_forward = AsyncMock(side_effect=_FakeActionFailed(1200))
-
-    adapter = MagicMock()
-    adapter.send_event = AsyncMock(return_value=True)
-    sender._delivery_adapter_for_event = MagicMock(return_value=adapter)
-
-    tweets = _tweets(1)
-    ok = await sender._send_event_forward_chunk(
-        event, "u", "https://nitter.example", tweets
-    )
-
-    assert ok is False
-    assert sender.last_send_rejected is True
-    adapter.send_event.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -1141,61 +1102,26 @@ async def test_manual_rejection_with_fallback_enabled_sends_plain():
 
 
 @pytest.mark.asyncio
-async def test_event_forward_reject_1200_skips_onebot_raw_forward_and_logs_clean(
-    monkeypatch,
-):
-    """When event.send encounters retcode 1200 reject, skip OneBot raw forward repeated call and log clean warning."""
-    import logging
-
-    # astrbot logger 挂的是 Loguru 拦截 handler 且 propagate=False，caplog 收不到记录，
-    # 需要直接向该 logger 挂捕获 handler。
-    class _CaptureHandler(logging.Handler):
-        def __init__(self):
-            super().__init__()
-            self.records: list[logging.LogRecord] = []
-
-        def emit(self, record):
-            self.records.append(record)
-
-    handler = _CaptureHandler()
-    astr_logger = logging.getLogger("astrbot")
-    astr_logger.addHandler(handler)
-    try:
-        sender = _event_sender(monkeypatch)
-        sender.forward_reject_plain_fallback_enabled = False
-
-        event = MagicMock()
-        event.chain_result = MagicMock(side_effect=lambda x: x)
-        raw_res_id_msg = "发送转发消息（res_id：0123456789abcdef0123456789abcdef 失败"
-        event.send = AsyncMock(side_effect=_FakeActionFailed(1200, raw_res_id_msg))
-        sender._send_onebot_forward = AsyncMock(return_value=True)
-
-        adapter = MagicMock()
-        adapter.send_event = AsyncMock(return_value=True)
-        sender._delivery_adapter_for_event = MagicMock(return_value=adapter)
-
-        ok = await sender._send_event_forward_chunk(
-            event, "u", "https://nitter.example", _tweets(1)
-        )
-    finally:
-        astr_logger.removeHandler(handler)
-
-    assert ok is False
-    assert sender.last_send_rejected is True
-    sender._send_onebot_forward.assert_not_called()
-    adapter.send_event.assert_not_called()
-
-    warning_records = [
-        r
-        for r in handler.records
-        if r.levelno == logging.WARNING and "NitterTweets" in r.getMessage()
-    ]
-    assert any("发送合并转发节点被平台拒收" in r.getMessage() for r in warning_records)
-    # Ensure long res_id hash was not dumped in warning log
-    assert all(
-        "0123456789abcdef0123456789abcdef" not in r.getMessage()
-        for r in warning_records
+async def test_rejection_prevents_raw_and_direct_resend_and_hides_id(monkeypatch):
+    sender = _event_sender(monkeypatch)
+    sender.forward_reject_plain_fallback_enabled = False
+    sender._is_uncertain_delivery_error.return_value = True
+    sender._send_onebot_forward = AsyncMock()
+    sender._delivery_adapter_for_event = MagicMock()
+    warning = MagicMock()
+    monkeypatch.setattr("shared.observability.logger.warning", warning)
+    res_id = "0123456789abcdef" * 2
+    event = MagicMock()
+    event.send = AsyncMock(
+        side_effect=_FakeActionFailed(1200, f"发送转发消息（res_id：{res_id} 失败")
     )
+
+    assert not await sender._send_event_forward_chunk(event, "u", "", _tweets(1))
+    assert sender.last_send_rejected
+    sender._send_onebot_forward.assert_not_called()
+    sender._delivery_adapter_for_event.return_value.send_event.assert_not_called()
+    assert "被平台拒收" in str(warning.call_args_list)
+    assert res_id not in str(warning.call_args_list)
 
 
 @pytest.mark.asyncio
@@ -1275,30 +1201,6 @@ def _tweets_with_video(n: int) -> list[TweetItem]:
 
 
 @pytest.mark.asyncio
-async def test_event_forward_rejection_takes_priority_over_uncertain(monkeypatch):
-    sender = _event_sender(monkeypatch)
-    sender.forward_reject_plain_fallback_enabled = False
-    sender._is_uncertain_delivery_error = MagicMock(return_value=True)
-
-    event = MagicMock()
-    event.chain_result = MagicMock(side_effect=lambda x: x)
-    event.send = AsyncMock(side_effect=_FakeActionFailed(1200))
-    sender._send_onebot_forward = AsyncMock(return_value=True)
-    adapter = MagicMock()
-    adapter.send_event = AsyncMock(return_value=True)
-    sender._delivery_adapter_for_event = MagicMock(return_value=adapter)
-
-    ok = await sender._send_event_forward_chunk(
-        event, "u", "https://nitter.example", _tweets(1)
-    )
-
-    assert ok is False
-    assert sender.last_send_rejected is True
-    sender._send_onebot_forward.assert_not_called()
-    adapter.send_event.assert_not_called()
-
-
-@pytest.mark.asyncio
 async def test_event_forward_preserves_rejection_when_no_video_retry_fails(monkeypatch):
     sender = _event_sender(monkeypatch)
     sender.forward_reject_plain_fallback_enabled = False
@@ -1329,224 +1231,76 @@ async def test_event_forward_preserves_rejection_when_no_video_retry_fails(monke
 
 
 @pytest.mark.asyncio
-async def test_umo_forward_preserves_rejection_when_no_video_retry_fails():
-    sender = TweetSender.__new__(TweetSender)
-    sender.FORWARD_SPLIT_MIN_TWEETS = 1
-    sender.renderer = MagicMock()
-    sender.renderer.build_nodes_for_uin = MagicMock(return_value="nodes")
-    sender.renderer.format_plain = MagicMock(return_value="plain")
-    tweets = _tweets_with_video(2)
-    rejected = SendAttempt(
-        success=False,
-        retryable=True,
-        rejected=True,
-        forward_rejected=True,
-        error="retcode=100 no message receipt",
-    )
+@pytest.mark.parametrize("uncertain", [False, True])
+async def test_no_video_acceptance_or_timeout_stops_retry(uncertain):
+    sender = TweetSender({})
     sender._send_context_message = AsyncMock(
         side_effect=[
-            rejected,
-            SendAttempt(success=False, retryable=True, error="temporary failure"),
-        ]
-    )
-    nested: list[list[TweetItem]] = []
-
-    async def send_part(_context, _umo, _username, _instance, part, **_kwargs):
-        nested.append(list(part))
-        return SendOutcome(success=True)
-
-    sender._send_forward_chunk_to_umo = send_part  # type: ignore[method-assign]
-    sender._send_direct_to_umo = AsyncMock()
-
-    outcome = await TweetSender._send_forward_chunk_to_umo(
-        sender,
-        MagicMock(),
-        "aiocqhttp:GroupMessage:1",
-        "u",
-        "https://nitter.example",
-        tweets,
-    )
-
-    assert outcome.success is True
-    assert [len(part) for part in nested] == [1, 1]
-    assert sender._send_context_message.await_count == 2
-    sender._send_direct_to_umo.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_umo_forward_rejection_then_no_video_success_does_not_split():
-    sender = TweetSender.__new__(TweetSender)
-    sender.FORWARD_SPLIT_MIN_TWEETS = 1
-    sender.renderer = MagicMock()
-    sender.renderer.build_nodes_for_uin = MagicMock(return_value="nodes")
-    tweets = _tweets_with_video(2)
-    rejected = SendAttempt(
-        success=False,
-        retryable=True,
-        rejected=True,
-        forward_rejected=True,
-        error="retcode=100 no message receipt",
-    )
-    sender._send_context_message = AsyncMock(
-        side_effect=[rejected, SendAttempt(success=True)]
-    )
-    sender._split_tweets_for_forward_retry = MagicMock(
-        side_effect=AssertionError("must not split after success")
-    )
-    sender._send_direct_to_umo = AsyncMock()
-
-    outcome = await TweetSender._send_forward_chunk_to_umo(
-        sender,
-        MagicMock(),
-        "aiocqhttp:GroupMessage:1",
-        "u",
-        "https://nitter.example",
-        tweets,
-    )
-
-    assert outcome.success is True
-    sender._split_tweets_for_forward_retry.assert_not_called()
-    sender._send_direct_to_umo.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_umo_forward_rejection_then_no_video_uncertain_stops_retry():
-    sender = TweetSender.__new__(TweetSender)
-    sender.FORWARD_SPLIT_MIN_TWEETS = 1
-    sender.renderer = MagicMock()
-    sender.renderer.build_nodes_for_uin = MagicMock(return_value="nodes")
-    tweets = _tweets_with_video(2)
-    rejected = SendAttempt(
-        success=False,
-        retryable=True,
-        rejected=True,
-        forward_rejected=True,
-        error="retcode=100 no message receipt",
-    )
-    sender._send_context_message = AsyncMock(
-        side_effect=[
-            rejected,
+            SendAttempt(False, retryable=True, forward_rejected=True),
             SendAttempt(
-                success=False,
-                retryable=False,
-                uncertain=True,
-                error="timed out",
-                warning="uncertain",
+                not uncertain,
+                uncertain=uncertain,
+                warning=TweetSender.UNCERTAIN_DELIVERY_WARNING if uncertain else "",
             ),
         ]
     )
-    sender._split_tweets_for_forward_retry = MagicMock(
-        side_effect=AssertionError("must not split after uncertain")
+    outcome = await sender._send_forward_chunk_to_umo(
+        None, "aiocqhttp:GroupMessage:1", "u", "", _tweets_with_video(2)
     )
-    sender._send_direct_to_umo = AsyncMock()
-
-    outcome = await TweetSender._send_forward_chunk_to_umo(
-        sender,
-        MagicMock(),
-        "aiocqhttp:GroupMessage:1",
-        "u",
-        "https://nitter.example",
-        tweets,
-    )
-
-    assert outcome.success is True
+    assert outcome.success
     assert outcome.delivery_status == "partial_failed"
-    sender._split_tweets_for_forward_retry.assert_not_called()
-    sender._send_direct_to_umo.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_merged_raw_forward_rejection_triggers_split():
-    sender = TweetSender.__new__(TweetSender)
-    sender.FORWARD_SPLIT_MIN_TWEETS = 1
-    sender.renderer = MagicMock()
-    sender.renderer.build_merged_nodes_for_uin = MagicMock(return_value="nodes")
-    sender.renderer.build_merged_onebot_nodes_for_uin = MagicMock(return_value="raw")
-    sender.renderer.format_merged_plain = MagicMock(return_value="plain")
-    tweets = _tweets_with_video(2)
-    sender._count_attached_videos = MagicMock(return_value=2)
-    sender._merged_forward_has_video = MagicMock(return_value=True)
-    sender._onebot_call_action_for_umo = MagicMock(return_value=AsyncMock())
-    rejected = SendAttempt(
-        success=False,
-        retryable=True,
-        rejected=True,
-        forward_rejected=True,
-        error="retcode=100 no message receipt",
+    assert delivery_history_status(outcome) == (
+        "uncertain" if uncertain else "partial_failed"
     )
-    sender._send_onebot_umo_forward = AsyncMock(return_value=rejected)
-    sender._send_context_message = AsyncMock()
-    nested: list[int] = []
-
-    async def send_part(_context, _umo, part_batches, *_args, **_kwargs):
-        nested.append(sum(len(batch[2]) for batch in part_batches))
-        return MergedSendOutcome(success=True, mode="split_forward")
-
-    sender._send_merged_forward_chunk_to_umo = send_part  # type: ignore[method-assign]
-
-    outcome = await TweetSender._send_merged_forward_chunk_to_umo(
-        sender,
-        MagicMock(),
-        "aiocqhttp:GroupMessage:1",
-        [("u", "https://nitter.example", tweets)],
-        "",
-        media_only=True,
-    )
-
-    assert outcome.success is True
-    assert outcome.delivery_status == "success"
-    assert not outcome.delivery_error
-    assert nested == [1, 1]
-    assert sender._send_onebot_umo_forward.await_count == 1
-    sender._send_context_message.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_merged_forward_preserves_rejection_when_no_video_retry_fails():
-    sender = TweetSender.__new__(TweetSender)
-    sender.FORWARD_SPLIT_MIN_TWEETS = 1
-    sender.renderer = MagicMock()
-    sender.renderer.build_merged_nodes_for_uin = MagicMock(return_value="nodes")
-    sender.renderer.build_merged_onebot_nodes_for_uin = MagicMock(return_value="raw")
-    sender.renderer.format_merged_plain = MagicMock(return_value="plain")
-    tweets = _tweets_with_video(2)
-    sender._count_attached_videos = MagicMock(return_value=2)
-    sender._merged_forward_has_video = MagicMock(return_value=True)
-    sender._onebot_call_action_for_umo = MagicMock(return_value=None)
-    rejected = SendAttempt(
-        success=False,
-        retryable=True,
-        rejected=True,
-        forward_rejected=True,
-        error="retcode=100 no message receipt",
-    )
-    sender._send_onebot_umo_forward = AsyncMock(
-        return_value=SendAttempt(
-            success=False, retryable=True, error="raw no-video failed"
-        )
-    )
-    sender._send_context_message = AsyncMock(
-        side_effect=[
-            rejected,
-            SendAttempt(success=False, retryable=True, error="context no-video failed"),
-        ]
-    )
-    nested: list[int] = []
-
-    async def send_part(_context, _umo, part_batches, *_args, **_kwargs):
-        nested.append(sum(len(batch[2]) for batch in part_batches))
-        return MergedSendOutcome(success=True, mode="split_forward")
-
-    sender._send_merged_forward_chunk_to_umo = send_part  # type: ignore[method-assign]
-
-    outcome = await TweetSender._send_merged_forward_chunk_to_umo(
-        sender,
-        MagicMock(),
-        "aiocqhttp:GroupMessage:1",
-        [("u", "https://nitter.example", tweets)],
-        "",
-    )
-
-    assert outcome.success is True
-    assert nested == [1, 1]
     assert sender._send_context_message.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("merged", [False, True])
+@pytest.mark.parametrize("media_only", [False, True])
+async def test_video_rejection_splits_original_tweets(merged, media_only):
+    """仅媒体直接拆分，普通推送去视频失败后仍须拆分原始内容。"""
+    sender = TweetSender({"send_video_attachments": True})
+    tweets = _tweets_with_video(2)
+    rejected = SendAttempt(
+        False,
+        retryable=True,
+        rejected=True,
+        forward_rejected=True,
+        error="retcode=100 no message receipt",
+    )
+    failed = SendAttempt(False, retryable=True, error="temporary failure")
+    attempts = [rejected] if media_only else [rejected, failed]
+    send = AsyncMock(side_effect=[*attempts, SendAttempt(True), SendAttempt(True)])
+    sender._send_context_message = send
+    sender.renderer = MagicMock()
+    target = "aiocqhttp:GroupMessage:1"
+    if merged:
+        sender._onebot_call_action_for_umo = MagicMock(
+            return_value=AsyncMock() if media_only else None
+        )
+        sender._send_onebot_umo_forward = (
+            send if media_only else AsyncMock(return_value=failed)
+        )
+        result = await sender._send_merged_forward_chunk_to_umo(
+            None, target, [("u", "", tweets)], "", media_only=media_only
+        )
+        build = (
+            sender.renderer.build_merged_onebot_nodes_for_uin
+            if media_only
+            else sender.renderer.build_merged_nodes_for_uin
+        )
+        parts = [call.args[1][0][2] for call in build.call_args_list[-2:]]
+    else:
+        result = await sender._send_forward_chunk_to_umo(
+            None, target, "u", "", tweets, media_only=media_only
+        )
+        build = sender.renderer.build_nodes_for_uin
+        parts = [call.args[3] for call in build.call_args_list[-2:]]
+    assert result.success and result.delivery_status == "success"
+    assert not result.delivery_error
+    assert parts == [[tweets[0]], [tweets[1]]]
+    assert all(
+        call.kwargs["media_only"] == media_only for call in build.call_args_list[-2:]
+    )
+    assert all(part[0].media[0].path == Path("v.mp4") for part in parts)

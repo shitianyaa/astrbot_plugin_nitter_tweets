@@ -23,12 +23,15 @@ _AUTHOR_PATH = re.compile(
 
 
 def history_author(link: str | None) -> str | None:
-    """Extract only the status author, excluding anonymous /i/status links."""
+    """Extract only the status author, excluding anonymous /i/status and /i/web/status links."""
     if not isinstance(link, str):
         return None
     try:
         # RSS links can include a reverse proxy prefix. Ignore query and fragment.
-        match = _AUTHOR_PATH.search(urlsplit(link).path)
+        path = urlsplit(link).path
+        if "/i/web/status/" in path.lower():
+            return None
+        match = _AUTHOR_PATH.search(path)
     except ValueError:
         return None
     if match and match[1].lower() != "i":
