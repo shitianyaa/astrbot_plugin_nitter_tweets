@@ -63,7 +63,7 @@ def _make_editor(config: _FakeConfig) -> WebUIGroupEditor:
 
 
 def _group_raw(config: _FakeConfig) -> dict:
-    # update_group 经 config_set 写入配置分组层（schedule.tweet_groups），
+    # update_group 经 config_set 写入配置分组层（push.tweet_groups），
     # 用 config_get 读取与生产一致的解析顺序
     groups = config_get(config, "tweet_groups")
     return groups[0]
@@ -77,7 +77,14 @@ def test_sensitive_filter_create_update_and_partial_save(group_type):
     created = editor.create_group({"name": "sensitive", "group_type": group_type})
     assert created["success"] is True
     gid = created["group_id"]
-    assert _group_raw(config)["filter_sensitive_enabled"] is False
+    raw = _group_raw(config)
+    assert raw["check_interval_minutes"] == 30
+    assert (
+        not raw["enabled"]
+        and not raw["translate_enabled"]
+        and not raw["notify_no_updates"]
+    )
+    assert raw["filter_sensitive_enabled"] is False
     for payload, expected in (
         ({"filter_sensitive_enabled": True}, is_blogger),
         ({"name": "renamed"}, is_blogger),
@@ -556,7 +563,8 @@ async def test_group_write_reports_busy_without_mutation_and_can_retry(
 async def test_update_group_preserves_and_parses_boolean_flags():
     api, config, _ = _make_group_api()
     flags = {
-        "interval_check_enabled": "disabled",
+        "notify_no_updates": "disabled",
+        "translate_enabled": "关",
         "filter_reposts_enabled": "关",
         "filter_sensitive_enabled": "disabled",
         "filter_plain_text_enabled": "disable",
@@ -598,7 +606,7 @@ def test_webui_update_finds_explicit_legacy_global_group_id():
                 "watch_users": ["nasa"],
                 "watch_queries": [],
                 "push_targets": [],
-                "interval_check_enabled": True,
+                "check_interval_minutes": 30,
                 "daily_check_times": [],
             }
         ]
@@ -783,3 +791,20 @@ def test_dashboard_query_editor_preserves_explicit_phrase_type():
     stored = editor._normalized_watch_queries([{"query": "#literal", "type": "phrase"}])
 
     assert stored == ["nitter-query:phrase:#literal"]
+
+
+@pytest.mark.asyncio
+async def test_group_interval_validation_and_partial_save():
+    api, config, _ = _make_group_api()
+    for minutes in (1, 1440, 0):
+        result = await api.update_group(
+            {"group_id": "g", "check_interval_minutes": minutes}
+        )
+        assert result["group"]["check_interval_minutes"] == minutes
+    for minutes in (-1, 1441, True, 1.5, "", None):
+        result = await api.update_group(
+            {"group_id": "g", "check_interval_minutes": minutes}
+        )
+        assert not result["success"]
+    await api.update_group({"group_id": "g", "enabled": False})
+    assert _group_raw(config)["check_interval_minutes"] == 0

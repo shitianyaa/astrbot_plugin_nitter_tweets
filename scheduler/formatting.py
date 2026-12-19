@@ -29,7 +29,7 @@ def format_merge_threshold(threshold: int) -> str:
 
 def format_group_schedule(group: Any) -> str:
     parts = []
-    if group.interval_check_enabled:
+    if group.check_interval_minutes > 0:
         parts.append(f"间隔 {group.check_interval_minutes} 分钟")
     if group.daily_check_enabled:
         if group.daily_check_times:

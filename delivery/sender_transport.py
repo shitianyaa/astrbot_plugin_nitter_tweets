@@ -20,6 +20,7 @@ import asyncio
 from dataclasses import dataclass
 
 try:
+    from ..shared.delivery_trace import record_recovery
     from ..shared.observability import safe_log
     from .media_transport import (
         PATH_ONLY_LADDER,
@@ -46,6 +47,7 @@ except ImportError:  # pragma: no cover - flat import fallback
         size_bucket,
     )
     from delivery.outcomes import SendAttempt
+    from shared.delivery_trace import record_recovery
     from shared.observability import safe_log
 
 
@@ -71,6 +73,16 @@ async def _build_media_segment(media, encoding: str) -> dict | None:
     except (OSError, ValueError):
         return None
     return onebot_segment(media, encoding, payload)
+
+
+def transport_status(attempt) -> str:
+    if attempt is True or getattr(attempt, "success", False):
+        return "sent"
+    if getattr(attempt, "rejected", False):
+        return "rejected"
+    if getattr(attempt, "uncertain", False):
+        return "uncertain"
+    return "retryable" if getattr(attempt, "retryable", False) else "failed"
 
 
 def _log_transport(
@@ -117,12 +129,16 @@ class AdapterTransportMixin:
         kind = media_kind(media)
         platform_id = str(getattr(self.profile, "platform_id", "") or "")
         memo = getattr(self.sender, "transport_memo", None)
-        if memo is not None:
-            ladder = apply_memo(tuple(ladder), memo.preferred(platform_id, kind))
-
         bucket = size_bucket(media_size_bytes(media))
+        if memo is not None:
+            preferred = memo.preferred(platform_id, kind)
+            if preferred in ladder and preferred != ladder[0]:
+                _log_transport(kind, preferred, bucket, "preferred", label)
+            ladder = apply_memo(tuple(ladder), preferred)
+
         last_attempt: SendAttempt | None = None
 
+        attempted = []
         for encoding in ladder:
             if encoding == MediaEncoding.SKIP:
                 _log_transport(kind, encoding, bucket, "skipped", label)
@@ -138,10 +154,12 @@ class AdapterTransportMixin:
                 media, encoding, component_send, segment_send
             )
             if attempt is None:
-                # 该编码无法表达（缺路径/缺 URL/读取失败），换下一档。
+                _log_transport(kind, encoding, bucket, "unavailable", label)
                 continue
 
+            attempted.append(encoding)
             if attempt.success:
+                record_recovery(attempted)
                 if memo is not None:
                     memo.record_success(platform_id, kind, encoding)
                 _log_transport(kind, encoding, bucket, "sent", label)
@@ -152,7 +170,7 @@ class AdapterTransportMixin:
 
             if attempt.uncertain or attempt.rejected or not attempt.retryable:
                 # 可能已送达，或对端明确拒绝：换编码重发只会重复投递。
-                status = "uncertain" if attempt.uncertain else "rejected"
+                status = transport_status(attempt)
                 _log_transport(kind, encoding, bucket, status, label)
                 return TransportOutcome(attempt, encoding)
 
@@ -208,6 +226,10 @@ class SenderTransportMixin:
             return ()
 
         allow_base64 = policy.forward_allows_base64(tweets)
+        if not allow_base64:
+            _log_transport(
+                "forward", "base64", "payload", "unavailable", "merged forward"
+            )
         steps: list[str] = []
         for media in medias:
             ladder = adapter.media_transport_ladder(
@@ -246,14 +268,17 @@ class SenderTransportMixin:
 
         return builder
 
-    @staticmethod
-    async def _collect_base64_payloads(tweets) -> dict[str, str]:
+    async def _collect_base64_payloads(self, tweets) -> dict[str, str]:
         """一次线程内读完整份 payload 的媒体，避免逐个 media 反复切线程。"""
         paths = []
         for tweet in tweets or ():
             for media in getattr(tweet, "media", ()) or ():
                 path = getattr(media, "path", None)
-                if path and str(path) not in paths:
+                if (
+                    path
+                    and str(path) not in paths
+                    and self.transport_policy.base64_allowed(media)
+                ):
                     paths.append(str(path))
         if not paths:
             return {}
@@ -276,31 +301,46 @@ class SenderTransportMixin:
         *,
         rebuild_and_send,
         last_error=None,
+        last_attempt=None,
     ):
         """在拆分等有损降级之前，用其他编码重建整份节点数组重试。
 
-        payload 被显式拒绝（retcode 1200 / res_id）是体积问题，换 base64 只会更大，
-        那种情况直接让位给既有的拆分机制；但 NapCat 因本地文件读不到而回的 1200
-        （ENOENT copyfile）不属于此类，由 `_is_forward_payload_rejected_error`
-        放行走这里的无损重试。
+        payload 被显式拒绝（retcode 1200 / res_id / SnowLuma 回执缺失）是体积或
+        风控问题，换 base64 只会重发同一份内容，那种情况直接让位给既有的拆分
+        机制；但 NapCat 因本地文件读不到而回的 1200（ENOENT copyfile）不属于
+        此类，由 `_is_forward_payload_rejected_error` 放行走这里的无损重试。
 
         ``adapter_factory`` 是惰性的：没有配置传输策略时（例如绕过 ``__init__``
         构造的 sender）根本不去解析适配器，行为与改动前完全一致。
         """
         if getattr(self, "transport_policy", None) is None:
             return None
-        if last_error is not None and self._is_forward_payload_rejected_error(
-            last_error
+        if last_attempt is not None and (
+            getattr(last_attempt, "rejected", False)
+            or self._attempt_forward_rejected(last_attempt)
         ):
             return None
+        if last_error is not None and self._is_rejected_send_error(last_error):
+            return None
 
-        for encoding in self._forward_transport_ladder(adapter_factory(), tweets):
+        attempted = [MediaEncoding.PATH]
+        ladder = self._forward_transport_ladder(adapter_factory(), tweets)
+        if ladder:
+            _log_transport("forward", "path", "payload", "retryable", "merged forward")
+        for encoding in ladder:
             builder = await self._forward_segment_builder(tweets, encoding)
             if builder is None:
+                _log_transport(
+                    "forward", encoding, "payload", "unavailable", "merged forward"
+                )
                 continue
+            attempted.append(encoding)
             result = await rebuild_and_send(builder, encoding)
             if result is not None:
-                _log_transport("forward", encoding, "payload", "sent", "merged forward")
+                status = transport_status(result)
+                if status == "sent":
+                    record_recovery(attempted)
+                _log_transport("forward", encoding, "payload", status, "merged forward")
                 return result
             _log_transport(
                 "forward", encoding, "payload", "retryable", "merged forward"

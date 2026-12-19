@@ -106,19 +106,6 @@ class SchedulerStatusMixin:
             "Nitter 定时检查状态",
             f"调度器: {'运行中' if self.is_running else '未运行'}",
             f"抓取策略: {backend_desc}",
-            f"总开关: {'已启用' if self.schedule_enabled else '已关闭'}",
-            (
-                "全局检查间隔: "
-                f"{config_get(self.config, 'check_interval_minutes', 30)} 分钟"
-            ),
-            (
-                "启动立即检查: "
-                f"{'已启用' if config_get(self.config, 'check_on_startup', False) else '已关闭'}"
-            ),
-            (
-                "无更新提示: "
-                f"{'已启用' if config_get(self.config, 'notify_no_updates', False) else '已关闭'}"
-            ),
             f"分组数量: {len(groups)} 个（启用 {len(enabled_groups)} 个）",
             f"QQ 合并阈值: {self._format_merge_threshold(self._merge_tweet_threshold())}",
             (
@@ -270,7 +257,9 @@ class SchedulerStatusMixin:
             f"类型 {type_label}，"
             f"订阅 {format_subscription_count(account_count, group.group_type)}，"
             f"目标 {len(group.targets)}，"
-            f"{self._format_group_schedule(group)}"
+            f"{self._format_group_schedule(group)}，"
+            f"翻译{'开' if group.translate_enabled else '关'}，"
+            f"无更新提示{'开' if group.notify_no_updates else '关'}"
         )
         if group.aliases:
             lines.append("  别名: " + self._format_limited_values(group.aliases))

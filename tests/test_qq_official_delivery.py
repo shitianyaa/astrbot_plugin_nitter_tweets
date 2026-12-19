@@ -117,11 +117,10 @@ def test_qq_official_markdown_layout_respects_link_and_translation_policy():
         link_style="qq_official_md",
     )
 
-    assert rendered.startswith(
-        "**@nasa**  \n2026-08-10 12:00:00 · [查看原帖](https://x.com/nasa/status/1)\n\n"
-    )
+    assert rendered.startswith("**@nasa** · 2026-08-10 12:00 · 译文\n\n")
+    assert rendered.endswith("\n\n[查看原帖](https://x.com/nasa/status/1)")
     assert "译文 [也需要转义]" in rendered
-    assert "> 原文 \\*需要转义\\*" in rendered
+    assert "**原文**\n\n原文 \\*需要转义\\*" in rendered
     assert "\\> quote" in rendered
 
     hidden = TweetMessageRenderer.format_tweet(
@@ -132,7 +131,7 @@ def test_qq_official_markdown_layout_respects_link_and_translation_policy():
         hide_original_when_translated=True,
         link_style="qq_official_md",
     )
-    assert hidden.startswith("**@nasa**  \n2026-08-10 12:00:00\n\n")
+    assert hidden.startswith("**@nasa** · 2026-08-10 12:00 · 译文\n\n")
     assert "查看原帖" not in hidden
     assert "https://x.com" not in hidden
     assert "原文" not in hidden
@@ -278,12 +277,14 @@ async def test_qq_official_umo_markdown_rejection_falls_back_to_plain_text():
     markdown_payload = api.post_group_message.await_args_list[0].kwargs
     plain_payload = api.post_group_message.await_args_list[1].kwargs
     assert markdown_payload["msg_type"] == 2
-    assert markdown_payload["markdown"]["content"].startswith(
-        f"**@nasa**  \n{tweet.published} · [查看本帖]({tweet.x_url})\n\n"
+    assert markdown_payload["markdown"]["content"] == (
+        "**@nasa** · 2026-08-10 12:00\n\nline 1\nline 2\n\n"
+        "**引用 @quoted**\n\n> quoted text\n\n"
+        f"[查看本帖]({tweet.x_url}) · [查看引用]({tweet.quote.url})"
     )
     assert plain_payload["msg_type"] == 0
     assert plain_payload["content"] == (
-        f"@nasa\n{tweet.published}\n\nline 1\nline 2\n\n"
+        "@nasa · 2026-08-10 12:00\n\nline 1\nline 2\n\n"
         f"引用 @quoted\nquoted text\n\n{tweet.x_url}"
     )
     assert "**" not in plain_payload["content"]

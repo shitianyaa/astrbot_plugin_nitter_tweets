@@ -21,16 +21,12 @@ from shared.utils import TweetMedia
 PBS = "https://pbs.twimg.com/media/Gx1b48AJecgip5fZ.jpg"
 
 
-def test_high_uses_orig():
-    assert "name=orig" in prefer_pbs_quality(PBS, "high")
-
-
-def test_medium_uses_large():
-    assert "name=large" in prefer_pbs_quality(PBS, "medium")
-
-
-def test_low_uses_small():
-    assert "name=small" in prefer_pbs_quality(PBS, "low")
+@pytest.mark.parametrize(
+    "quality,name",
+    [("high", "orig"), ("medium", "large"), ("low", "small"), ("garbage", "orig")],
+)
+def test_pbs_quality_name(quality, name):
+    assert f"name={name}" in prefer_pbs_quality(PBS, quality)
 
 
 def test_default_quality_is_high():
@@ -44,18 +40,15 @@ def test_rewrites_existing_name_param():
     )
 
 
-def test_non_pbs_url_unchanged():
-    url = "https://video.twimg.com/amplify_video/x/vid/avc1/720x1280/y.mp4?tag=29"
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://video.twimg.com/amplify_video/x/vid/avc1/720x1280/y.mp4?tag=29",
+        "https://pbs.twimg.com/profile_images/123/x.jpg",
+    ],
+)
+def test_quality_preserves_non_media_urls(url):
     assert prefer_pbs_quality(url, "high") == url
-
-
-def test_profile_images_not_rewritten():
-    url = "https://pbs.twimg.com/profile_images/123/x.jpg"
-    assert prefer_pbs_quality(url, "high") == url
-
-
-def test_unknown_quality_falls_back_to_orig():
-    assert "name=orig" in prefer_pbs_quality(PBS, "garbage")
 
 
 def _tweet(*media: TweetMedia) -> TweetItem:
@@ -77,6 +70,7 @@ ORIG = "https://pbs.twimg.com/media/Fabc123.jpg?name=orig"
         ("high", "name=orig"),
         ("medium", "name=large"),
         ("low", "name=small"),
+        ("ultra", "name=orig"),
     ],
 )
 def test_image_quality_tier_applied(quality, expected):
@@ -85,29 +79,24 @@ def test_image_quality_tier_applied(quality, expected):
     assert expected in tweet.media[0].url
 
 
-def test_unknown_quality_falls_back_to_high():
-    tweet = _tweet(TweetMedia(kind="image", url=ORIG))
-    _apply_image_quality(tweet, "ultra")
-    assert "name=orig" in tweet.media[0].url
-
-
 def test_image_without_name_param_gets_one():
     tweet = _tweet(TweetMedia(kind="image", url="https://pbs.twimg.com/media/Fabc.jpg"))
     _apply_image_quality(tweet, "low")
     assert tweet.media[0].url.endswith("?name=small")
 
 
-def test_video_url_untouched():
-    # 视频档位由 xdown 的多分辨率候选决定，pbs 改写只针对图片。
-    video = "https://video.twimg.com/amplify_video/1/vid/avc1/720x1280/x.mp4?tag=29"
-    tweet = _tweet(TweetMedia(kind="video", url=video))
-    _apply_image_quality(tweet, "low")
-    assert tweet.media[0].url == video
-
-
-def test_non_pbs_image_untouched():
-    url = "https://example.com/pic/media/abc.jpg"
-    tweet = _tweet(TweetMedia(kind="image", url=url))
+@pytest.mark.parametrize(
+    "kind,url",
+    [
+        (
+            "video",
+            "https://video.twimg.com/amplify_video/1/vid/avc1/720x1280/x.mp4?tag=29",
+        ),
+        ("image", "https://example.com/pic/media/abc.jpg"),
+    ],
+)
+def test_image_quality_preserves_unrelated_urls(kind, url):
+    tweet = _tweet(TweetMedia(kind=kind, url=url))
     _apply_image_quality(tweet, "low")
     assert tweet.media[0].url == url
 
@@ -247,36 +236,29 @@ def _select(
     return service._select_video_candidate(TWEET, allowed)
 
 
-def test_high_selects_highest_resolution():
-    selected = _select("high", [_candidate(360), _candidate(720), _candidate(2160)])
+@pytest.mark.parametrize(
+    "quality,resolutions,expected",
+    [
+        ("high", [360, 720, 2160], 2160),
+        ("low", [360, 720, 2160], 360),
+        ("medium", [360, 720, 2160], 720),
+        ("medium", [270, 360, 720, 1080], 360),
+        ("medium", [720, 1080], 720),
+        ("garbage", [360, 2160], 2160),
+    ],
+    ids=[
+        "highest",
+        "lowest",
+        "middle",
+        "lower-median",
+        "two-options",
+        "unknown-quality",
+    ],
+)
+def test_select_video_resolution(quality, resolutions, expected):
+    selected = _select(quality, [_candidate(r) for r in resolutions])
     assert selected is not None
-    assert selected.resolution == 2160
-
-
-def test_low_selects_lowest_resolution():
-    selected = _select("low", [_candidate(360), _candidate(720), _candidate(2160)])
-    assert selected is not None
-    assert selected.resolution == 360
-
-
-def test_medium_odd_count_picks_middle():
-    selected = _select("medium", [_candidate(360), _candidate(720), _candidate(2160)])
-    assert selected is not None
-    assert selected.resolution == 720
-
-
-def test_medium_even_count_picks_lower_median():
-    selected = _select(
-        "medium", [_candidate(270), _candidate(360), _candidate(720), _candidate(1080)]
-    )
-    assert selected is not None
-    assert selected.resolution == 360  # 4 档偏低中位 idx1
-
-
-def test_medium_two_candidates_picks_lower():
-    selected = _select("medium", [_candidate(720), _candidate(1080)])
-    assert selected is not None
-    assert selected.resolution == 720  # 2 档偏低 idx0
+    assert selected.resolution == expected
 
 
 def test_unknown_resolution_returns_first_candidate():
@@ -295,70 +277,34 @@ def test_unknown_resolution_returns_first_candidate():
     assert selected.url == "u1"
 
 
-def test_unrecognized_quality_falls_back_to_highest():
-    # _select_video_candidate 的 else 分支 = max，等价 high 行为。
-    selected = _select("garbage", [_candidate(360), _candidate(2160)])
-    assert selected is not None
-    assert selected.resolution == 2160
-
-
-def test_high_downgrades_when_highest_exceeds_size_limit():
+@pytest.mark.parametrize(
+    "quality,resolution_sizes_mb,expected",
+    [
+        ("high", [(720, 8.6), (1080, 31.1), (2160, 94.9)], 720),
+        ("high", [(720, 8.6), (2160, 15)], 2160),
+        # 全部超限时选最小候选，由下载阶段拒绝超限文件。
+        ("high", [(720, 30), (2160, 94.9)], 720),
+        ("high", [(720, None), (2160, None)], 2160),
+        ("medium", [(360, 2), (720, 8.6), (2160, 94.9)], 720),
+        ("medium", [(360, 2), (720, 30), (2160, 94.9)], 360),
+    ],
+    ids=[
+        "high-downgrade",
+        "high-fits",
+        "all-too-large",
+        "unknown-size",
+        "median-fits",
+        "median-downgrade",
+    ],
+)
+def test_video_selection_with_size_limit(quality, resolution_sizes_mb, expected):
     candidates = [
-        _candidate(720, size_bytes=int(8.6 * MB)),
-        _candidate(1080, size_bytes=int(31.1 * MB)),
-        _candidate(2160, size_bytes=int(94.9 * MB)),
+        _candidate(resolution, size_bytes=None if size is None else int(size * MB))
+        for resolution, size in resolution_sizes_mb
     ]
-    selected = _select("high", candidates, max_bytes=25 * MB)
+    selected = _select(quality, candidates, max_bytes=25 * MB)
     assert selected is not None
-    assert selected.resolution == 720
-
-
-def test_high_keeps_highest_when_under_limit():
-    candidates = [
-        _candidate(720, size_bytes=int(8.6 * MB)),
-        _candidate(2160, size_bytes=15 * MB),
-    ]
-    selected = _select("high", candidates, max_bytes=25 * MB)
-    assert selected is not None
-    assert selected.resolution == 2160
-
-
-def test_all_exceed_returns_smallest():
-    candidates = [
-        _candidate(720, size_bytes=30 * MB),
-        _candidate(2160, size_bytes=int(94.9 * MB)),
-    ]
-    selected = _select("high", candidates, max_bytes=25 * MB)
-    assert selected is not None
-    assert selected.resolution == 720  # 下载阶段仍负责拒绝超限文件。
-
-
-def test_unknown_size_does_not_downgrade():
-    selected = _select("high", [_candidate(720), _candidate(2160)], max_bytes=25 * MB)
-    assert selected is not None
-    assert selected.resolution == 2160
-
-
-def test_medium_keeps_median_when_under_limit():
-    candidates = [
-        _candidate(360, size_bytes=2 * MB),
-        _candidate(720, size_bytes=int(8.6 * MB)),
-        _candidate(2160, size_bytes=int(94.9 * MB)),
-    ]
-    selected = _select("medium", candidates, max_bytes=25 * MB)
-    assert selected is not None
-    assert selected.resolution == 720
-
-
-def test_medium_downgrades_when_median_exceeds_size_limit():
-    candidates = [
-        _candidate(360, size_bytes=2 * MB),
-        _candidate(720, size_bytes=30 * MB),
-        _candidate(2160, size_bytes=int(94.9 * MB)),
-    ]
-    selected = _select("medium", candidates, max_bytes=25 * MB)
-    assert selected is not None
-    assert selected.resolution == 360
+    assert selected.resolution == expected
 
 
 def test_fxtwitter_candidates_downgrades_from_4k_to_1080p():

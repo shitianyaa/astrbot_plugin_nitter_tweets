@@ -41,7 +41,11 @@ AstrBot 插件 `astrbot_plugin_nitter_tweets`：Nitter RSS / HTML 搜索获取�
 - 管理命令：`@filter.permission_type(ADMIN)`，并继续做场景校验。
 - 双导入：`try: from .x import ... except ImportError: from x import ...`。
 - 不硬编码 provider、token、群号、实例、本机路径；不提交 `data/`、缓存、DB、下载物。
-- 含异常详情、用户配置值或需要出现在 WebUI 的日志用 `safe_task_log` / `safe_log` / `safe_block_log`，传字符串级别名。固定文本和无敏感内容的本地调试可直接调用 logger。任何路径都不得记录 token、Cookie、响应正文、完整私有 URL 或会话材料。任务摘要保留分组、类型、来源、生效实例、轮换轨迹、统计、耗时和 warning/error。
+- 含异常详情、用户配置值或需要出现在 WebUI 的日志用 `safe_task_log` / `safe_log` / `safe_block_log`，传字符串级别名。固定文本和无敏感内容的本地调试可直接调用 logger。
+- 所有日志和诊断输出都须隐藏自建实例地址、代理地址及其他私有服务地址，以及 Token、API Key、Cookie 等认证凭据。异常消息、URL 和嵌套字段中的这些内容也须过滤。
+- 排查问题时可保留群号、用户 ID、UMO、平台、Provider 名称、本地文件路径、公开推文链接、作者账号、HTTP 状态码和异常原因。仅遮盖其中的私有地址和凭据。
+- 为控制日志体积，省略 Base64 媒体数据（包括分行或含空白的内容），不整段输出响应正文。可记录媒体类型、大小和必要的错误摘要。
+- 任务摘要保留分组、类型、来源、生效实例、轮换轨迹、统计、耗时和 warning/error。私有实例用不含地址的标识区分，便于追踪轮换顺序。
 - 插件运行时代码的 logger 从 `astrbot.api` 导入，禁止导入标准库 `logging` 或引用其常量和函数。运行时约束由 `scripts/check.py` 验证。
 - 不改用户未要求的行为/文案；优先兼容现有测试。
 - 提交只用真实变更描述；无 AI 署名、`Co-Authored-By`、`Generated with ...`。
@@ -51,7 +55,7 @@ AstrBot 插件 `astrbot_plugin_nitter_tweets`：Nitter RSS / HTML 搜索获取�
 
 新增配置同步 `_conf_schema.json`、实际读取该配置的模块、用户文档和相关测试。由兼容层分组或迁移的字段同步 `CONFIG_GROUP_BY_KEY` / `MIGRATABLE_*`，仅分组字段同步 `ScheduleGroup`。
 
-分层：`basic` / `media` / `ai_translation` / `schedule` / `push`。日志分级和诊断环见 `docs/advanced.md` 的日志诊断。
+分层：`basic` / `media` / `ai_translation` / `push`（旧 `schedule` 仅供隐藏迁移）。日志分级和诊断环见 `docs/advanced.md` 的日志诊断。
 
 ### `tweet_groups`
 
@@ -93,6 +97,7 @@ AstrBot 插件 `astrbot_plugin_nitter_tweets`：Nitter RSS / HTML 搜索获取�
 
 ## 调度与 seen
 
+- 分组独立控制间隔（0 关闭）、每日定时、无更新提示和翻译。启动只初始化时间槽。暂停与分组启用独立。
 - 首次账号/查询只 init seen，不推历史；Tag/List 真空首轮可不 init。
 - **seen 在发送成功或发送调用失败被显式处理后更新**；媒体准备失败/取消不写 seen，并须清本轮普通媒体缓存。
 - 改 `ScheduleGroup` / `ScheduledCheckResult` 时同步 status/log/message 格式与测试。

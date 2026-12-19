@@ -36,7 +36,7 @@ def _tw(**kw):
     return SimpleNamespace(**base)
 
 
-def test_telegram_header_has_explicit_status_link_not_body_preview():
+def test_telegram_footer_has_explicit_status_link():
     out = R.format_tweet(
         0,
         "nasa",
@@ -45,11 +45,9 @@ def test_telegram_header_has_explicit_status_link_not_body_preview():
         link_style="telegram_md",
     )
     first = out.split("\n\n", 1)[0]
-    assert first == (
-        "@nasa  \n2026-07-23 12:00:00 · [查看原帖](https://x.com/nasa/status/1)"
-    )
-    assert "Hello #space" not in first
-    assert "原文" not in out  # R1: no section title
+    assert first == "**@nasa** · 2026-07-23 12:00"
+    assert out.endswith("\n\n[查看原帖](https://x.com/nasa/status/1)")
+    assert "原文" not in out
     assert "Hello #space https://t.co/abc world" in out
 
 
@@ -65,7 +63,7 @@ def test_telegram_header_escapes_author_markdown():
         omit_status_url=False,
         link_style="telegram_md",
     )
-    assert out.startswith("@real\\_user  \n")
+    assert out.startswith("**@real\\_user** · ")
 
 
 @pytest.mark.parametrize("with_status_url", [False, True])
@@ -79,14 +77,8 @@ def test_telegram_author_is_escaped_without_a_status_entry(with_status_url):
     text = R.format_tweet(0, "ignored", tweet, **kwargs)
     components = R().build_media_only_components("ignored", tweet, **kwargs)
 
-    assert text.splitlines()[0] == r"@real\_user\_name"
+    assert text.splitlines()[0] == r"**@real\_user\_name**"
     assert components[0].text == r"@real\_user\_name"
-
-
-def test_plain_header_is_at_author():
-    out = R.format_tweet(0, "nasa", _tw(), omit_status_url=True, link_style="plain")
-    assert out.startswith("@nasa")
-    assert "[@" not in out.split("\n\n", 1)[0]
 
 
 def test_omit_false_keeps_inline_urls_and_footer_link():
@@ -100,7 +92,6 @@ def test_omit_false_keeps_inline_urls_and_footer_link():
         omit_status_url=False,
         link_style="plain",
     )
-    assert "https://x.com/a/status/1" in out
     assert "https://t.co/x" in out
     assert "Hello https://x.com/a/status/1 world" in out
     assert out.endswith("\n\nhttps://x.com/nasa/status/1")
@@ -163,14 +154,12 @@ def test_media_warning_keeps_only_one_generated_status_link(link_style):
     if link_style == "plain":
         assert shown.endswith(f"{warning}\n\n{tweet.x_url}")
     else:
-        assert shown.splitlines()[1] == f"{tweet.published} · [查看原帖]({tweet.x_url})"
+        assert shown.endswith(f"{warning}\n\n[查看原帖]({tweet.x_url})")
 
 
 @pytest.mark.parametrize("link_style", ["plain", "telegram_md", "qq_official_md"])
 @pytest.mark.parametrize("omit_status_url", [False, True])
-def test_quote_keeps_a_separate_body_and_only_links_to_the_parent_post(
-    link_style, omit_status_url
-):
+def test_quote_layout_and_platform_links(link_style, omit_status_url):
     tweet = _tw(
         text="My comment https://example.org/info",
         quote=TweetQuote(
@@ -182,27 +171,27 @@ def test_quote_keeps_a_separate_body_and_only_links_to_the_parent_post(
     text = R.format_tweet(
         0, "nasa", tweet, omit_status_url=omit_status_url, link_style=link_style
     )
-    byline = "**@nasa**" if link_style == "qq_official_md" else "@nasa"
-    quote_byline = "引用 @quoted"
-    published_line = tweet.published
-    if link_style == "qq_official_md":
-        quote_byline = f"**{quote_byline}**"
-    if link_style != "plain":
+    if link_style == "plain":
+        blocks = [
+            "@nasa · 2026-07-23 12:00",
+            tweet.text,
+            f"引用 @quoted\n{tweet.quote.text}",
+        ]
         if not omit_status_url:
-            published_line += f" · [查看本帖]({tweet.x_url})"
-        byline += "  "
-    blocks = [
-        f"{byline}\n{published_line}",
-        tweet.text,
-        f"{quote_byline}\n{tweet.quote.text}",
-    ]
-    if link_style == "plain" and not omit_status_url:
-        blocks.append(tweet.x_url)
+            blocks.append(tweet.x_url)
+    else:
+        blocks = [
+            "**@nasa** · 2026-07-23 12:00",
+            tweet.text,
+            f"**引用 @quoted**\n\n> {tweet.quote.text}",
+        ]
+        if not omit_status_url:
+            blocks.append(f"[查看本帖]({tweet.x_url}) · [查看引用]({tweet.quote.url})")
     assert text == "\n\n".join(blocks)
 
 
 @pytest.mark.parametrize("omit_status_url", [False, True])
-def test_onebot_direct_and_raw_merged_messages_use_same_quote_and_repost_layout(
+def test_onebot_direct_and_raw_merged_messages_use_same_translated_repost_layout(
     omit_status_url,
 ):
     tweet = TweetItem(
@@ -211,6 +200,7 @@ def test_onebot_direct_and_raw_merged_messages_use_same_quote_and_repost_layout(
         published="2026-12-06 07:30:18",
         is_retweet=True,
         reposted_by="reader",
+        translation="评论",
         quote=TweetQuote("quoted", "Quoted text", "https://x.com/quoted/status/2"),
     )
     restored = SQLiteSerdeMixin._deserialize_tweet(
@@ -224,11 +214,12 @@ def test_onebot_direct_and_raw_merged_messages_use_same_quote_and_repost_layout(
     nodes = renderer.build_merged_onebot_nodes_for_uin(
         "10001", [("reader", "", [restored])], omit_status_url=omit_status_url
     )
+    assert len(nodes) == 1
     node = nodes[0]["data"]
     assert direct == node["content"][0]["data"]["text"]
     assert (node["user_id"], node["nickname"]) == ("@original", "@original")
     assert "time" not in node
-    expected = "@reader 🔁 @original\n2026-12-06 07:30:18\n\nComment\n\n引用 @quoted\nQuoted text"
+    expected = "🔁 @reader 转推\n@original · 2026-12-06 07:30 · 译文\n\n评论\n\n原文\nComment\n\n引用 @quoted\nQuoted text"
     if not omit_status_url:
         expected += f"\n\n{tweet.x_url}"
     assert direct == expected
@@ -238,12 +229,12 @@ def test_old_history_without_repost_author_and_quote_metadata_remains_sendable()
     tweet = SQLiteSerdeMixin._deserialize_tweet(
         '{"text":"Original text","link":"https://x.com/author/status/1","is_retweet":true}'
     )
-    assert R.format_tweet(0, "author", tweet) == "🔁 转推 · @author\n\nOriginal text"
+    assert R.format_tweet(0, "author", tweet) == "🔁 转推\n@author\n\nOriginal text"
 
 
 @pytest.mark.parametrize("link_style", ["plain", "telegram_md", "qq_official_md"])
 @pytest.mark.parametrize("omit_status_url", [False, True])
-def test_repost_header_puts_link_after_time(link_style, omit_status_url):
+def test_repost_header_and_footer(link_style, omit_status_url):
     tweet = _tw(
         username="Yje_02",
         x_url="https://x.com/Yje_02/status/20",
@@ -255,17 +246,15 @@ def test_repost_header_puts_link_after_time(link_style, omit_status_url):
     text = R.format_tweet(
         0, "Boss_rabbit", tweet, omit_status_url=omit_status_url, link_style=link_style
     )
-    published_line = tweet.published
     if link_style == "plain":
-        byline = "@Boss_rabbit 🔁 @Yje_02"
+        byline = "🔁 @Boss_rabbit 转推\n@Yje_02"
+        footer = tweet.x_url
     else:
-        byline = r"**@Boss\_rabbit** 🔁 **@Yje\_02**"
-        if not omit_status_url:
-            published_line += f" · [查看原帖]({tweet.x_url})"
-        byline += "  "
-    blocks = [f"{byline}\n{published_line}", tweet.text]
-    if link_style == "plain" and not omit_status_url:
-        blocks.append(tweet.x_url)
+        byline = "🔁 **@Boss\\_rabbit** 转推  \n**@Yje\\_02**"
+        footer = f"[查看原帖]({tweet.x_url})"
+    blocks = [f"{byline} · 2026-12-06 07:30", tweet.text]
+    if not omit_status_url:
+        blocks.append(footer)
     assert text == "\n\n".join(blocks)
 
 
@@ -288,35 +277,22 @@ def test_passive_preview_keeps_links_and_adjacent_text_in_onebot_node():
 
 @pytest.mark.parametrize(
     ("link_style", "heading"),
-    [("plain", "@nasa"), ("telegram_md", "@nasa  "), ("qq_official_md", "**@nasa**  ")],
+    [("plain", "@nasa"), ("telegram_md", "**@nasa**"), ("qq_official_md", "**@nasa**")],
 )
 def test_empty_body_omits_placeholder(link_style, heading):
     tweet = _tw(text="   ", translation="")
     out = R.format_tweet(0, "nasa", tweet, omit_status_url=True, link_style=link_style)
-    assert out == f"{heading}\n{tweet.published}"
+    assert out == f"{heading} · 2026-07-23 12:00"
 
 
-def test_plain_r1_translation_main_original_quoted():
-    """Non-TG: translation is main body; original is '>' quoted; no section titles."""
-    out = R.format_tweet(
-        0,
-        "nasa",
-        _tw(translation="你好世界"),
-        omit_status_url=True,
-        hide_original_when_translated=False,
-        link_style="plain",
+def test_plain_translation_preserves_original_paragraphs():
+    tweet = _tw(text="Hello\n\n#space https://t.co/abc world", translation="你好世界")
+    assert R.format_tweet(0, "nasa", tweet) == (
+        "@nasa · 2026-07-23 12:00 · 译文\n\n你好世界\n\n原文\n" + tweet.text
     )
-    assert "翻译" not in out
-    assert "原文" not in out
-    parts = out.split("\n\n")
-    assert parts[0] == "@nasa\n2026-07-23 12:00:00"
-    assert parts[1] == "你好世界"
-    assert parts[2].startswith("> ")
-    assert "Hello #space https://t.co/abc world" in parts[2]
-    assert parts[1].find("你好") < out.find("> ")
 
 
-def test_plain_r1_hide_original_only_translation_body():
+def test_plain_hide_original_only_translation_body():
     out = R.format_tweet(
         0,
         "nasa",
@@ -327,6 +303,7 @@ def test_plain_r1_hide_original_only_translation_body():
     )
     assert "翻译" not in out
     assert "原文" not in out
+    assert "· 译文" in out
     assert ">" not in out
     assert "你好世界" in out
     assert "Hello #space" not in out
@@ -345,12 +322,34 @@ def test_hide_original_without_translation_keeps_body():
     assert "Hello #space https://t.co/abc world" in out
 
 
-def test_quote_blocks_skip_blank_source_lines():
-    assert R._quote_plain_block("original\n\n#cos") == "> original\n> #cos"
-    assert R._quote_markdown_block("original\n\n#cos") == "> original\n> \\#cos"
+@pytest.mark.parametrize("link_style", ["plain", "telegram_md", "qq_official_md"])
+@pytest.mark.parametrize("hidden", [False, True])
+def test_identical_translation_shows_body_once(link_style, hidden):
+    tweet = _tw(text="Hello", translation="Hello", published="")
+    text = R.format_tweet(
+        0, "nasa", tweet, link_style=link_style, hide_original_when_translated=hidden
+    )
+    assert text == ("@nasa" if link_style == "plain" else "**@nasa**") + "\n\nHello"
 
 
-def test_plain_r1_media_only_no_empty_placeholder():
+@pytest.mark.parametrize("link_style", ["telegram_md", "qq_official_md"])
+def test_translated_repost_with_quote_and_missing_metadata(link_style):
+    tweet = _tw(
+        is_retweet=True,
+        reposted_by="reader",
+        text="Next stop",
+        translation="下一站",
+        published="",
+        quote=TweetQuote("", "one\n\n*two*", ""),
+    )
+    out = R.format_tweet(0, "nasa", tweet, link_style=link_style, omit_status_url=False)
+    assert out == (
+        "🔁 **@reader** 转推  \n**@nasa** · 译文\n\n下一站\n\n**原文**\n\nNext stop\n\n"
+        "**引用**\n\n> one\n>\n> \\*two\\*\n\n[查看本帖](https://x.com/nasa/status/1)"
+    )
+
+
+def test_plain_media_only_no_empty_placeholder():
     media = SimpleNamespace(
         kind="image",
         url="https://pbs.twimg.com/media/a.jpg",
@@ -376,30 +375,21 @@ def test_plain_r1_media_only_no_empty_placeholder():
     )
     assert "（无正文）" not in out
     assert "(无正文)" not in out
-    assert out.startswith("@u\nt\n\n")
+    assert out.startswith("@u · t\n\n")
     assert "📎 图片 1 张" in out
     # author + media summary only
     assert out.count("\n\n") == 1
 
 
-def test_telegram_r1_translation_body_keeps_header():
+def test_telegram_translation_and_original_before_footer():
+    tweet = _tw(translation="你好世界")
     out = R.format_tweet(
-        0,
-        "nasa",
-        _tw(translation="你好世界"),
-        omit_status_url=False,
-        hide_original_when_translated=False,
-        link_style="telegram_md",
+        0, "nasa", tweet, omit_status_url=False, link_style="telegram_md"
     )
-    assert "翻译" not in out
-    assert "原文" not in out
-    parts = out.split("\n\n")
-    assert parts[0] == (
-        "@nasa  \n2026-07-23 12:00:00 · [查看原帖](https://x.com/nasa/status/1)"
+    assert out == (
+        "**@nasa** · 2026-07-23 12:00 · 译文\n\n你好世界\n\n**原文**\n\n"
+        f"{tweet.text}\n\n[查看原帖]({tweet.x_url})"
     )
-    assert parts[1] == "你好世界"
-    assert parts[2].startswith("> ")
-    assert "Hello #space https://t.co/abc world" in parts[2]
 
 
 @pytest.mark.parametrize("link_style", ["plain", "telegram_md", "qq_official_md"])
@@ -409,12 +399,12 @@ def test_missing_time_leaves_no_extra_line(link_style, omit_status_url):
     out = R.format_tweet(
         0, "nasa", tweet, link_style=link_style, omit_status_url=omit_status_url
     )
-    byline = "**@nasa**" if link_style == "qq_official_md" else "@nasa"
-    if link_style != "plain" and not omit_status_url:
-        byline += f" · [查看原帖]({tweet.x_url})"
+    byline = "@nasa" if link_style == "plain" else "**@nasa**"
     blocks = [byline, tweet.text]
-    if link_style == "plain" and not omit_status_url:
-        blocks.append(tweet.x_url)
+    if not omit_status_url:
+        blocks.append(
+            tweet.x_url if link_style == "plain" else f"[查看原帖]({tweet.x_url})"
+        )
     assert out == "\n\n".join(blocks)
 
 

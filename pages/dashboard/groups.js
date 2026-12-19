@@ -6,7 +6,7 @@
    10. Groups — 列表 / 编辑器 / 草稿 / 订阅源 / 推送目标 / 黑名单
    ========================================================================== */
 const EDITABLE_FIELDS = [
-  "name","enabled","interval_check_enabled","daily_check_times",
+  "name","enabled","check_interval_minutes","daily_check_times","notify_no_updates","translate_enabled",
   "filter_reposts_enabled","filter_sensitive_enabled","filter_plain_text_enabled","media_only_enabled",
   "omit_status_url","hide_original_when_translated","max_tweets_per_check",
   "push_targets","watch_users","watch_queries","watch_lists",
@@ -24,11 +24,13 @@ function snapshotGroup(group) {
       snap[f] = Array.isArray(group[f]) ? [...group[f]] : [];
     } else if (f === "watch_queries") {
       snap[f] = Array.isArray(group[f]) ? group[f].map(q => typeof q === "string" ? { query: q, type: "tag" } : { query: q.query, type: q.type || "tag" }) : [];
+    } else if (f === "check_interval_minutes") {
+      snap[f] = group[f] ?? 30;
     } else if (f === "max_tweets_per_check") {
       snap[f] = group[f] ?? 0;
     } else if (f === "media_only_enabled") {
       snap[f] = typeof group[f] === "string" ? group[f] : (group[f] ? "仅媒体（保留作者）" : "完整推文");
-    } else if (["enabled","interval_check_enabled","filter_sensitive_enabled","filter_plain_text_enabled","omit_status_url","hide_original_when_translated"].includes(f)) {
+    } else if (["enabled","notify_no_updates","translate_enabled","filter_sensitive_enabled","filter_plain_text_enabled","omit_status_url","hide_original_when_translated"].includes(f)) {
       snap[f] = !!group[f];
     } else { snap[f] = group[f] || ""; }
   }
@@ -154,10 +156,11 @@ function groupCard(g, expandedChecks) {
   let pushStatus = "运行中";
   if (control?.paused) pushStatus = "已暂停";
   else if (!d.enabled) pushStatus = "已停用";
+  else if (d.check_interval_minutes === 0 && !d.daily_check_times.length) pushStatus = "仅手动检查";
   else if (control?.pending?.length) pushStatus = "待重建基线";
   else if (!control) pushStatus = "推送状态暂不可用";
   else if (!scheduler.running) pushStatus = "调度器未启动";
-  else if (!scheduler.schedule_enabled) pushStatus = "总开关关闭";
+
   const dirty = isGroupDirty(g.group_id);
   const isTag = g.group_type === "tag";
   const isList = g.group_type === "list";
@@ -168,7 +171,7 @@ function groupCard(g, expandedChecks) {
     .filter(v => v !== "" && v != null);
   const targets = d.push_targets || [];
   const invalidTargets = d.invalid_push_targets || [];
-  const intervalOn = d.interval_check_enabled !== false;
+  const intervalOn = d.check_interval_minutes > 0;
   const daily = (d.daily_check_times || []).join(", ");
   const repostFilter = d.filter_reposts_enabled ? "已开启" : "已关闭";
   const plainFilter = d.filter_plain_text_enabled ? "仅媒体" : "全部";
@@ -198,10 +201,12 @@ function groupCard(g, expandedChecks) {
       }),
     ]),
     h("div", { class: "gc-meta-grid" }, [
-      h("div", {}, [h("span", { text: "检查间隔: " }), h("span", { text: intervalOn ? `${g.check_interval_minutes ?? "—"} 分钟` : "已关闭" })]),
+      h("div", {}, [h("span", { text: "检查间隔: " }), h("span", { text: intervalOn ? `${d.check_interval_minutes} 分钟` : "已关闭" })]),
       h("div", {}, [h("span", { text: "转推过滤: " }), h("span", { text: repostFilter })]),
       h("div", {}, [h("span", { text: "每日定时: " }), h("span", { text: daily || "无" })]),
       h("div", {}, [h("span", { text: "纯文本过滤: " }), h("span", { text: plainFilter })]),
+      h("div", {}, [h("span", { text: "订阅翻译: " }), h("span", { text: d.translate_enabled ? "已开启" : "已关闭" })]),
+      h("div", {}, [h("span", { text: "无更新提示: " }), h("span", { text: d.notify_no_updates ? "已开启" : "已关闭" })]),
       !isTag && !isList ? h("div", {}, [
         h("span", { text: "敏感推文过滤: " }),
         h("span", { text: sensitiveFilter }),
@@ -457,28 +462,43 @@ function openGroupSheet(gid) {
     h("div", { "data-editor-section": "targets" }, renderTargets(g, d)),
     h("section", { class: "vstack group-editor-section" }, [
       h("h3", { class: "section-head", text: "检查计划" }),
-      toggleRow(d.interval_check_enabled, "启用间隔检查", v => updateDraft(gid, "interval_check_enabled", v)),
-      h("span", { class: "hint-line", text: `检查间隔：${g.check_interval_minutes ?? "—"} 分钟` }),
-      h("label", { class: "field" }, [
-        h("span", { text: "每日检查时间（如 08:00, 20:00）" }),
-        h("input", {
-          type: "text",
-          value: (d.daily_check_times || []).join(", "),
-          onInput: e => {
-            const tokens = e.target.value.split(/[,，\s]+/).filter(Boolean);
-            const valid = tokens
-              .filter(t => /^([01]?\d|2[0-3]):[0-5]\d$/.test(t))
-              .map(t => (t.length === 4 ? "0" + t : t));
-            const hint = document.getElementById("dailyTimesHint");
-            if (hint) {
-              const dropped = tokens.length !== valid.length;
-              hint.textContent = dropped ? "已忽略无效时间，请按 HH:MM 填写" : "";
-              hint.style.display = dropped ? "" : "none";
-            }
-            updateDraft(gid, "daily_check_times", valid);
-          },
-        }),
-        h("span", { id: "dailyTimesHint", class: "field-error", style: { display: "none" } }),
+      h("div", { class: "editor-grid" }, [
+        h("label", { class: "field" }, [
+          h("span", { text: "检查间隔（分钟）" }),
+          h("input", {
+            id: "groupInterval", type: "number", min: 0, max: 1440, step: 1, required: true,
+            value: d.check_interval_minutes, "aria-describedby": "groupIntervalHint",
+            onInput: e => updateDraft(gid, "check_interval_minutes",
+              e.target.value === "" ? "" : Number(e.target.value)),
+          }),
+          h("span", { id: "groupIntervalHint", class: "hint-line", text: "填 0 关闭间隔检查，最多 1440 分钟。" }),
+        ]),
+        h("label", { class: "field" }, [
+          h("span", { text: "每日检查时间" }),
+          h("input", {
+            type: "text", placeholder: "08:00, 20:00",
+            value: (d.daily_check_times || []).join(", "),
+            onInput: e => {
+              const tokens = e.target.value.split(/[,，\s]+/).filter(Boolean);
+              const valid = tokens
+                .filter(t => /^([01]?\d|2[0-3]):[0-5]\d$/.test(t))
+                .map(t => (t.length === 4 ? "0" + t : t));
+              const hint = document.getElementById("dailyTimesHint");
+              if (hint) {
+                const dropped = tokens.length !== valid.length;
+                hint.textContent = dropped ? "已忽略无效时间，请按 HH:MM 填写" : "";
+                hint.style.display = dropped ? "" : "none";
+              }
+              updateDraft(gid, "daily_check_times", valid);
+            },
+          }),
+          h("span", { class: "hint-line", text: "多个时间用逗号分隔，留空关闭。" }),
+          h("span", { id: "dailyTimesHint", class: "field-error", style: { display: "none" } }),
+        ]),
+      ]),
+      h("div", { class: "vstack-sm" }, [
+        toggleRow(d.notify_no_updates, "无更新时也发送提示", v => updateDraft(gid, "notify_no_updates", v)),
+        h("span", { class: "hint-line", text: "自动检查没有新推文或首次记录订阅时，通知本组推送目标。" }),
       ]),
     ]),
     h("section", { class: "vstack group-editor-section" }, [
@@ -511,10 +531,15 @@ function openGroupSheet(gid) {
         contentSelect,
         h("span", { class: "hint-line", text: "选「仅媒体」时不发正文和译文；「不含文字」连作者名、链接和提示也不发，没可用媒体就不发。QQ 合并转发设置仍生效。" }),
       ]),
+      toggleRow(d.omit_status_url, "去除推文链接", v => updateDraft(gid, "omit_status_url", v)),
+    ]),
+    h("section", { class: "vstack group-editor-section" }, [
+      h("h3", { class: "section-head", text: "翻译" }),
       h("div", { class: "editor-grid" }, [
-        toggleRow(d.omit_status_url, "去除推文链接", v => updateDraft(gid, "omit_status_url", v)),
+        toggleRow(d.translate_enabled, "启用翻译", v => updateDraft(gid, "translate_enabled", v)),
         toggleRow(!d.hide_original_when_translated, "有译文时显示原文", v => updateDraft(gid, "hide_original_when_translated", !v)),
       ]),
+      h("span", { class: "hint-line", text: "订阅与历史重推共用「AI 翻译」中的模型设置。仅媒体推送跳过翻译。" }),
     ]),
   ]);
 
@@ -1098,37 +1123,44 @@ async function submitCreateGroup() {
 
 async function saveGroup(gid, successText = "分组已保存") {
   const d = state.groupDrafts[gid]; if (!d) return;
+  const interval = els.sheetBody?.querySelector("#groupInterval");
+  if (interval && !interval.reportValidity()) return;
   await withAction(async () => {
-    const res = await apiPost("web/groups/update", buildGroupPayload(d));
-    // 黑名单增删随本次保存落库；失败则抛错走统一提示，pending 保留可重试
-    await flushPendingBlacklists(gid);
-    delete state.groupDrafts[gid];
-    delete state.targetProbeResults[gid];
-    if (res?.group) {
-      // update 响应自带最新分组（与 web/groups 同一序列化），原位替换省一次拉取
-      state.groups = state.groups.map(g => (g.group_id === res.group.group_id ? res.group : g));
-      try {
-        await reloadOverviewData();
-      } catch (err) {
-        await reloadGroupState();
-      }
-    } else {
-      await reloadGroupState();
+    const editor = els.sheetBody?.querySelector(".group-editor");
+    if (editor) editor.inert = true;
+    try {
+      await persistGroupDraft(gid, d);
+    } finally {
+      if (editor) editor.inert = false;
     }
-    syncGroupDrafts();
   }, successText, {
     reload: false,
     rerender: () => {
       markData("groups");
       markData("overview");
-      // 抽屉仍开着就原位重建分区并复位保存按钮（草稿已清空 →「已保存」置灰）。
-      // 用局部刷新而不是 openGroupSheet：整棵重建会把抽屉滚回顶部、丢掉焦点。
-      if (sheetOpen && gid === state.selectedGroupId) {
-        refreshGroupSheet(gid);
-        refreshSheetSaveState();
-      }
+      refreshGroupSheet(gid);
     },
   });
+}
+
+async function persistGroupDraft(gid, d) {
+  const res = await apiPost("web/groups/update", buildGroupPayload(d));
+  // 黑名单增删随本次保存落库；失败则抛错走统一提示，pending 保留可重试
+  await flushPendingBlacklists(gid);
+  delete state.groupDrafts[gid];
+  delete state.targetProbeResults[gid];
+  if (res?.group) {
+    // update 响应自带最新分组（与 web/groups 同一序列化），原位替换省一次拉取
+    state.groups = state.groups.map(g => (g.group_id === res.group.group_id ? res.group : g));
+    try {
+      await reloadOverviewData();
+    } catch (err) {
+      await reloadGroupState();
+    }
+  } else {
+    await reloadGroupState();
+  }
+  syncGroupDrafts();
 }
 
 function confirmDeleteGroup(gid) {

@@ -1,12 +1,19 @@
 from __future__ import annotations
 
+try:
+    from ..shared.observability import safe_block_log
+    from ..shared.delivery_trace import record_warning, delivery_reason
+except ImportError:
+    from shared.observability import safe_block_log
+    from shared.delivery_trace import record_warning, delivery_reason
+
+
 import json
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 from urllib.request import url2pathname
 
-from astrbot.api import logger
 
 try:
     from ..shared.push_control import before_platform_send
@@ -254,7 +261,9 @@ async def send_lark_post(
 ) -> LarkSendAttempt:
     if client is None or getattr(client, "im", None) is None:
         error = "Lark API 客户端不可用"
-        logger.warning(f"[NitterTweets] 发送失败: label={label}, error={error}")
+        safe_block_log(
+            "debug", f"[NitterTweets] 飞书发送尝试失败: {delivery_reason(error)}"
+        )
         return LarkSendAttempt(success=False, retryable=False, error=error)
 
     try:
@@ -266,7 +275,9 @@ async def send_lark_post(
         )
     except Exception as exc:
         error = f"lark_oapi 不可用: {exc}"
-        logger.warning(f"[NitterTweets] 发送失败: label={label}, error={error}")
+        safe_block_log(
+            "debug", f"[NitterTweets] 飞书发送尝试失败: {delivery_reason(error)}"
+        )
         return LarkSendAttempt(success=False, retryable=True, error=error)
 
     text_len = sum(
@@ -276,7 +287,9 @@ async def send_lark_post(
     )
     if text_len > LARK_TEXT_CHUNK_SIZE:
         error = "Lark post 文本过长"
-        logger.warning(f"[NitterTweets] 发送失败: label={label}, error={error}")
+        safe_block_log(
+            "debug", f"[NitterTweets] 飞书发送尝试失败: {delivery_reason(error)}"
+        )
         return LarkSendAttempt(success=False, retryable=True, error=error)
 
     try:
@@ -290,8 +303,9 @@ async def send_lark_post(
                 image_path = _local_image_path(component)
                 if image_path is None:
                     error = "Lark post 图片不是本地文件"
-                    logger.warning(
-                        f"[NitterTweets] 发送失败: label={label}, error={error}"
+                    safe_block_log(
+                        "debug",
+                        f"[NitterTweets] 飞书发送尝试失败: {delivery_reason(error)}",
                     )
                     return LarkSendAttempt(success=False, retryable=True, error=error)
                 image_key = await _upload_lark_image(client, image_path, label)
@@ -326,7 +340,10 @@ async def send_lark_post(
         else:
             if not receive_id or not receive_id_type:
                 error = "Lark receive_id 或 receive_id_type 缺失"
-                logger.warning(f"[NitterTweets] 发送失败: label={label}, error={error}")
+                safe_block_log(
+                    "debug",
+                    f"[NitterTweets] 飞书发送尝试失败: {delivery_reason(error)}",
+                )
                 return LarkSendAttempt(success=False, retryable=True, error=error)
             request = (
                 CreateMessageRequest.builder()
@@ -348,7 +365,9 @@ async def send_lark_post(
                 f"Lark API returned {getattr(response, 'code', '')}: "
                 f"{getattr(response, 'msg', '')}"
             )
-            logger.warning(f"[NitterTweets] 发送失败: label={label}, error={error}")
+            safe_block_log(
+                "debug", f"[NitterTweets] 飞书发送尝试失败: {delivery_reason(error)}"
+            )
             return LarkSendAttempt(success=False, retryable=True, error=error)
     except Exception as exc:
         error = str(exc)
@@ -362,7 +381,9 @@ async def send_lark_post(
                 error=error,
                 warning=uncertain_delivery_warning,
             )
-        logger.warning(f"[NitterTweets] 发送失败: label={label}, error={error}")
+        safe_block_log(
+            "debug", f"[NitterTweets] 飞书发送尝试失败: {delivery_reason(error)}"
+        )
         return LarkSendAttempt(success=False, retryable=True, error=error)
 
     return LarkSendAttempt(success=True)
@@ -399,7 +420,7 @@ async def send_lark_umo_media_with_retry(
         components,
         label,
         send_chain,
-        f"[NitterTweets] 初次失败后已向 {umo} 发送去除视频/GIF 的媒体消息",
+        "[NitterTweets] 初次失败后已发送去除视频/GIF 的媒体消息",
     )
 
 
@@ -427,7 +448,10 @@ async def send_media_with_video_retry(
     if len(without_videos) == len(components):
         return attempt
     if not without_videos:
-        logger.warning("[NitterTweets] 媒体附件发送失败，全部为视频/GIF，标记为不确定")
+        record_warning("送达待核实")
+        safe_block_log(
+            "warning", "[NitterTweets] 媒体附件发送失败，全部为视频/GIF，标记为不确定"
+        )
         return LarkSendAttempt(
             success=False,
             retryable=False,
@@ -440,7 +464,8 @@ async def send_media_with_video_retry(
         MessageChain(without_videos), f"{label} without videos"
     )
     if retry_attempt.success:
-        logger.warning(retry_success_log)
+        record_warning("已去除视频")
+        safe_block_log("warning", retry_success_log)
         return LarkSendAttempt(success=True, error=attempt.error)
     return retry_attempt
 
@@ -462,7 +487,9 @@ async def send_lark_text(
         return LarkSendAttempt(success=True)
     if client is None or getattr(client, "im", None) is None:
         error = "Lark API 客户端不可用"
-        logger.warning(f"[NitterTweets] 发送失败: label={label}, error={error}")
+        safe_block_log(
+            "debug", f"[NitterTweets] 飞书发送尝试失败: {delivery_reason(error)}"
+        )
         return LarkSendAttempt(success=False, retryable=False, error=error)
 
     try:
@@ -474,7 +501,9 @@ async def send_lark_text(
         )
     except Exception as exc:
         error = f"lark_oapi 不可用: {exc}"
-        logger.warning(f"[NitterTweets] 发送失败: label={label}, error={error}")
+        safe_block_log(
+            "debug", f"[NitterTweets] 飞书发送尝试失败: {delivery_reason(error)}"
+        )
         return LarkSendAttempt(success=False, retryable=True, error=error)
 
     try:
@@ -497,8 +526,9 @@ async def send_lark_text(
             else:
                 if not receive_id or not receive_id_type:
                     error = "Lark receive_id 或 receive_id_type 缺失"
-                    logger.warning(
-                        f"[NitterTweets] 发送失败: label={label}, error={error}"
+                    safe_block_log(
+                        "debug",
+                        f"[NitterTweets] 飞书发送尝试失败: {delivery_reason(error)}",
                     )
                     return LarkSendAttempt(success=False, retryable=True, error=error)
                 request = (
@@ -521,7 +551,10 @@ async def send_lark_text(
                     f"Lark API returned {getattr(response, 'code', '')}: "
                     f"{getattr(response, 'msg', '')}"
                 )
-                logger.warning(f"[NitterTweets] 发送失败: label={label}, error={error}")
+                safe_block_log(
+                    "debug",
+                    f"[NitterTweets] 飞书发送尝试失败: {delivery_reason(error)}",
+                )
                 return LarkSendAttempt(success=False, retryable=True, error=error)
     except Exception as exc:
         error = str(exc)
@@ -535,7 +568,9 @@ async def send_lark_text(
                 error=error,
                 warning=uncertain_delivery_warning,
             )
-        logger.warning(f"[NitterTweets] 发送失败: label={label}, error={error}")
+        safe_block_log(
+            "debug", f"[NitterTweets] 飞书发送尝试失败: {delivery_reason(error)}"
+        )
         return LarkSendAttempt(success=False, retryable=True, error=error)
 
     return LarkSendAttempt(success=True)

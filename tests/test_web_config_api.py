@@ -50,7 +50,6 @@ def test_schema_renders_groups_only_with_values():
     group_keys = [g["key"] for g in result["groups"]]
     assert group_keys == [
         "basic",
-        "schedule",
         "push",
         "media",
         "ai_translation",
@@ -88,11 +87,11 @@ def test_schema_marks_template_list_not_editable():
 
 
 def test_schema_value_falls_back_to_flat_then_default():
-    config = _FakeConfig({"check_interval_minutes": 99})
+    config = _FakeConfig({"default_limit": 99})
     result = asyncio.run(_Host(config).build_config_schema())
-    schedule = next(g for g in result["groups"] if g["key"] == "schedule")
-    by_key = {i["key"]: i for i in schedule["items"]}
-    assert by_key["check_interval_minutes"]["value"] == 99
+    basic = next(g for g in result["groups"] if g["key"] == "basic")
+    by_key = {i["key"]: i for i in basic["items"]}
+    assert by_key["default_limit"]["value"] == 99
 
 
 def test_schema_skips_invisible_items():
@@ -114,16 +113,19 @@ def test_update_coerces_and_writes_grouped_location():
     assert config.saved == 1
 
 
-def test_single_update_preserves_push_switch_sync_warning():
-    host = _Host(_FakeConfig())
-    host.scheduler = SimpleNamespace(
-        _sync_push_switch=AsyncMock(side_effect=OSError("disk full"))
-    )
-    result = asyncio.run(
-        host.update_config_item({"key": "schedule_enabled", "value": False})
-    )
-    assert result["success"] and result["value"] is False
-    assert "推送开关状态同步失败" in result["warning"]
+def test_legacy_schedule_is_not_editable():
+    config = _FakeConfig()
+    for key in (
+        "schedule_enabled",
+        "check_on_startup",
+        "notify_no_updates",
+        "check_interval_minutes",
+    ):
+        result = asyncio.run(
+            _Host(config).update_config_item({"key": key, "value": False})
+        )
+        assert not result["success"]
+    assert not config.saved
 
 
 def test_batch_update_is_atomic_and_saves_once():

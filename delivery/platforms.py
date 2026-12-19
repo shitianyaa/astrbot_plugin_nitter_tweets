@@ -17,6 +17,7 @@ PRIVATE_QQ_PLATFORM_TYPES = {
     "onebot",
     "onebot_v11",
     "napcat",
+    "snowluma",
 }
 
 # AstrBot registers the WebSocket and webhook adapters under separate names, but
@@ -189,10 +190,7 @@ class PlatformResolver:
                 if platform is not None:
                     return platform
             except Exception:
-                logger.debug(
-                    "[NitterTweets] get_platform_inst failed for id=%s",
-                    platform_id,
-                )
+                logger.debug("[NitterTweets] get_platform_inst failed")
 
         manager = getattr(context, "platform_manager", None)
         candidates = []

@@ -196,6 +196,7 @@ class WebAPIHistoryMixin:
             "group_id": record.group_id,
             "group_name": group_names.get(record.group_id, record.group_id),
             "username": record.username,
+            "author_username": record.author_username,
             "subscription_source": format_subscription_source(
                 record.username, group_type
             ),

@@ -26,6 +26,7 @@ try:
         fetch_proxy_url,
         migrate_default_group_config,
         migrate_group_content_policy,
+        migrate_group_schedule,
         migrate_legacy_grouped_config,
         parse_config_bool,
     )
@@ -51,6 +52,7 @@ except ImportError:
         fetch_proxy_url,
         migrate_default_group_config,
         migrate_group_content_policy,
+        migrate_group_schedule,
         migrate_legacy_grouped_config,
         parse_config_bool,
     )
@@ -66,7 +68,7 @@ except ImportError:
     "astrbot_plugin_nitter_tweets",
     "shitianyaa",
     "Fetch public tweets via FxTwitter or trusted self-hosted Nitter and send them to chats.",
-    "2.4.0",
+    "2.5.0",
     "https://github.com/shitianyaa/astrbot_plugin_nitter_tweets",
 )
 class NitterTweetsPlugin(
@@ -83,6 +85,7 @@ class NitterTweetsPlugin(
         migrate_legacy_grouped_config(self.config)
         migrate_default_group_config(self.config)
         migrate_group_content_policy(self.config)
+        migrate_group_schedule(self.config)
         self.nitter = NitterService(config, session_dir=self._html_session_dir())
         self.fxtwitter = FxTwitterClient(proxy_url=fetch_proxy_url(config, "api"))
         for key, values in self.nitter.ignored_legacy_instances.items():
@@ -210,7 +213,7 @@ class NitterTweetsPlugin(
             "media="
             f"image:{'on' if self.media.send_image_attachments else 'off'},"
             f"video:{'on' if self.media.send_video_attachments else 'off'}, "
-            f"translate={'on' if self.translator.enabled else 'off'}, "
+            f"manual_translate={'on' if self.translator.enabled else 'off'}, "
             f"qq_merge_threshold={self.sender.merge_tweet_threshold}"
         )
         self.scheduler.start(reason="initialize")

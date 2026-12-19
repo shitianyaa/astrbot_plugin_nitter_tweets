@@ -326,6 +326,37 @@ class SQLiteMigrationTest(unittest.IsolatedAsyncioTestCase):
             finally:
                 storage.close()
 
+    async def test_retired_switch_consumed_once_without_changing_pauses(self):
+        from scheduler.config import SchedulerConfigReader
+
+        with TemporaryDirectory() as temp_dir:
+            db = SQLiteStorage(Path(temp_dir) / "state.db")
+            await db.connect()
+            groups = SchedulerConfigReader(
+                {
+                    "tweet_groups": [
+                        {"group_id": "g", "enabled": True, "watch_users": ["nasa"]}
+                    ]
+                },
+                None,
+            ).schedule_groups(False)
+            try:
+                db.sync_config_groups(groups)
+                db.set_push_pause("", True, [])
+                db.set_push_pause("g", True, [])
+                db.add_seen_ids("g", "nasa", ["100"])
+                for switch, expected in (("1", set()), ("0", {"nasa"}), (None, set())):
+                    db.set_scan_watermark("g", "nasa", ["100"])
+                    if switch is not None:
+                        db.set_meta("push_switch", switch)
+                    db.sync_config_groups(groups)
+                    self.assertEqual(db.get_pending_baselines("g"), expected)
+                    self.assertIsNone(db.get_meta("push_switch"))
+                    self.assertEqual(db.get_push_pauses(), (True, {"g"}))
+                    self.assertEqual(db.get_seen_ids("g", "nasa"), ["100"])
+            finally:
+                db.close()
+
     async def test_pending_baselines_survive_reopen_and_seen_backfill(self):
         from scheduler.config import SchedulerConfigReader
         from scheduler.runner_seen import SchedulerSeenMixin

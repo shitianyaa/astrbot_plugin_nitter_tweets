@@ -147,14 +147,6 @@ class StorageAdapter:
             [self._storage_group_id(group) for group in reset_groups],
         )
 
-    async def sync_push_switch(self, enabled: bool, groups: list[str]) -> None:
-        sqlite = await self._ensure_sqlite_connected()
-        await asyncio.to_thread(
-            sqlite.sync_push_switch,
-            enabled,
-            [self._storage_group_id(group) for group in groups],
-        )
-
     async def reset_push_baselines(self, groups: list[str]) -> None:
         sqlite = await self._ensure_sqlite_connected()
         await asyncio.to_thread(

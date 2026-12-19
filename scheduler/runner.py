@@ -1,5 +1,18 @@
 from __future__ import annotations
 
+try:
+    from ..shared.delivery_trace import (
+        trace_delivery_task,
+        take_delivery_trace,
+        delivery_reason,
+    )
+except ImportError:
+    from shared.delivery_trace import (
+        trace_delivery_task,
+        take_delivery_trace,
+        delivery_reason,
+    )
+
 import asyncio
 import copy
 import datetime as dt
@@ -10,10 +23,8 @@ from astrbot.api import logger
 
 try:
     from ..config import (
-        config_get,
         migrate_default_group_config,
         migrate_group_content_policy,
-        parse_config_bool,
     )
     from ..shared import (
         TweetItem,
@@ -47,10 +58,8 @@ try:
     from .runner_status import SchedulerStatusMixin
 except ImportError:
     from config import (
-        config_get,
         migrate_default_group_config,
         migrate_group_content_policy,
-        parse_config_bool,
     )
     from scheduler.config import (
         ScheduleGroup,
@@ -137,7 +146,7 @@ class NitterTweetScheduler(
         self._last_interval_slots: dict[str, int] = {}
         self._daily_slots: dict[str, set[str]] = {}
         self._last_daily_check: dict[str, dt.datetime] = {}
-        self._startup_schedule_seeded: set[str] = set()
+        self._schedule_plans: dict[str, tuple[int, tuple[tuple[int, int], ...]]] = {}
         self._last_enabled_state: bool | None = None
         # 最近一次检查完成的 Unix 时间戳（含手动与定时）；未执行过为 None。
         # 仅供 WebUI 总览展示，进程重启后重置。
@@ -148,7 +157,6 @@ class NitterTweetScheduler(
         self._storage_ready = asyncio.Event()
         self._storage_init_error = ""
         self._migration_done = False
-        self._startup_checks_done = False
         self._plugin_reenabled = plugin_reenabled
         self._init_push_control()
 
@@ -211,7 +219,10 @@ class NitterTweetScheduler(
                 except asyncio.CancelledError:
                     pass
         except Exception as exc:
-            logger.warning(f"[NitterTweets] 批量重推任务停止时异常: {exc}")
+            safe_block_log(
+                "warning",
+                f"[NitterTweets] 批量重推任务停止时异常: {type(exc).__name__}",
+            )
         finally:
             self._replay_batch_task = None
 
@@ -232,15 +243,7 @@ class NitterTweetScheduler(
 
         while True:
             try:
-                await self._sync_push_switch()
-                if self.schedule_enabled:
-                    if not self._startup_checks_done:
-                        await self._run_startup_checks()
-                        self._startup_checks_done = True
-                    self._log_enabled_state(True)
-                    await self._tick()
-                else:
-                    self._log_enabled_state(False)
+                await self._tick()
             except asyncio.CancelledError:
                 break
             except Exception as exc:
@@ -255,11 +258,9 @@ class NitterTweetScheduler(
 
     @property
     def schedule_enabled(self) -> bool:
-        config_enabled = parse_config_bool(
-            config_get(self.config, "schedule_enabled", False), False
-        )
-        return config_enabled and any(
-            group.enabled for group in self._schedule_groups(log_invalid_targets=False)
+        return any(
+            group.enabled and group.has_schedule
+            for group in self._schedule_groups(log_invalid_targets=False)
         )
 
     def _log_verbose_info(self, message: str) -> None:
@@ -321,28 +322,20 @@ class NitterTweetScheduler(
     def _log_check_result(
         self, result: ScheduledCheckResult, duration_ms: float | None = None
     ) -> None:
-        recovered_sources = 0
         for source, attempts in result.source_attempts.items():
             if len(attempts) > 1:
-                if any(
-                    item.partition("=")[2].startswith(("失败", "跳过"))
-                    for item in attempts
-                ) and any(item.endswith("=成功") for item in attempts):
-                    recovered_sources += 1
                 safe_block_log(
                     "debug",
                     f"[NitterTweets] 抓取完整轨迹: group={result.group_id}, "
                     f"source={source}, attempts={' ➔ '.join(attempts)}",
                 )
-        if recovered_sources and not result.needs_attention:
-            safe_block_log(
-                "warning",
-                f"[NitterTweets] 抓取来源异常，后备已恢复: group={result.group_id}, "
-                f"恢复源数={recovered_sources}，原因见本轮任务摘要",
-            )
+        trace = take_delivery_trace()
+        summary = result.format_structured_task_log(
+            duration_ms=duration_ms, delivery_trace=trace
+        )
         safe_block_log(
-            "warning" if result.needs_attention else "info",
-            result.format_structured_task_log(duration_ms=duration_ms),
+            "warning" if result.needs_attention or trace.warnings else "info",
+            summary,
         )
 
     def _log_enabled_state(self, enabled: bool) -> None:
@@ -350,16 +343,23 @@ class NitterTweetScheduler(
             return
         self._last_enabled_state = enabled
         if enabled:
-            self._log_verbose_info("[NitterTweets] 调度器已启用: schedule_enabled=true")
+            self._log_verbose_info("[NitterTweets] 调度器已启用分组计划")
         else:
-            self._log_verbose_info(
-                "[NitterTweets] 调度器已闲置: schedule_enabled=false"
-            )
+            self._log_verbose_info("[NitterTweets] 调度器闲置，暂无启用的定时计划")
 
     async def _tick(self) -> None:
-        for group in self._schedule_groups(log_invalid_targets=False):
-            if not group.enabled:
-                continue
+        groups = [
+            group
+            for group in self._schedule_groups(log_invalid_targets=False)
+            if group.enabled and group.has_schedule
+        ]
+        self._log_enabled_state(bool(groups))
+        for gid in self._schedule_plans.keys() - {group.group_id for group in groups}:
+            self._schedule_plans.pop(gid)
+            self._last_interval_slots.pop(gid, None)
+            self._last_daily_check.pop(gid, None)
+            self._daily_slots.pop(gid, None)
+        for group in groups:
             now = dt.datetime.now(CN_TZ)
             reasons = self._scheduled_reasons(group, now)
             if reasons:
@@ -372,63 +372,17 @@ class NitterTweetScheduler(
                     group_name=group.group_id,
                 )
 
-    async def _run_startup_checks(self, now: dt.datetime | None = None) -> None:
-        """Run one serialized startup check for each eligible enabled group."""
-        groups = self._schedule_groups(log_invalid_targets=False)
-        anchor_now = now if now is not None else dt.datetime.now(CN_TZ)
-        for group in groups:
-            if not group.enabled:
-                continue
-
-            group_now = anchor_now
-            self._startup_schedule_seeded.add(group.group_id)
-            if not group.check_on_startup:
-                self._seed_schedule_slots(group, group_now)
-                continue
-
-            source_count = len(group.account_keys)
-            target_count = len(group.targets)
-            if not source_count or not target_count:
-                missing = "订阅源" if not source_count else "有效推送目标"
-                logger.info(
-                    "[NitterTweets] 启动首检跳过: "
-                    f"group_id={group.group_id}, group_type={group.group_type}, "
-                    f"sources={source_count}, targets={target_count}, "
-                    f"reason=startup, missing={missing}"
-                )
-                self._seed_schedule_slots(group, group_now)
-                continue
-
-            try:
-                await self.run_check(reason="startup", group_name=group.group_id)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                logger.error(
-                    "[NitterTweets] 启动首检异常: "
-                    f"group_id={group.group_id}, group_type={group.group_type}, "
-                    f"sources={source_count}, targets={target_count}, "
-                    f"reason=startup, error={exc}",
-                    exc_info=True,
-                )
-            finally:
-                # Anchor after the check so a long startup fetch cannot cause the
-                # same interval/daily slot to fire again on the first tick.
-                self._seed_schedule_slots(
-                    group,
-                    anchor_now if now is not None else dt.datetime.now(CN_TZ),
-                )
-
     def _scheduled_reasons(self, group: ScheduleGroup, now: dt.datetime) -> list[str]:
         reasons: list[str] = []
         group_id = group.group_id
 
-        if group_id not in self._startup_schedule_seeded:
-            self._startup_schedule_seeded.add(group_id)
+        plan = (group.check_interval_minutes, tuple(group.daily_check_times))
+        if self._schedule_plans.get(group_id) != plan:
+            self._schedule_plans[group_id] = plan
             self._seed_schedule_slots(group, now)
             return reasons
 
-        if group.interval_check_enabled:
+        if group.check_interval_minutes > 0:
             interval_minutes = group.check_interval_minutes
             slot = int(now.timestamp() // (interval_minutes * 60))
             if slot != self._last_interval_slots.get(group_id):
@@ -456,7 +410,7 @@ class NitterTweetScheduler(
 
     def _seed_schedule_slots(self, group: ScheduleGroup, now: dt.datetime) -> None:
         group_id = group.group_id
-        if group.interval_check_enabled:
+        if group.check_interval_minutes > 0:
             interval_minutes = group.check_interval_minutes
             self._last_interval_slots[group_id] = int(
                 now.timestamp() // (interval_minutes * 60)
@@ -473,7 +427,7 @@ class NitterTweetScheduler(
         group_id = group.group_id
         now = dt.datetime.now(CN_TZ)
 
-        if group.interval_check_enabled and "interval:" in reason:
+        if group.check_interval_minutes > 0 and "interval:" in reason:
             interval_minutes = group.check_interval_minutes
             slot = int(now.timestamp() // (interval_minutes * 60))
             self._last_interval_slots[group_id] = slot
@@ -486,6 +440,7 @@ class NitterTweetScheduler(
                     daily_slots.add(slot_key)
             self._last_daily_check[group_id] = now
 
+    @trace_delivery_task
     async def run_check(
         self,
         reason: str = "manual",
@@ -531,7 +486,6 @@ class NitterTweetScheduler(
             else:
                 async with self._check_lock:
                     current_group = self._schedule_group(group.group_id)
-                    await self._sync_push_switch()
                     blocked = self._push_block_reason(group.group_id)
                     if current_group is None or blocked or self._push_stopping:
                         result = self._new_check_result(reason, group, target_override)
@@ -575,7 +529,7 @@ class NitterTweetScheduler(
     @staticmethod
     def _is_observable_check_reason(reason: str) -> bool:
         normalized = str(reason or "").strip().lower()
-        return normalized == "startup" or normalized.startswith("manual")
+        return normalized.startswith("manual")
 
     async def replay_push_history(
         self,
@@ -645,15 +599,6 @@ class NitterTweetScheduler(
             }
 
         replay_tweet = copy.deepcopy(record.tweet)
-        translator_enabled = bool(getattr(self.translator, "enabled", False))
-        if not translator_enabled:
-            replay_tweet.translation = ""
-            replay_tweet.ai_warnings = [
-                warning
-                for warning in replay_tweet.ai_warnings
-                if "翻译" not in str(warning)
-            ]
-
         batch = PendingTweetBatch(
             username=record.username,
             instance=record.instance,
@@ -673,15 +618,16 @@ class NitterTweetScheduler(
             ),
         )
         try:
-            if translator_enabled:
-                await self.translator.attach_translations(
-                    batch.tweets, targets[0] if targets else None
-                )
+            await self._translate_subscription(
+                batch.tweets,
+                targets[0] if targets else None,
+                enabled=group.translate_enabled,
+            )
             await self.media.attach_media(batch.tweets)
         except Exception as exc:
-            logger.warning(
-                "[NitterTweets] 重新推送媒体准备失败，继续发送文本: "
-                f"record={record_id}, error={exc}"
+            safe_block_log(
+                "warning",
+                f"[NitterTweets] 重新推送媒体准备失败，继续发送文本: record={record_id}, error={type(exc).__name__}",
             )
         except BaseException:
             await self._cleanup_batch_media(batch)
@@ -732,9 +678,10 @@ class NitterTweetScheduler(
                         )
                 except Exception as exc:
                     failed_targets[target] = str(exc)
-                    logger.warning(
+                    safe_block_log(
+                        "warning",
                         "[NitterTweets] 重新推送失败: "
-                        f"record={record_id}, target={target}, error={exc}"
+                        f"record={record_id}, error={delivery_reason(exc)}",
                     )
                 if target_index < len(targets) - 1 and group.send_target_interval > 0:
                     await asyncio.sleep(group.send_target_interval)
@@ -936,9 +883,9 @@ class NitterTweetScheduler(
     ) -> None:
         started = time.perf_counter()
         total_records = sum(len(records) for _group, records, _targets in group_plans)
-        logger.info(
-            "[NitterTweets] 批量重推开始: "
-            f"groups={len(group_plans)}, records={total_records}"
+        safe_block_log(
+            "info",
+            f"[NitterTweets] 批量重推开始: groups={len(group_plans)}, records={total_records}",
         )
         try:
             for group, records, targets in group_plans:
@@ -947,22 +894,22 @@ class NitterTweetScheduler(
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
-                    logger.error(
-                        "[NitterTweets] 批量重推分组异常，继续其余分组: "
-                        f"group_id={group.group_id}, error={exc}",
-                        exc_info=True,
+                    safe_block_log(
+                        "error",
+                        f"[NitterTweets] 批量重推分组异常，继续其余分组: group_id={group.group_id}, error={type(exc).__name__}",
                     )
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            logger.error(f"[NitterTweets] 批量重推异常终止: error={exc}", exc_info=True)
+            safe_block_log(
+                "error", f"[NitterTweets] 批量重推异常终止: error={type(exc).__name__}"
+            )
         finally:
             self._replay_inflight_ids.difference_update(inflight_ids)
             duration_ms = (time.perf_counter() - started) * 1000
-            logger.info(
-                "[NitterTweets] 批量重推结束: "
-                f"groups={len(group_plans)}, records={total_records}, "
-                f"duration_ms={duration_ms:.1f}"
+            safe_block_log(
+                "info",
+                f"[NitterTweets] 批量重推结束: groups={len(group_plans)}, records={total_records}, duration_ms={duration_ms:.1f}",
             )
 
     async def _replay_push_history_group(
@@ -1002,16 +949,6 @@ class NitterTweetScheduler(
 
         # Replay is an explicit recovery action: always send the complete
         # tweet regardless of the current group mode (same as single replay).
-        translator_enabled = bool(getattr(self.translator, "enabled", False))
-        if not translator_enabled:
-            for batch in batches:
-                for tweet in batch.tweets:
-                    tweet.translation = ""
-                    tweet.ai_warnings = [
-                        warning
-                        for warning in tweet.ai_warnings
-                        if "翻译" not in str(warning)
-                    ]
         group_label = self._push_group_label(group)
         omit_status_url = bool(getattr(group, "omit_status_url", True))
         hide_original_when_translated = bool(
@@ -1023,15 +960,16 @@ class NitterTweetScheduler(
         failed_targets: dict[str, str] = {}
         try:
             try:
-                if translator_enabled:
-                    await self.translator.attach_translations(
-                        all_tweets, targets[0] if targets else None
-                    )
+                await self._translate_subscription(
+                    all_tweets,
+                    targets[0] if targets else None,
+                    enabled=group.translate_enabled,
+                )
                 await self.media.attach_media(all_tweets)
             except Exception as exc:
-                logger.warning(
-                    "[NitterTweets] 批量重推媒体准备失败，继续发送文本: "
-                    f"group={group.group_id}, records={len(all_tweets)}, error={exc}"
+                safe_block_log(
+                    "warning",
+                    f"[NitterTweets] 批量重推媒体准备失败，继续发送文本: group={group.group_id}, records={len(all_tweets)}, error={type(exc).__name__}",
                 )
             except BaseException:
                 await self._cleanup_batch_media_many(batches)
@@ -1058,9 +996,10 @@ class NitterTweetScheduler(
                         )
                 except Exception as exc:
                     failed_targets[target] = str(exc)
-                    logger.warning(
+                    safe_block_log(
+                        "warning",
                         "[NitterTweets] 批量重推失败: "
-                        f"group={group.group_id}, target={target}, error={exc}"
+                        f"group={group.group_id}, error={delivery_reason(exc)}",
                     )
                 if target_index < len(targets) - 1 and group.send_target_interval > 0:
                     await asyncio.sleep(group.send_target_interval)
@@ -1068,12 +1007,9 @@ class NitterTweetScheduler(
             await self._cleanup_batch_media_many(batches)
 
         duration_ms = (time.perf_counter() - started) * 1000
-        logger.info(
-            "[NitterTweets] 批量重推分组完成: "
-            f"group_id={group.group_id}, group_type={group.group_type}, "
-            f"sources={len(batches)}, records={len(all_tweets)}, "
-            f"targets={len(targets)}, success_targets={success_targets}, "
-            f"failed_targets={len(failed_targets)}, duration_ms={duration_ms:.1f}"
+        safe_block_log(
+            "info",
+            f"[NitterTweets] 批量重推分组完成: group_id={group.group_id}, group_type={group.group_type}, sources={len(batches)}, records={len(all_tweets)}, targets={len(targets)}, success_targets={success_targets}, failed_targets={len(failed_targets)}, duration_ms={duration_ms:.1f}",
         )
 
     def _new_check_result(
@@ -1355,6 +1291,15 @@ class NitterTweetScheduler(
                     continue
 
                 instance = fetch_result.instance
+                instances = getattr(self.nitter, "instances", ())
+                if (
+                    instance
+                    and isinstance(instances, (tuple, list))
+                    and instance in instances
+                ):
+                    result.source_instance_numbers[username] = (
+                        instances.index(instance) + 1
+                    )
                 tweets = fetch_result.tweets
                 result.retweet_filtered += fetch_result.retweet_filtered
                 result.source_statuses[username] = fetch_result.fetch_status or (

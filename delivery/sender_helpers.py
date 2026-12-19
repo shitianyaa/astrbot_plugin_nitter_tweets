@@ -11,7 +11,13 @@
 
 from __future__ import annotations
 
-from astrbot.api import logger
+try:
+    from ..shared.observability import safe_block_log
+    from ..shared.delivery_trace import delivery_reason
+except ImportError:
+    from shared.observability import safe_block_log
+    from shared.delivery_trace import delivery_reason
+
 
 try:
     from ..rendering import TweetBatch
@@ -112,7 +118,10 @@ class SenderHelpersMixin:
         try:
             callback(count)
         except Exception as exc:
-            logger.warning(f"[NitterTweets] 手动发送进度回调失败: {exc}")
+            safe_block_log(
+                "warning",
+                f"[NitterTweets] 手动发送进度回调失败: {delivery_reason(exc)}",
+            )
 
     @staticmethod
     def _notify_delivered(callback, count: int) -> None:
@@ -121,7 +130,10 @@ class SenderHelpersMixin:
         try:
             callback(count)
         except Exception as exc:
-            logger.warning(f"[NitterTweets] 手动发送分段进度回调失败: {exc}")
+            safe_block_log(
+                "warning",
+                f"[NitterTweets] 手动发送分段进度回调失败: {delivery_reason(exc)}",
+            )
 
     @staticmethod
     async def _send_chunked_bool(chunks, send_chunk) -> bool:

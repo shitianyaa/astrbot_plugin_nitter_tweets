@@ -1,8 +1,7 @@
 """每日/间隔检查槽位的触发与记账。
 
 每日检查以 `_last_daily_check` 为基准判断“是否跨过了配置时刻”。启动时必须
-先锚定基准，否则基准为 None 会让所有已配置时刻在第一轮全部命中，绕过
-check_on_startup，并在启动后立刻触发一批检查。
+先锚定基准，否则基准为 None 会让所有已配置时刻在第一轮全部命中，在启动后立刻触发一批检查。
 """
 
 from __future__ import annotations
@@ -18,7 +17,7 @@ from scheduler.runner import CN_TZ, NitterTweetScheduler
 
 def _scheduler() -> NitterTweetScheduler:
     scheduler = NitterTweetScheduler.__new__(NitterTweetScheduler)
-    scheduler._startup_schedule_seeded = set()
+    scheduler._schedule_plans = {}
     scheduler._last_interval_slots = {}
     scheduler._daily_slots = {}
     scheduler._last_daily_check = {}
@@ -28,43 +27,15 @@ def _scheduler() -> NitterTweetScheduler:
 
 def _group(
     *,
-    check_on_startup: bool = False,
     interval: bool = False,
     daily_times: list[tuple[int, int]] | None = None,
 ) -> SimpleNamespace:
     times = daily_times if daily_times is not None else [(9, 0), (21, 0)]
     return SimpleNamespace(
         group_id="g1",
-        check_on_startup=check_on_startup,
-        interval_check_enabled=interval,
-        check_interval_minutes=30,
+        check_interval_minutes=30 if interval else 0,
         daily_check_enabled=bool(times),
         daily_check_times=times,
-    )
-
-
-def _startup_group(
-    group_id: str,
-    group_type: str,
-    *,
-    interval: bool = False,
-    daily_times: list[tuple[int, int]] | None = None,
-    sources: list[str] | None = None,
-    targets: list[str] | None = None,
-) -> SimpleNamespace:
-    times = daily_times if daily_times is not None else []
-    return SimpleNamespace(
-        group_id=group_id,
-        name=group_id,
-        enabled=True,
-        group_type=group_type,
-        check_on_startup=True,
-        interval_check_enabled=interval,
-        check_interval_minutes=30,
-        daily_check_enabled=bool(times),
-        daily_check_times=times,
-        account_keys=list([group_id] if sources is None else sources),
-        targets=list(["telegram:FriendMessage:1"] if targets is None else targets),
     )
 
 
@@ -74,7 +45,14 @@ def _at(hour: int, minute: int, second: int = 0) -> dt.datetime:
 
 def _storage_gate_scheduler():
     scheduler = NitterTweetScheduler.__new__(NitterTweetScheduler)
-    group = _startup_group("g1", "blogger")
+    group = SimpleNamespace(
+        group_id="g1",
+        name="g1",
+        group_type="blogger",
+        enabled=True,
+        account_keys=["g1"],
+        targets=["telegram:FriendMessage:1"],
+    )
     scheduler._migration_done = False
     scheduler._storage_init_lock = asyncio.Lock()
     scheduler._storage_ready = asyncio.Event()
@@ -82,14 +60,13 @@ def _storage_gate_scheduler():
     scheduler._check_lock = asyncio.Lock()
     scheduler._schedule_groups = lambda **_kwargs: [group]
     scheduler._schedule_group = lambda _name, **_kwargs: group
-    scheduler.config = {"schedule_enabled": True}
+    scheduler.config = {}
     scheduler._plugin_reenabled = False
     scheduler._init_push_control()
     scheduler.storage = SimpleNamespace(
         migrate_and_sync=AsyncMock(),
         recover_schedule_deliveries=AsyncMock(return_value={}),
         get_push_pauses=AsyncMock(return_value=(False, set())),
-        sync_push_switch=AsyncMock(),
     )
     scheduler._new_check_result = lambda reason, selected, _target=None: (
         ScheduledCheckResult(
@@ -122,13 +99,6 @@ def test_daily_times_do_not_all_fire_after_startup():
     # 第二轮不再走启动分支，若基准未锚定这里会补出全部每日时刻。
     assert scheduler._scheduled_reasons(group, _at(14, 0, 30)) == []
     assert scheduler._scheduled_reasons(group, _at(20, 59)) == []
-
-
-def test_daily_times_do_not_fire_at_startup_with_check_on_startup():
-    scheduler = _scheduler()
-    group = _group(check_on_startup=True)
-
-    assert scheduler._scheduled_reasons(group, _at(14, 0)) == []
 
 
 def test_daily_fires_once_when_configured_time_passes():
@@ -164,9 +134,8 @@ def test_startup_seeding_suppresses_first_interval_round():
 
 def test_interval_reason_repeats_until_consumed():
     scheduler = _scheduler()
-    group = _group(interval=True, check_on_startup=True, daily_times=[])
+    group = _group(interval=True, daily_times=[])
 
-    # 首次槽位现在由独立 startup 检查负责，普通槽位初始化不立即触发。
     assert scheduler._scheduled_reasons(group, _at(14, 0)) == []
     assert scheduler._scheduled_reasons(group, _at(14, 1)) == []
 
@@ -174,63 +143,41 @@ def test_interval_reason_repeats_until_consumed():
     assert scheduler._last_interval_slots[group.group_id] is not None
 
 
-def test_startup_checks_cover_daily_interval_and_unscheduled_groups_serially():
+def test_zero_interval_allows_daily_or_manual_only():
     scheduler = _scheduler()
-    groups = [
-        _startup_group("daily", "tag", daily_times=[(9, 0)]),
-        _startup_group("interval", "blogger", interval=True),
-        _startup_group("manual", "list"),
+    group = _group(daily_times=[])
+    assert scheduler._scheduled_reasons(group, _at(12, 0)) == []
+    assert scheduler._scheduled_reasons(group, _at(20, 0)) == []
+    scheduler._consume_schedule_slots(group, "interval:30m")
+    assert not scheduler._last_interval_slots
+
+
+def test_distinct_group_intervals_and_daily_share_one_check():
+    scheduler = _scheduler()
+    a = _group(interval=True, daily_times=[(14, 30)])
+    b = _group(interval=True, daily_times=[])
+    b.group_id = "g2"
+    b.check_interval_minutes = 5
+    for group in (a, b):
+        assert not scheduler._scheduled_reasons(group, _at(14, 0))
+    assert scheduler._scheduled_reasons(b, _at(14, 5)) == ["interval:5m"]
+    assert not scheduler._scheduled_reasons(a, _at(14, 5))
+    assert scheduler._scheduled_reasons(a, _at(14, 30)) == [
+        "interval:30m",
+        "daily:14:30",
     ]
-    scheduler._schedule_groups = lambda **_kwargs: groups
-    calls = []
-
-    async def fake_run_check(*, reason, group_name, **_kwargs):
-        calls.append((reason, group_name))
-
-    scheduler.run_check = fake_run_check
-    asyncio.run(scheduler._run_startup_checks(_at(14, 0)))
-
-    assert calls == [
-        ("startup", "daily"),
-        ("startup", "interval"),
-        ("startup", "manual"),
-    ]
-    for group in groups:
-        assert scheduler._scheduled_reasons(group, _at(14, 0)) == []
 
 
-def test_startup_check_skips_incomplete_group_and_seeds_slots():
+def test_edit_interval_seeds_new_slots_without_immediate_check():
     scheduler = _scheduler()
-    group = _startup_group(
-        "incomplete",
-        "list",
-        interval=True,
-        sources=[],
-    )
-    scheduler._schedule_groups = lambda **_kwargs: [group]
-    calls = []
-
-    async def fake_run_check(*, reason, group_name, **_kwargs):
-        calls.append((reason, group_name))
-
-    scheduler.run_check = fake_run_check
-    asyncio.run(scheduler._run_startup_checks(_at(14, 0)))
-
-    assert calls == []
-    assert scheduler._scheduled_reasons(group, _at(14, 0)) == []
-
-
-def test_startup_check_disabled_only_seeds_slots():
-    scheduler = _scheduler()
-    group = _startup_group("disabled", "blogger", interval=True)
-    group.check_on_startup = False
-    scheduler._schedule_groups = lambda **_kwargs: [group]
-    scheduler.run_check = AsyncMock()
-
-    asyncio.run(scheduler._run_startup_checks(_at(14, 0)))
-
-    scheduler.run_check.assert_not_awaited()
-    assert scheduler._scheduled_reasons(group, _at(14, 0)) == []
+    group = _group(interval=True, daily_times=[])
+    assert not scheduler._scheduled_reasons(group, _at(14, 0))
+    group.check_interval_minutes = 5
+    assert not scheduler._scheduled_reasons(group, _at(14, 1))
+    assert scheduler._scheduled_reasons(group, _at(14, 5)) == ["interval:5m"]
+    group.daily_check_times = [(12, 0)]
+    group.daily_check_enabled = True
+    assert not scheduler._scheduled_reasons(group, _at(14, 7))
 
 
 def test_storage_initialization_is_shared_by_concurrent_waiters():
@@ -303,20 +250,20 @@ def test_storage_initialization_failure_skips_fetch_and_send():
     asyncio.run(scenario())
 
 
-def test_startup_check_waits_for_existing_manual_check_lock():
+def test_manual_check_waits_for_existing_manual_check_lock():
     async def scenario():
         scheduler, group = _storage_gate_scheduler()
         scheduler._migration_done = True
         scheduler._storage_ready.set()
         await scheduler._check_lock.acquire()
-        startup = asyncio.create_task(
-            scheduler.run_check(reason="startup", group_name=group.group_id)
+        manual = asyncio.create_task(
+            scheduler.run_check(reason="manual_command", group_name=group.group_id)
         )
         await asyncio.sleep(0)
-        assert not startup.done()
+        assert not manual.done()
         scheduler._check_lock.release()
 
-        result = await startup
+        result = await manual
         assert result.skipped_reason == ""
         scheduler._run_check_unlocked.assert_awaited_once()
 

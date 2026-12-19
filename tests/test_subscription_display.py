@@ -13,6 +13,7 @@ from scheduler.runner import NitterTweetScheduler
 from scheduler.runner_send import SchedulerSendMixin
 from scheduler.runner_status import SchedulerStatusMixin
 from shared import TweetItem, format_subscription_count, format_subscription_source
+from storage import PushHistoryRecord
 
 
 def _tweet(status_id: str = "1") -> TweetItem:
@@ -278,7 +279,7 @@ def test_tag_query_ending_in_numeric_segment_is_not_treated_as_tweet_suffix():
 
 
 def test_history_serialization_uses_list_subscription_source():
-    record = SimpleNamespace(
+    record = PushHistoryRecord(
         id=1,
         group_id="lists1",
         username="list:2081623084780671084",
@@ -305,6 +306,7 @@ def test_history_serialization_uses_list_subscription_source():
     )
 
     assert rows[0]["group_type"] == "list"
+    assert rows[0]["author_username"] == "nasa"
     assert rows[0]["subscription_source"] == "List 2081623084780671084"
     assert "@list:" not in rows[0]["subscription_source"]
 

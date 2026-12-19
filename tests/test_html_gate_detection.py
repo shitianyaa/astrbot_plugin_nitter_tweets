@@ -1,44 +1,40 @@
 from __future__ import annotations
 
+import pytest
+
 from media_support.html_backend.modes import classify_page
 
 
-def test_classify_page_accepts_timeline_content():
-    html = (
-        b"<!DOCTYPE html><html><body>"
-        b'<div class="timeline-item"><div class="tweet-content">ok</div></div>'
-        b"</body></html>"
-    )
-    assert classify_page(html) == "ok"
+@pytest.mark.parametrize(
+    "body,expected",
+    [
+        (b'<div class="timeline-item"><div class="tweet-content">ok</div></div>', "ok"),
+        (b'<div class="timeline">No items found</div>', "ok"),
+        (b'<div class="error-panel">User not found</div>', "error"),
+        (
+            b'<div class="timeline"></div><div class="error-panel">blocked</div>',
+            "error",
+        ),
+        (b"unexpected page", "other"),
+    ],
+    ids=[
+        "timeline",
+        "empty-timeline",
+        "error-panel",
+        "error-overrides-timeline",
+        "unknown",
+    ],
+)
+def test_classify_page_body(body, expected):
+    assert classify_page(b"<html><body>" + body + b"</body></html>") == expected
 
 
-def test_classify_page_accepts_empty_nitter_timeline():
-    html = b'<html><body><div class="timeline">No items found</div></body></html>'
-    assert classify_page(html) == "ok"
-
-
-def test_classify_page_rejects_login_and_maintenance_titles():
+@pytest.mark.parametrize("title", [b"Login - Nitter", b"Maintenance", b"Access Denied"])
+def test_classify_page_rejects_error_title(title):
     assert (
-        classify_page(b"<html><head><title>Login - Nitter</title></head></html>")
+        classify_page(b"<html><head><title>" + title + b"</title></head></html>")
         == "error"
     )
-    assert (
-        classify_page(b"<html><head><title>Maintenance</title></head></html>")
-        == "error"
-    )
-    assert (
-        classify_page(b"<html><head><title>Access Denied</title></head></html>")
-        == "error"
-    )
-
-
-def test_classify_page_rejects_nitter_error_panel():
-    html = b'<html><body><div class="error-panel">User not found</div></body></html>'
-    assert classify_page(html) == "error"
-
-
-def test_classify_page_marks_generic_html_as_other():
-    assert classify_page(b"<html><body>unexpected page</body></html>") == "other"
 
 
 def test_classify_page_marks_blank_body_as_empty():
@@ -84,11 +80,3 @@ def test_cloudflare_interstitial_without_timeline_is_not_ok():
         b'<body><script src="/cdn-cgi/challenge-platform/x.js"></script></body></html>'
     )
     assert classify_page(html) in {"error", "other"}
-
-
-def test_error_panel_still_wins_over_timeline_markup():
-    html = (
-        b'<html><body><div class="timeline"></div>'
-        b'<div class="error-panel">blocked</div></body></html>'
-    )
-    assert classify_page(html) == "error"

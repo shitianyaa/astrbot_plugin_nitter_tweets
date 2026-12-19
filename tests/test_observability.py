@@ -29,6 +29,8 @@ def test_sanitize_sensitive_text_masks_credentials():
     assert "Bearer ***" in sanitize_sensitive_text(
         "Authorization: Bearer my_secret_token_123"
     )
+    assert "encoded" not in sanitize_sensitive_text("Authorization: Basic encoded")
+    assert "private" not in sanitize_diagnostic("socks5://localhost:1080/private")
     assert "***" in sanitize_sensitive_text("api_key: g2a_secret_abc123")
     assert "http://***@example.com" in sanitize_sensitive_text(
         "http://user:password@example.com"
@@ -73,8 +75,10 @@ def test_safe_task_log_formats_structured_multiline_chinese_block(monkeypatch):
     assert message.startswith("[NitterTweets] 推文检查任务完成")
     assert "  分组名称: 我的关注 (group_1)" in message
     assert "  订阅类型: Twitter List" in message
-    assert "  生效实例: nitter.tiekoetter.com" in message
-    assert "  轮换轨迹: nitter.top[429] ➔ nitter.tiekoetter.com[成功]" in message
+    label = message.split("生效实例: ")[1].splitlines()[0]
+    assert label.startswith("实例#")
+    assert f"[429] ➔ {label}[成功]" in message
+    assert "nitter." not in message
     assert "  推文统计: 新推文 1 条; 实际发送 1 条; 过滤转发 6 条" in message
     assert "  推送结果: 成功推送 1/1 个目标" in message
     assert "  执行状态: 成功" in message
@@ -137,10 +141,8 @@ def test_safe_log_formats_single_line_diagnostic_event(monkeypatch):
 
     assert mock_logger.info.called
     (message,) = mock_logger.info.call_args.args
-    assert (
-        message
-        == "[NitterTweets] event=host_failover | from_host=nitter.top | to_host=nitter.tiekoetter.com | reason=HTTP_429"
-    )
+    assert "from_host=实例#" in message and "to_host=实例#" in message
+    assert "nitter." not in message and "reason=HTTP_429" in message
 
 
 def test_emit_covers_all_level_names_and_unknown_falls_back_to_info(monkeypatch):
@@ -177,19 +179,19 @@ def test_emit_covers_all_level_names_and_unknown_falls_back_to_info(monkeypatch)
 def test_manual_log_ai_skipped_when_translation_disabled(monkeypatch):
     """Manual path: translator.enabled=False suppresses all per-tweet AI logs."""
     mock_logger = MagicMock()
-    monkeypatch.setattr("command_handlers.manual.logger", mock_logger)
+    monkeypatch.setattr("shared.observability.logger", mock_logger)
 
     host = ManualCommandMixin()
     host.translator = SimpleNamespace(enabled=False)
 
     host._log_ai_process_results("test", [MagicMock(), MagicMock()], None)
-    mock_logger.info.assert_not_called()
+    mock_logger.debug.assert_not_called()
 
 
 def test_manual_log_ai_emits_when_translation_enabled(monkeypatch):
     """Manual path: translator.enabled=True still logs per-tweet AI summaries."""
     mock_logger = MagicMock()
-    monkeypatch.setattr("command_handlers.manual.logger", mock_logger)
+    monkeypatch.setattr("shared.observability.logger", mock_logger)
     monkeypatch.setattr(
         "command_handlers.manual.format_ai_tweet_summary",
         lambda *a, **kw: "dummy",
@@ -199,11 +201,12 @@ def test_manual_log_ai_emits_when_translation_enabled(monkeypatch):
     host.translator = SimpleNamespace(enabled=True)
 
     host._log_ai_process_results("test", [MagicMock()], None)
-    assert mock_logger.info.call_count == 1
+    assert mock_logger.debug.call_count == 1
+    mock_logger.info.assert_not_called()
 
 
 def test_scheduler_log_ai_skipped_when_translation_disabled(monkeypatch):
-    """Scheduler path: translator.enabled=False suppresses per-tweet AI logs."""
+    """A group without a translation report emits no AI logs."""
     mock_logger = MagicMock()
     monkeypatch.setattr("shared.observability.logger", mock_logger)
     monkeypatch.setattr(
@@ -229,30 +232,16 @@ def test_scheduler_log_ai_debug_does_not_flush_main_ring(monkeypatch):
     log_buffer.clear()
     log_buffer.append("warning", ["keep warning"])
     runner = SchedulerSendMixin()
-    runner.translator = SimpleNamespace(enabled=True)
-    runner._log_ai_process_results("test", [MagicMock()], None)
+    runner.translator = SimpleNamespace(enabled=False)
+    runner._log_ai_process_results("test", [MagicMock()], MagicMock())
     mock_logger.info.assert_not_called()
     assert log_buffer.snapshot()[0]["lines"] == ["keep warning"]
     assert log_buffer.snapshot(ring="debug")[0]["lines"] == ["done"]
+    assert "done" in str(mock_logger.debug.call_args_list)
     log_buffer.clear()
 
 
-def test_scheduler_log_ai_emits_debug_when_translation_enabled(monkeypatch):
-    mock_logger = MagicMock()
-    monkeypatch.setattr("shared.observability.logger", mock_logger)
-    monkeypatch.setattr(
-        "scheduler.runner_send.format_ai_tweet_summary",
-        lambda *a, **kw: "dummy",
-    )
-
-    runner = SchedulerSendMixin()
-    runner.translator = SimpleNamespace(enabled=True)
-    runner._log_ai_process_results("test", [MagicMock(), MagicMock()], None)
-    assert mock_logger.debug.call_count == 2
-    mock_logger.info.assert_not_called()
-
-
-def test_safe_block_log_redacts_secrets_sessions_and_preserves_lines(monkeypatch):
+def test_safe_block_log_preserves_session_and_redacts_credentials(monkeypatch):
     from shared import log_buffer
     from shared.observability import safe_block_log
 
@@ -268,7 +257,8 @@ def test_safe_block_log_redacts_secrets_sessions_and_preserves_lines(monkeypatch
     text = "\n".join(entry["lines"])
     assert entry["lines"][0] == "summary"
     assert entry["lines"][1].startswith("  token=***")
-    for secret in ("hidden", "internal.example", "secret_cookie", "secret_session"):
+    assert "target=telegram:FriendMessage:secret_session" in text
+    for secret in ("hidden", "internal.example", "secret_cookie"):
         assert secret not in text
     mock_logger.error.assert_called_once_with(text, exc_info=True)
     log_buffer.clear()
@@ -331,7 +321,7 @@ def test_safe_task_log_redacts_instance_urls_in_instance_trace_and_error(monkeyp
         "任务失败",
         operation="fetch",
         instance="https://my-internal.nitter.corp:8443",
-        failover_trace="https://h1.lan[429] ➔ https://h2.lan[500]",
+        failover_trace="https://h1.lan[429] ➔ https://[fd00::7]:8000[500]",
         error_detail="Timeout connecting to https://secret.backend:8080/api?token=abc",
     )
 
@@ -339,11 +329,11 @@ def test_safe_task_log_redacts_instance_urls_in_instance_trace_and_error(monkeyp
     (message,) = mock_logger.warning.call_args.args
     assert "https://my-internal.nitter.corp:8443" not in message
     assert "https://h1.lan" not in message
-    assert "https://h2.lan" not in message
+    assert "fd00::7" not in message
     assert "https://secret.backend:8080" not in message
     assert "token=abc" not in message
-    assert "生效实例: 实例地址" in message
-    assert "轮换轨迹: 实例地址 ➔ 实例地址" in message
+    assert "生效实例: 实例#" in message
+    assert "[429] ➔ 实例#" in message and "[500]" in message
     assert "失败详情: Timeout connecting to 实例地址" in message
 
 
@@ -426,29 +416,162 @@ def test_no_watch_queries_has_chinese_label():
     assert "检查跳过: 未配置 watch_queries" in msg.splitlines()
 
 
-def test_scheduler_log_fxtwitter_instance_and_fallback_trace():
-    """Verify FxTwitter instance and fallback trace in structured scheduler logs."""
-    res_fx = ScheduledCheckResult(
-        reason="interval:20m",
-        group_id="g1",
-        group_name="测试组",
-        group_type="blogger",
+def test_primary_fetch_has_no_fallback_trace():
+    result = ScheduledCheckResult(
+        reason="interval",
         users=["alice"],
         source_attempts={"alice": ["FxTwitter=成功"]},
     )
-    log_fx = res_fx.format_structured_task_log()
-    assert "生效实例: FxTwitter" in log_fx
-    assert "轮换轨迹" not in log_fx
+    summary = result.format_structured_task_log()
+    assert "生效实例: FxTwitter" in summary
+    assert "轮换轨迹" not in summary
 
-    res_fallback = ScheduledCheckResult(
-        reason="interval:20m",
-        group_id="g1",
-        group_name="测试组",
-        group_type="blogger",
-        users=["bob"],
-        source_attempts={"bob": ["FxTwitter=失败", "Nitter=成功"]},
+
+def test_log_destinations_keep_diagnostics_without_media_or_credentials(monkeypatch):
+    from shared.observability import safe_block_log
+
+    host, ring = MagicMock(), MagicMock()
+    monkeypatch.setattr("shared.observability.logger", host)
+    monkeypatch.setattr("shared.observability.log_buffer.append", ring)
+    secret = (
+        "base64://YWJj+123== data:image/png;base64,XXYZ ZGVm\nR0hJ JEU=, "
+        "bot:GroupMessage:98765 target=54321 https://private.example/path "
+        "https://x.com/sky/status/1?token=hidden-token Cookie: hidden-session"
     )
-    log_fallback = res_fallback.format_structured_task_log()
-    assert "生效实例: Nitter" in log_fallback
-    assert "轮换轨迹" in log_fallback
-    assert "FxTwitter[失败] ➔ Nitter[成功]" in log_fallback
+    for text in [
+        secret,
+        r"C:\Users\private\cache.jpg",
+        "/srv/private/cache.gif",
+        "file:///private/cache.png",
+    ]:
+        safe_block_log("warning", text)
+        safe_log("debug", "failure", error=text)
+        safe_task_log("warning", "失败", warning_detail=text)
+    for dest in (host, ring):
+        output = str(dest.mock_calls)
+        for value in (
+            "YWJj",
+            "XXYZ",
+            "ZGVm",
+            "R0hJ",
+            "JEU",
+            "private.example",
+            "hidden-session",
+            "hidden-token",
+        ):
+            assert value not in output
+        for value in (
+            "bot:GroupMessage:98765",
+            "target=54321",
+            "cache.jpg",
+            "/srv/private/cache.gif",
+            "file:///private/cache.png",
+            "https://x.com/sky/status/1",
+        ):
+            assert value in output
+
+
+def test_delivery_trace_isolated_between_tasks_and_previews():
+    import asyncio
+    from shared.delivery_trace import (
+        record_warning,
+        take_delivery_trace,
+        trace_delivery_task,
+    )
+
+    @trace_delivery_task
+    async def check(reason):
+        record_warning(reason)
+        await asyncio.sleep(0)
+        assert take_delivery_trace().warnings == {reason}
+        assert not take_delivery_trace().lines()
+
+    async def run():
+        await asyncio.gather(check("图片未送达"), check("送达待核实"))
+        assert not take_delivery_trace().lines()
+
+    asyncio.run(run())
+
+
+def test_scheduled_summary_distinguishes_recovery_from_partial_delivery():
+    from shared.delivery_trace import DeliveryTrace
+
+    result = ScheduledCheckResult(reason="interval", users=["nasa"])
+    trace = DeliveryTrace(routes={"OneBot 合并转发"}, recoveries={"本地路径 → Base64"})
+    summary = result.format_structured_task_log(delivery_trace=trace)
+    assert "发送方式: OneBot 合并转发" in summary
+    assert "传输恢复: 本地路径 → Base64" in summary
+    assert "执行状态: 正常完成" in summary
+    trace.warnings.add("部分内容未送达")
+    summary = result.format_structured_task_log(delivery_trace=trace)
+    assert "执行状态: 需关注" in summary
+    assert "投递提示: 部分内容未送达" in summary
+    assert "正常完成" not in summary
+
+
+def test_uncertain_preview_does_not_claim_success(monkeypatch):
+    from shared.delivery_trace import DeliveryTrace
+
+    logger = MagicMock()
+    monkeypatch.setattr("shared.observability.logger", logger)
+    safe_task_log(
+        "info",
+        "推文链接解析完成",
+        sent_count=1,
+        target_success_ratio="1/1",
+        result_status="成功",
+        delivery_trace=DeliveryTrace(warnings={"送达待核实"}),
+    )
+    text = logger.warning.call_args.args[0]
+    assert "送达待核实" in text
+    assert "已提交 1 条" in text
+    assert "实际发送" not in text
+    assert "成功" not in text
+
+
+def test_failed_fetch_avoids_false_no_update_and_repeated_reasons():
+    attempts = [
+        "FxTwitter=失败: HTTP 500",
+        "单账号RSS=失败: HTTP 404; HTTP 429",
+        "HTML=失败: cooldown",
+    ]
+    result = ScheduledCheckResult(
+        reason="interval",
+        users=["alice"],
+        failed_users={"alice": "; ".join(reversed(attempts[1:]))},
+        source_attempts={"alice": attempts},
+    )
+    summary = result.format_structured_task_log()
+    assert "无新推文" not in summary
+    assert "未能确认更新" in summary
+    assert "未触发推送（抓取失败）" in summary
+    assert summary.count("HTTP 429") == 1
+    result.users.append("bob")
+    result.no_new_users.append("bob")
+    result.failed_users["alice"] = "独立错误"
+    summary = result.format_structured_task_log()
+    assert "部分来源抓取失败" in summary
+    assert "独立错误" in summary
+
+
+def test_recovered_fetch_has_one_info_summary(monkeypatch):
+    from scheduler.runner import NitterTweetScheduler
+
+    logger = MagicMock()
+    monkeypatch.setattr("shared.observability.logger", logger)
+    result = ScheduledCheckResult(
+        reason="interval",
+        users=["alice"],
+        source_attempts={"alice": ["FxTwitter=失败: HTTP 500", "单账号RSS=成功"]},
+        source_instance_numbers={"alice": 2},
+    )
+    object.__new__(NitterTweetScheduler)._log_check_result(result)
+    logger.warning.assert_not_called()
+    logger.info.assert_called_once()
+    message = logger.info.call_args.args[0]
+    assert "正常完成（已恢复）" in message
+    assert "生效实例: Nitter #2" in message
+    assert "轮换轨迹" in message and message.index("FxTwitter") < message.index(
+        "单账号RSS"
+    )
+    assert "HTTP 500" in message

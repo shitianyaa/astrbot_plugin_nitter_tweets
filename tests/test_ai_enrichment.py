@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -19,7 +21,7 @@ class _Context:
         return "provider"
 
     async def llm_generate(self, **kwargs):
-        del kwargs
+        self.prompt = kwargs["prompt"]
         self.llm_calls += 1
         return SimpleNamespace(completion_text="translated")
 
@@ -56,18 +58,103 @@ async def test_empty_tweet_body_skips_provider_and_llm(text):
 
 
 @pytest.mark.asyncio
-async def test_non_empty_tweet_body_still_calls_llm():
+@pytest.mark.parametrize(
+    "text",
+    [
+        "#GirlsFrontline",
+        "#少女前线 #ドルフロ",
+        "＠username ＃GirlsFrontline ❤️",
+        "@username #GirlsFrontline https://example.org/hello",
+        "❤️❤️❤️❤️❤️",
+        "123456789",
+    ],
+)
+async def test_no_translatable_text_skips_model(text):
+    context = _Context()
+    tweet = TweetItem(text=text, link="", published="")
+    report = await _translator(context).attach_translations([tweet], "manual")
+    assert report.skipped == 1
+    assert not tweet.translation
+    assert context.provider_calls == context.llm_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_translation_preserves_tags_and_default_prompt():
     context = _Context()
     translator = _translator(context)
-    tweet = TweetItem(
-        text="hello world",
-        link="https://x.com/user/status/1",
-        published="2026-07-29 15:15:37",
+    schema = json.loads(
+        (Path(__file__).parents[1] / "_conf_schema.json").read_text(encoding="utf8")
     )
-
-    report = await translator.attach_translations([tweet], "telegram:GroupMessage:1")
-
-    assert context.provider_calls == 1
-    assert context.llm_calls == 1
+    assert (
+        translator.prompt_template
+        == schema["ai_translation"]["items"]["translate_prompt"]["default"]
+    )
+    text = "#GirlsFrontline Happy birthday!"
+    tweet = TweetItem(text=text, link="", published="")
+    report = await translator.attach_translations([tweet], "manual")
+    assert context.prompt.endswith(text)
+    assert context.provider_calls == context.llm_calls == 1
     assert tweet.translation == "translated"
     assert report.translated == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("manual", [True, False])
+@pytest.mark.parametrize("subscription", [True, False])
+async def test_group_and_manual_translation_are_independent(manual, subscription):
+    import asyncio
+
+    context = _Context()
+    translator = TweetTranslator(context, {"translate_enabled": manual})
+    tweets = [
+        TweetItem(
+            text="a long English sentence",
+            link=f"https://x.com/user/status/{i}",
+            published="",
+        )
+        for i in (1, 2)
+    ]
+    await asyncio.gather(
+        translator.attach_translations([tweets[0]], "manual"),
+        translator.attach_translations(
+            [tweets[1]], "subscription", enabled=subscription
+        ),
+    )
+    assert [bool(tweet.translation) for tweet in tweets] == [manual, subscription]
+    assert translator.enabled is manual
+    assert context.llm_calls == int(manual) + int(subscription)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error", [TimeoutError("secret-response"), RuntimeError("secret-response")]
+)
+async def test_group_translation_failures_use_safe_logs(monkeypatch, error):
+    from unittest.mock import AsyncMock, MagicMock
+
+    host, ring = MagicMock(), MagicMock()
+    monkeypatch.setattr("shared.observability.logger", host)
+    monkeypatch.setattr("shared.observability.log_buffer.append", ring)
+    context = _Context()
+    context.llm_generate = AsyncMock(side_effect=error)
+    translator = TweetTranslator(
+        context,
+        {
+            "translate_enabled": False,
+            "translation_provider_id": "example https://secret.host/api?token=abc",
+        },
+    )
+    tweets = [
+        TweetItem(
+            text="This tweet has a long English message.",
+            link=f"https://x.com/u/status/{i}",
+            published="",
+        )
+        for i in [1, 2]
+    ]
+    report = await translator.attach_translations(tweets, enabled=True)
+    assert report.failed == 2
+    for dest in [host, ring]:
+        text = str(dest.mock_calls)
+        assert "provider=example" in text
+        assert "secret" not in text and "token=abc" not in text

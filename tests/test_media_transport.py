@@ -591,7 +591,10 @@ def test_forward_ladder_is_empty_for_non_onebot_adapter(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_forward_retry_rebuilds_nodes_with_base64(tmp_path):
+@pytest.mark.parametrize(
+    "error", ["cannot read file", "retcode=100 ENOENT copyfile no message receipt"]
+)
+async def test_forward_retry_rebuilds_nodes_with_base64(tmp_path, error):
     sender = TweetSender({})
     adapter = OneBotDeliveryAdapter(sender, _onebot_profile())
     tweets = [_tweet_with(_image(tmp_path))]
@@ -605,31 +608,13 @@ async def test_forward_retry_rebuilds_nodes_with_base64(tmp_path):
         lambda: adapter,
         tweets,
         rebuild_and_send=rebuild_and_send,
-        last_error=RuntimeError("cannot read file"),
+        last_error=RuntimeError(error),
     )
 
     assert result is True
-    segment, encoding = seen[0]
+    [(segment, encoding)] = seen
     assert encoding == MediaEncoding.BASE64
     assert segment["data"]["file"].startswith("base64://")
-
-
-@pytest.mark.asyncio
-async def test_forward_retry_skips_payload_rejection(tmp_path):
-    """retcode 1200 是体积问题，换 base64 只会更大，直接让位给拆分。"""
-    sender = TweetSender({})
-    adapter = OneBotDeliveryAdapter(sender, _onebot_profile())
-    rebuild_and_send = AsyncMock(return_value=True)
-
-    result = await sender._retry_forward_with_transport(
-        lambda: adapter,
-        [_tweet_with(_image(tmp_path))],
-        rebuild_and_send=rebuild_and_send,
-        last_error=RuntimeError("send failed retcode=1200"),
-    )
-
-    assert result is None
-    rebuild_and_send.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -652,6 +637,76 @@ async def test_forward_retry_is_inert_without_policy(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure",
+    [
+        RuntimeError("send failed retcode=1200"),
+        RuntimeError("retcode=1200 res_id failed"),
+        RuntimeError("retcode=100 no message receipt"),
+        RuntimeError("Timeout: NTEvent serviceAndMethod:sendMsg"),
+        SendAttempt(False, retryable=True, rejected=True, error="content rejected"),
+    ],
+)
+async def test_rejection_skips_transport_retry(tmp_path, failure):
+    sender = TweetSender({})
+    send = AsyncMock()
+    reason = "last_attempt" if isinstance(failure, SendAttempt) else "last_error"
+    result = await sender._retry_forward_with_transport(
+        lambda: OneBotDeliveryAdapter(sender, _onebot_profile()),
+        [_tweet_with(_image(tmp_path))],
+        rebuild_and_send=send,
+        **{reason: failure},
+    )
+    assert result is None
+    send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "kind,attempt",
+    [
+        ("failed", SendAttempt(success=False)),
+        (
+            "uncertain",
+            SendAttempt(
+                success=False, retryable=False, uncertain=True, error="timed out"
+            ),
+        ),
+        ("rejected", SendAttempt(success=False, rejected=True)),
+        (
+            "rejected",
+            SendAttempt(
+                success=False,
+                retryable=True,
+                rejected=True,
+                forward_rejected=True,
+                error="retcode=100 no message receipt",
+            ),
+        ),
+    ],
+    ids=["failure", "uncertain", "rejection", "forward-rejection"],
+)
+async def test_forward_retry_terminal_result_and_log(
+    tmp_path, monkeypatch, kind, attempt
+):
+    sender = TweetSender({})
+    adapter = OneBotDeliveryAdapter(sender, _onebot_profile())
+    log = MagicMock()
+    monkeypatch.setattr("delivery.sender_transport.safe_log", log)
+    send = AsyncMock(return_value=attempt)
+    result = await sender._retry_forward_with_transport(
+        lambda: adapter,
+        [_tweet_with(_image(tmp_path))],
+        rebuild_and_send=send,
+        last_error=RuntimeError("cannot read file"),
+    )
+    assert log.call_args.kwargs["status"] == kind
+    assert result is attempt
+    send.assert_awaited_once()
+    assert send.await_args.args[1] == MediaEncoding.BASE64
+
+
+@pytest.mark.asyncio
 async def test_forward_url_builder_gates_each_media_host():
     """URL 档是整份 payload 共用的，但白名单必须逐个媒体再判一次。
 
@@ -670,3 +725,35 @@ async def test_forward_url_builder_gates_each_media_host():
 
     assert builder(allowed) is not None
     assert builder(blocked) is None
+
+
+@pytest.mark.asyncio
+async def test_forward_base64_filters_each_file_before_reading(tmp_path, monkeypatch):
+    sender = TweetSender({})
+    sender.transport_policy = _policy(base64_max_bytes=1024)
+    image = _image(tmp_path, size=1024)
+    video = _video(tmp_path, size=1025)
+    tweets = [_tweet_with(image), _tweet_with(video)]
+    read = MagicMock(return_value="base64://YWJj")
+    monkeypatch.setattr("delivery.sender_transport.read_base64_payload", read)
+    builder = await sender._forward_segment_builder(tweets, MediaEncoding.BASE64)
+    read.assert_called_once_with(str(image.path))
+    assert builder(image)["data"]["file"] == "base64://YWJj"
+    assert builder(video) is None
+    assert sender.renderer.raw_media(video, builder)["data"]["file"].startswith(
+        "file://"
+    )
+
+
+def test_policy_diagnostics_explain_skips_without_urls(tmp_path, monkeypatch):
+    adapter = OneBotDeliveryAdapter(TweetSender({}), _onebot_profile())
+    log = MagicMock()
+    monkeypatch.setattr("delivery.sender_transport.safe_log", log)
+    adapter.media_transport_ladder(
+        _video(tmp_path, size=9 * 1024 * 1024, url=XDOWN_VIDEO)
+    )
+    assert [c.kwargs["status"] for c in log.call_args_list] == [
+        "over_limit",
+        "not_allowed",
+    ]
+    assert XDOWN_VIDEO not in str(log.mock_calls)

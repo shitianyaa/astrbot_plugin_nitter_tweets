@@ -293,138 +293,69 @@ async def test_manual_sequential_returns_confirmed_prefix_on_send_failure(monkey
 
 
 @pytest.mark.asyncio
-async def test_manual_search_cancel_keeps_only_unsent_suffix(monkeypatch):
+@pytest.mark.parametrize(
+    "merged,origin,error,match",
+    [
+        (False, "telegram:GroupMessage:1", asyncio.CancelledError, None),
+        (True, "aiocqhttp:GroupMessage:1", RuntimeError, "second chunk failed"),
+    ],
+    ids=["sequential-cancel", "merged-error"],
+)
+async def test_manual_search_keeps_only_unsent_suffix(
+    monkeypatch, merged, origin, error, match
+):
     monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    tweets = [
+        SimpleNamespace(
+            status_id=sid,
+            link=f"https://x.com/u/status/{sid}",
+            text=text,
+            media=[],
+            translation="",
+            media_warnings=[],
+            ai_warnings=[],
+        )
+        for sid, text in [("1", "one"), ("2", "two")]
+    ]
 
     class Host(ManualCommandMixin):
         def __init__(self):
             self.config = _Cfg()
-            self.default_limit = 2
-            self.search_default_limit = 2
+            self.default_limit = self.search_default_limit = 2
             self.search_max_limit = 10
             self.search_cooldown_seconds = 0
             self._cooldowns = {}
             self._search_session_store = SearchSessionStore()
             self.sender = MagicMock()
-            self.sender.should_merge_for_event = MagicMock(return_value=False)
+            self.sender.should_merge_for_event.return_value = merged
             self.media = MagicMock()
-            self.media.cleanup_after_send = MagicMock()
-            self.calls = 0
             self.nitter = SimpleNamespace(
                 search=lambda query, limit, max_pages=3, **kw: (
                     "https://nitter.example",
-                    [
-                        SimpleNamespace(
-                            status_id="1",
-                            link="https://x.com/u/status/1",
-                            text="one",
-                            media=[],
-                            translation="",
-                            media_warnings=[],
-                            ai_warnings=[],
-                        ),
-                        SimpleNamespace(
-                            status_id="2",
-                            link="https://x.com/u/status/2",
-                            text="two",
-                            media=[],
-                            translation="",
-                            media_warnings=[],
-                            ai_warnings=[],
-                        ),
-                    ],
-                ),
+                    tweets,
+                )
             )
 
         async def _prepare_manual_tweets(self, *args, **kwargs):
             return []
 
-        async def _send_manual_tweets_with_fallback(self, *args, **kwargs):
-            self.calls += 1
-            if self.calls == 2:
-                raise asyncio.CancelledError()
-            return True
+    async def fail_second_chunk(*args, **kwargs):
+        kwargs["on_sent_progress"](1)
+        raise RuntimeError("second chunk failed")
 
     host = Host()
+    host._send_manual_tweets_with_fallback = AsyncMock(
+        side_effect=fail_second_chunk if merged else [True, asyncio.CancelledError()]
+    )
     event = MagicMock()
-    event.unified_msg_origin = "telegram:GroupMessage:1"
+    event.unified_msg_origin = origin
     event.send = AsyncMock()
     event.plain_result.side_effect = lambda value: value
 
-    with pytest.raises(asyncio.CancelledError):
+    with pytest.raises(error, match=match):
         await host._cmd_tweet_search_impl(event, "#foo 2")
 
-    buffer = host._search_session_store.get(
-        event.unified_msg_origin,
-        "#foo",
-    )
-    assert buffer is not None
-    assert [item.status_id for item in buffer.items.values()] == ["2"]
-
-
-@pytest.mark.asyncio
-async def test_manual_search_merged_error_keeps_only_unsent_suffix(monkeypatch):
-    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
-
-    class Host(ManualCommandMixin):
-        def __init__(self):
-            self.config = _Cfg()
-            self.default_limit = 2
-            self.search_default_limit = 2
-            self.search_max_limit = 10
-            self.search_cooldown_seconds = 0
-            self._cooldowns = {}
-            self._search_session_store = SearchSessionStore()
-            self.sender = MagicMock()
-            self.sender.should_merge_for_event = MagicMock(return_value=True)
-            self.media = MagicMock()
-            self.media.cleanup_after_send = MagicMock()
-            self.nitter = SimpleNamespace(
-                search=lambda query, limit, max_pages=3, **kw: (
-                    "https://nitter.example",
-                    [
-                        SimpleNamespace(
-                            status_id="1",
-                            link="https://x.com/u/status/1",
-                            text="one",
-                            media=[],
-                            translation="",
-                            media_warnings=[],
-                            ai_warnings=[],
-                        ),
-                        SimpleNamespace(
-                            status_id="2",
-                            link="https://x.com/u/status/2",
-                            text="two",
-                            media=[],
-                            translation="",
-                            media_warnings=[],
-                            ai_warnings=[],
-                        ),
-                    ],
-                ),
-            )
-
-        async def _prepare_manual_tweets(self, *args, **kwargs):
-            return []
-
-        async def _send_manual_tweets_with_fallback(self, *args, **kwargs):
-            kwargs["on_sent_progress"](1)
-            raise RuntimeError("second chunk failed")
-
-    host = Host()
-    event = MagicMock()
-    event.unified_msg_origin = "aiocqhttp:GroupMessage:1"
-    event.send = AsyncMock()
-    event.plain_result.side_effect = lambda value: value
-
-    with pytest.raises(RuntimeError, match="second chunk failed"):
-        await host._cmd_tweet_search_impl(event, "#foo 2")
-
-    buffer = host._search_session_store.get(
-        event.unified_msg_origin,
-        "#foo",
-    )
+    buffer = host._search_session_store.get(origin, "#foo")
     assert buffer is not None
     assert [item.status_id for item in buffer.items.values()] == ["2"]
 
@@ -464,3 +395,46 @@ async def test_manual_none_send_result_remains_legacy_success(monkeypatch):
         await host._send_tweets_response(event, "u", "https://nitter.example", [tweet])
         == 1
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "with_media,expected", [(False, "成功（已恢复）"), (True, "部分送达")]
+)
+async def test_manual_final_status_after_plain_recovery(
+    monkeypatch, with_media, expected
+):
+    from delivery import TweetSender
+    from shared.delivery_trace import trace_delivery_task, take_delivery_trace
+    from shared.observability import safe_task_log
+    from shared import TweetItem, TweetMedia
+
+    log = MagicMock()
+    monkeypatch.setattr("shared.observability.logger", log)
+    host = ManualCommandMixin()
+    host.sender = TweetSender({})
+    host.sender._send_with_current_media_flags = AsyncMock(return_value=False)
+    event = MagicMock()
+    event.send = AsyncMock()
+    tweet = TweetItem(
+        text="hello",
+        published="",
+        link="https://x.com/u/status/1",
+        media=[TweetMedia(kind="image", url="pic")] if with_media else [],
+    )
+
+    @trace_delivery_task
+    async def run():
+        assert await host._send_manual_tweets_with_fallback(event, "u", "", [tweet])
+        safe_task_log(
+            "info",
+            "手动查询",
+            result_status="成功",
+            delivery_trace=take_delivery_trace(),
+        )
+
+    await run()
+    event.send.assert_awaited_once()
+    text = (log.warning if with_media else log.info).call_args.args[0]
+    assert f"执行状态: {expected}" in text
+    assert "纯文本补发" in text and "发送失败" not in text

@@ -14,7 +14,7 @@ from config.compat import (
     TARGET_BLOCKED_USERS_LIST_MIGRATION_KEY,
     migrate_legacy_grouped_config,
 )
-from config.subscriptions import set_import_group_queries
+from config.subscriptions import ensure_default_import_group, set_import_group_queries
 from main import NitterTweetsPlugin
 from media_support.client import NitterClient
 from media_support.html_backend.service import HtmlBackendConfig
@@ -862,14 +862,16 @@ def test_removed_tuning_and_group_overrides_are_cleaned_idempotently(tmp_path):
         not removed_basic
         & json.loads(path.read_text(encoding="utf-8-sig"))["basic"].keys()
     )
+    compat.migrate_group_schedule(config)
     group = config_get(config, "tweet_groups")[0]
+    assert group["check_interval_minutes"] == 30
+    assert group["notify_no_updates"] is False
     assert group["max_tweets_per_check"] == 7
     assert group["_baseline_reset_token"] == "persisted-request"
     assert (
         not {
             "check_on_startup",
-            "notify_no_updates",
-            "check_interval_minutes",
+            "interval_check_enabled",
             "send_target_interval",
             "send_user_interval",
         }
@@ -928,3 +930,23 @@ def test_retired_retry_values_are_ignored_without_migration():
         }
     )
     assert (client.retry_attempts, client.retry_delay_seconds) == (2, 5.0)
+
+
+def test_link_preview_source_schema_and_migration():
+    schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+    key = "link_preview_preferred_source"
+    item = schema["basic"]["items"][key]
+    assert item["default"] == "FxTwitter"
+    assert item["options"] == ["FxTwitter", "VxTwitter"]
+    config = {key: "VxTwitter"}
+    assert migrate_legacy_grouped_config(config)
+    assert config["basic"][key] == "VxTwitter"
+    assert compat.config_get(config, key) == "VxTwitter"
+
+
+def test_subscription_import_only_disables_new_default_group():
+    config = {"push": {"tweet_groups": []}}
+    reader = SchedulerConfigReader(config, None)
+    assert not ensure_default_import_group(config, reader).enabled
+    config["push"]["tweet_groups"][0]["enabled"] = True
+    assert ensure_default_import_group(config, reader).enabled

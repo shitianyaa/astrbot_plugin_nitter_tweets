@@ -314,6 +314,7 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
             {
                 "group_id": f"blogger_{mode}",
                 "group_type": "blogger",
+                "translate_enabled": True,
                 "filter_sensitive_enabled": enabled,
                 "max_tweets_per_check": 2 if enabled else 0,
                 "push_targets": ["telegram:FriendMessage:1"],
@@ -601,6 +602,59 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
             [(first, "success"), (pending, "uncertain"), (untouched, "success")],
         )
 
+    async def test_split_receipts_distinguish_recovery_and_skipped_targets(self):
+        targets = ["aiocqhttp:GroupMessage:1", "aiocqhttp:GroupMessage:2"]
+        config = {
+            "tweet_groups": [
+                {
+                    "group_id": "default",
+                    "watch_users": ["NASA"],
+                    "push_targets": targets,
+                }
+            ],
+            "merge_tweet_threshold": 1,
+            "forward_reject_plain_fallback_enabled": False,
+            "send_batch_summary_enabled": False,
+        }
+        nitter = _MultiUserNitter({"NASA": [self._make_tweet("NASA", "101")]})
+        scheduler = self._create_scheduler(
+            config, nitter=nitter, sender=TweetSender(config)
+        )
+        scheduler.context = types.SimpleNamespace(send_message=AsyncMock())
+        await scheduler.run_check()
+        nitter.tweets_by_user["NASA"][:0] = [
+            self._make_tweet("NASA", sid) for sid in ("103", "102")
+        ]
+        reject = RuntimeError("ActionFailed: retcode=100 no message receipt")
+        scheduler.context.send_message.side_effect = [
+            reject,
+            True,
+            True,
+            reject,
+            True,
+            reject,
+        ]
+        with patch("shared.observability.logger") as logger:
+            result = await scheduler.run_check()
+        logger.warning.assert_called_once()
+        message = logger.warning.call_args.args[0]
+        self.assertIn("疑似平台风控", message)
+        self.assertNotIn("平台拒收", message)
+        self.assertIn("拆分重试: 2 次", message)
+        self.assertIn("跳过投递: 1 次", message)
+        self.assertIn(targets[1], message)
+        self.assertEqual(result.pushed_target_successes, 1)
+        self.assertEqual(result.delivery_outcomes, {"success": 3, "skipped": 1})
+        summary = result.format_structured_task_log()
+        self.assertIn("完整送达 1 个目标，部分送达 1 个目标", summary)
+        self.assertIn("成功 3 次，跳过 1 次", summary)
+        rows = await scheduler.storage.get_push_history("default")
+        self.assertCountEqual(
+            [row.delivery_status for row in rows], ["success"] * 3 + ["partial_failed"]
+        )
+        await scheduler.run_check()
+        self.assertEqual(scheduler.context.send_message.await_count, 6)
+
     async def test_plain_fallback_keeps_partial_failure_in_scheduled_and_replay_history(
         self,
     ):
@@ -758,6 +812,62 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
                     [(row.status_id, row.delivery_status) for row in rows], expected
                 )
 
+    async def test_notice_is_scoped_and_manual_check_can_suppress_it(self):
+        groups = [
+            {
+                "group_id": key,
+                "enabled": True,
+                "watch_users": ["NASA"],
+                "notify_no_updates": key == "on",
+                "push_targets": ["telegram:FriendMessage:1"],
+            }
+            for key in ("on", "off")
+        ]
+        scheduler = self._create_scheduler(
+            {"tweet_groups": groups},
+            nitter=_MultiUserNitter({"NASA": [self._make_tweet("NASA", "100")]}),
+        )
+        scheduler._send_no_update_notice = AsyncMock()
+        for key in ("on", "off"):
+            await scheduler.run_check(reason="interval:30m", group_name=key)
+            await scheduler.run_check(reason="interval:30m", group_name=key)
+        await scheduler.run_check(
+            reason="manual_command", group_name="on", notify_no_updates=False
+        )
+        results = [
+            call.args[0] for call in scheduler._send_no_update_notice.await_args_list
+        ]
+        self.assertEqual([r.group_id for r in results], ["on", "on"])
+        self.assertTrue(results[0].initialized_users)
+        self.assertTrue(results[1].no_new_users)
+        results[1].failed_users["unavailable"] = "fetch failed"
+        self.assertFalse(results[1].has_visible_no_update())
+
+    async def test_resume_never_enables_a_disabled_group(self):
+        scheduler = self._create_scheduler(
+            {
+                "tweet_groups": [
+                    {
+                        "group_id": "disabled",
+                        "enabled": False,
+                        "watch_users": ["NASA"],
+                        "push_targets": ["telegram:FriendMessage:1"],
+                    }
+                ]
+            }
+        )
+        await scheduler.set_push_paused("disabled", True)
+        await scheduler.set_push_paused("", True)
+        await scheduler.set_push_paused("disabled", False)
+        self.assertEqual(await scheduler.storage.get_push_pauses(), (True, set()))
+        await scheduler.set_push_paused("disabled", True)
+        await scheduler.set_push_paused("", False)
+        self.assertEqual(await scheduler.storage.get_push_pauses(), (False, set()))
+        self.assertEqual(
+            (await scheduler.run_check(group_name="disabled")).skipped_reason,
+            "group_disabled",
+        )
+
     async def test_pause_cancels_media_and_survives_scheduler_restart(self):
         target = "telegram:FriendMessage:1"
         config = {
@@ -824,8 +934,8 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         original_prepare = scheduler._prepare_immediate_batch
         prepared_ids = []
 
-        async def prepare_and_pause(batch, target):
-            prepared = await original_prepare(batch, target)
+        async def prepare_and_pause(batch, target, **kwargs):
+            prepared = await original_prepare(batch, target, **kwargs)
             prepared_ids.extend(tweet.status_id for tweet in prepared.batch.tweets)
             await scheduler.set_push_paused("", True)
             return prepared
@@ -888,7 +998,7 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result.skipped_reason)
         self.assertEqual([item[3] for item in sender.sent], [["102"]])
 
-    async def test_global_switch_stops_next_target_and_reenable_skips_backlog(self):
+    async def test_group_disable_stops_next_target_and_reenable_skips_backlog(self):
         first = "telegram:FriendMessage:1"
         second = "telegram:FriendMessage:2"
         entered = asyncio.Event()
@@ -922,8 +1032,8 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         nitter.tweets_by_user["NASA"].insert(0, self._make_tweet("NASA", "102"))
         checking = asyncio.create_task(scheduler.run_check())
         await asyncio.wait_for(entered.wait(), 3)
-        config["schedule_enabled"] = False
-        await scheduler._sync_push_switch()
+        config["tweet_groups"][0]["enabled"] = False
+        await scheduler.storage.migrate_and_sync(scheduler._schedule_groups())
         release.set()
         await asyncio.wait_for(checking, 3)
         self.assertEqual(
@@ -934,7 +1044,8 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
             [(row.target_umo, row.delivery_status) for row in rows],
             [(first, "success")],
         )
-        config["schedule_enabled"] = True
+        config["tweet_groups"][0]["enabled"] = True
+        await scheduler.storage.migrate_and_sync(scheduler._schedule_groups())
         rebuilt = await scheduler.run_check()
         self.assertIn("NASA", rebuilt.baseline_rebuilt_users)
         self.assertEqual(len(sender.sent), 1)
@@ -944,35 +1055,6 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
             [(item[0], item[3]) for item in sender.sent[1:]],
             [(first, ["103"]), (second, ["103"])],
         )
-
-    async def test_global_switch_recovers_after_failed_off_sync(self):
-        config = {
-            "schedule_enabled": True,
-            "tweet_groups": [
-                {
-                    "group_id": "default",
-                    "watch_users": ["NASA"],
-                    "push_targets": ["telegram:FriendMessage:1"],
-                }
-            ],
-        }
-        nitter = _MultiUserNitter({"NASA": [self._make_tweet("NASA", "101")]})
-        scheduler = self._create_scheduler(config, nitter=nitter)
-        await scheduler.run_check()
-        config["schedule_enabled"] = False
-        with patch.object(
-            scheduler.storage, "sync_push_switch", side_effect=OSError("disk full")
-        ):
-            with self.assertRaises(OSError):
-                await scheduler._sync_push_switch()
-        nitter.tweets_by_user["NASA"].insert(0, self._make_tweet("NASA", "102"))
-        config["schedule_enabled"] = True
-        recovered = await scheduler.run_check()
-        self.assertIn("NASA", recovered.baseline_rebuilt_users)
-        self.assertEqual(scheduler.sender.sent, [])
-        nitter.tweets_by_user["NASA"].insert(0, self._make_tweet("NASA", "103"))
-        await scheduler.run_check()
-        self.assertEqual([item[3] for item in scheduler.sender.sent], [["103"]])
 
     async def test_cancel_during_merge_keeps_only_delivered_ids_from_partial_chunk(
         self,
@@ -1878,11 +1960,15 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
                     "watch_users": ["NASA"],
                     "push_targets": [target],
                     "hide_original_when_translated": False,
+                    "translate_enabled": True,
                 }
             ],
             "send_target_interval": 0,
         }
         scheduler = self._create_scheduler(config, nitter=nitter, sender=sender)
+        scheduler.translator.attach_translations = AsyncMock(
+            wraps=scheduler.translator.attach_translations
+        )
         await scheduler.storage.migrate_and_sync(
             scheduler._schedule_groups(log_invalid_targets=False)
         )
@@ -1898,6 +1984,7 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         record_id = rows[0].id
         result = await scheduler.replay_push_history(record_id, [target])
         self.assertTrue(result["success"])
+        self.assertEqual(scheduler.translator.attach_translations.await_count, 2)
         assert (
             sender.send_to_umo_with_outcome.await_args.kwargs[
                 "hide_original_when_translated"
@@ -1909,9 +1996,11 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         from config import config_get
 
         config_get(config, "tweet_groups")[0]["hide_original_when_translated"] = True
+        config_get(config, "tweet_groups")[0]["translate_enabled"] = False
         result = await scheduler.replay_push_history_batch([record_id])
         self.assertTrue(result["success"])
         await scheduler._replay_batch_task
+        self.assertEqual(scheduler.translator.attach_translations.await_count, 2)
         assert (
             sender.send_to_umo_with_outcome.await_args.kwargs[
                 "hide_original_when_translated"
@@ -3554,8 +3643,9 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
 
         result = await scheduler.run_check(reason="test_partial_media_complete")
 
-        self.assertEqual(result.pushed_target_successes, 1)
-        self.assertEqual(result.pushes[0].success_targets, 1)
+        self.assertEqual(result.pushed_target_successes, 0)
+        self.assertEqual(result.pushes[0].success_targets, 0)
+        self.assertIn("部分送达 1 个目标", result.format_structured_task_log())
         self.assertIn("201", await scheduler.storage.get_seen_ids("global", "NASA"))
         history = await scheduler.storage.get_push_history("global", "NASA")
         self.assertEqual(len(history), 1)
@@ -3775,13 +3865,14 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
             {
                 "schedule_enabled": True,
                 "send_image_attachments": True,
-                "notify_no_updates": True,
                 "send_batch_summary_enabled": True,
                 "merge_tweet_threshold": 2,
                 "tweet_groups": [
                     {
                         "group_id": "pure",
                         "enabled": True,
+                        "translate_enabled": True,
+                        "notify_no_updates": True,
                         "watch_users": ["NASA"],
                         "push_targets": [qq, tg],
                         "media_only_enabled": "仅媒体（不含文字）",
@@ -3853,6 +3944,7 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
                         "watch_users": ["NASA"],
                         "push_targets": [target],
                         "media_only_enabled": True,
+                        "translate_enabled": True,
                     }
                 ],
             },
@@ -4061,7 +4153,7 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
             active = 0
             max_active = 0
 
-            async def attach_translations(self, tweets, target):
+            async def attach_translations(self, tweets, target, *, enabled=True):
                 self.active += 1
                 self.max_active = max(self.max_active, self.active)
                 try:
@@ -4080,6 +4172,7 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
                 "tweet_groups": [
                     {
                         "group_id": "media",
+                        "translate_enabled": True,
                         "name": "媒体分组",
                         "enabled": True,
                         "watch_users": ["NASA"],

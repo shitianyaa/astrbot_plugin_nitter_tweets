@@ -79,18 +79,6 @@ class SQLiteScheduleMixin:
         for group in groups:
             self._apply_baseline_reset_unlocked(group, "", force=True)
 
-    def sync_push_switch(self, enabled: bool, groups: list[str]) -> None:
-        assert self.conn is not None
-        previous = self.conn.execute(
-            "SELECT value FROM meta WHERE key = 'push_switch'"
-        ).fetchone()
-        value = "1" if enabled else "0"
-        if previous is not None and previous[0] == value:
-            return
-        if enabled and previous is not None and previous[0] == "0":
-            self._reset_push_baselines_unlocked(groups)
-        self.set_meta("push_switch", value)
-
     def get_schedule_sources(self, group_id: str) -> dict[str, tuple[int, int]]:
         assert self.conn is not None
         return {

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 from urllib.request import Request
 
@@ -132,25 +133,81 @@ def _fx_username(author: Any) -> str:
     return normalize_username(author) if isinstance(author, str) else ""
 
 
-def _quote_from_fxtwitter(payload: dict[str, Any]) -> TweetQuote | None:
-    quote = payload.get("quote")
-    if not isinstance(quote, dict):
-        return None
-    author = _fx_username(quote.get("author"))
-    text = _extract_status_text(quote)
-    raw_url = str(quote.get("url") or "")
-    status = parse_status_link(raw_url)
-    if status is None:
-        status_id = str(quote.get("id") or quote.get("id_str") or "")
-        if status_id.isascii() and status_id.isdigit():
-            status = parse_status_link(
-                f"https://x.com/{author or 'i'}/status/{status_id}"
+def _sensitivity(*posts: dict[str, Any]) -> bool | None:
+    flags = [p.get("possibly_sensitive") for p in posts]
+    if any(flag is True for flag in flags):
+        return True
+    return False if any(flag is False for flag in flags) else None
+
+
+def _status_reference(
+    data: dict, author: str, fallback_url: str = ""
+) -> StatusLink | None:
+    for value in (data.get("tweetURL"), data.get("url"), fallback_url):
+        if value and (status := parse_status_link(str(value))):
+            return status
+    sid = str(data.get("tweetID") or data.get("id_str") or data.get("id") or "")
+    if sid.isascii() and sid.isdigit():
+        return parse_status_link(f"https://x.com/{author or 'i'}/status/{sid}")
+    return None
+
+
+def _preview_text(data: dict, has_media: bool) -> str:
+    text = _extract_status_text(data)
+    if not has_media:
+        return text
+    # Keep user links even when the only visible text is a short URL.
+    match = re.search(r"(?<!\S)https?://t\.co/[A-Za-z0-9]+$", text)
+    if not match:
+        return text
+    entities = data.get("entities")
+    if isinstance(entities, dict):
+
+        def listed(key: str) -> bool:
+            entries = entities.get(key)
+            return isinstance(entries, list) and any(
+                isinstance(item, dict) and item.get("url") == match.group()
+                for item in entries
             )
+
+        if listed("urls"):
+            return text
+        if listed("media"):
+            return text[: match.start()].rstrip()
+    if match.start() == 0:
+        return ""
+    visible = data.get("display_text_range")
+    if isinstance(visible, (list, tuple)) and len(visible) == 2:
+        end = visible[1]
+        if (
+            type(end) is int
+            and 0 <= end <= match.start()
+            and not text[end : match.start()].strip()
+        ):
+            return text[:end].rstrip()
+    return text
+
+
+def _quote_from_payload(
+    quote: dict, author: str, text: str, fallback_url: str = ""
+) -> TweetQuote | None:
+    status = _status_reference(quote, author, fallback_url)
     if status is None and not (author or text):
         return None
     if not author and status is not None and status.username != "i":
         author = status.username
-    return TweetQuote(author, text, status.canonical_url if status else "")
+    return TweetQuote(
+        author, text, status.canonical_url if status else "", _sensitivity(quote)
+    )
+
+
+def _quote_from_fxtwitter(payload: dict[str, Any]) -> TweetQuote | None:
+    quote = payload.get("quote")
+    if not isinstance(quote, dict):
+        return None
+    return _quote_from_payload(
+        quote, _fx_username(quote.get("author")), _extract_status_text(quote)
+    )
 
 
 def _is_fxtwitter_repost(payload: dict[str, Any]) -> bool:
@@ -343,6 +400,11 @@ def _candidates_from_fxtwitter(payload: dict[str, Any]) -> list[XdownMediaCandid
     return result
 
 
+def _vx_duration(item: dict) -> float | None:
+    millis = coerce_duration_seconds(item.get("duration_millis"))
+    return millis / 1000 if millis else duration_from_mapping(item)
+
+
 def _media_from_vxtwitter(payload: dict[str, Any]) -> list[TweetMedia]:
     result: list[TweetMedia] = []
     extended = payload.get("media_extended")
@@ -352,7 +414,7 @@ def _media_from_vxtwitter(payload: dict[str, Any]) -> list[TweetMedia]:
                 continue
             kind = _kind_from_type(str(item.get("type") or "image"))
             url = item.get("url") or item.get("thumbnail_url") or ""
-            duration = duration_from_mapping(item)
+            duration = _vx_duration(item)
             _append_media(result, kind=kind, url=str(url), duration_seconds=duration)
     if result:
         return result
@@ -374,7 +436,7 @@ def _candidates_from_vxtwitter(payload: dict[str, Any]) -> list[XdownMediaCandid
             url = str(item.get("url") or item.get("thumbnail_url") or "").strip()
             if not url:
                 continue
-            duration = duration_from_mapping(item)
+            duration = _vx_duration(item)
             res = (
                 extract_video_resolution("", url)
                 if kind in {"video", "dynamic"}
@@ -578,62 +640,105 @@ def _tweet_from_fx(link: StatusLink, data: dict[str, Any]) -> TweetItem | None:
         is_retweet=is_retweet,
         reposted_by=_fx_username(tw.get("reposted_by")),
         quote=quote,
-        possibly_sensitive=(
-            tw["possibly_sensitive"]
-            if isinstance(tw.get("possibly_sensitive"), bool)
-            else None
-        ),
+        possibly_sensitive=_sensitivity(tw),
+    )
+
+
+def _vx_author(data: dict) -> str:
+    return _fx_username(data.get("user_screen_name")) or _fx_username(
+        data.get("user_name")
     )
 
 
 def _tweet_from_vx(link: StatusLink, data: dict[str, Any]) -> TweetItem | None:
-    text = _extract_status_text(data)
-    username = str(
-        data.get("user_screen_name") or data.get("user_name") or link.username or ""
-    ).lstrip("@")
-    status_url = str(
-        data.get("tweetURL") or data.get("url") or link.canonical_url
-    ).strip()
-    published = format_tweet_published(
-        str(data.get("date") or data.get("created_at") or "").strip()
+    nested = data.get("retweet")
+    original = nested if isinstance(nested, dict) and nested else None
+    repost_url = str(data.get("retweetURL") or "")
+    is_repost = bool(original or parse_status_link(repost_url))
+    post = original or data
+    author = _vx_author(post)
+    status = (
+        _status_reference(original or {}, author if original else "", repost_url)
+        if is_repost
+        else None
     )
-    media = _media_from_vxtwitter(data)
-    candidates = _candidates_from_vxtwitter(data)
-    if not text and not media and not candidates:
+    if status and status.username.lower() == "i":
+        # An anonymous permalink identifies a post, not its author.
+        status = (
+            parse_status_link(f"https://x.com/{author}/status/{status.status_id}")
+            if original and author and author.lower() != "i"
+            else None
+        )
+    if status:
+        status_url = status.canonical_url
+    else:
+        outer = _vx_author(data)
+        if not outer or outer.lower() == "i":
+            outer = link.username
+        if is_repost and (not outer or outer.lower() == "i"):
+            return None
+        status_url = (
+            f"https://x.com/{outer}/status/{link.status_id}"
+            if outer
+            else link.canonical_url
+        )
+
+    media = _media_from_vxtwitter(post)
+    candidates = _candidates_from_vxtwitter(post)
+    text = _preview_text(post, bool(media))
+    quoted = post.get("qrt")
+    quoted = quoted if isinstance(quoted, dict) else {}
+    quote = _quote_from_payload(
+        quoted,
+        _vx_author(quoted),
+        _preview_text(
+            quoted, bool(quoted.get("media_extended") or quoted.get("mediaURLs"))
+        ),
+        str(post.get("qrtURL") or ""),
+    )
+    if not text and not media and not candidates and not quote:
         return None
-    if username:
-        status_url = f"https://x.com/{username}/status/{link.status_id}"
     return TweetItem(
         text=text,
         link=status_url,
-        published=published,
+        published=format_tweet_published(
+            str(post.get("date") or post.get("created_at") or "").strip()
+        ),
         media=media,
         media_candidates=candidates,
+        is_retweet=is_repost,
+        reposted_by=_vx_author(data) if status else "",
+        quote=quote,
+        possibly_sensitive=_sensitivity(data, post),
     )
 
 
 def _tweet_from_syndication(link: StatusLink, data: dict[str, Any]) -> TweetItem | None:
-    text = _extract_status_text(data)
-    user = data.get("user") if isinstance(data.get("user"), dict) else {}
-    username = str(user.get("screen_name") or link.username or "").lstrip("@")
-    published = format_tweet_published(str(data.get("created_at") or "").strip())
     media = _media_from_syndication(data)
     candidates = _candidates_from_syndication(data)
-    if not text and not media and not candidates:
+    text = _preview_text(data, bool(media))
+    username = _fx_username(data.get("user")) or link.username
+    published = format_tweet_published(str(data.get("created_at") or "").strip())
+    quoted = data.get("quoted_tweet") or data.get("quoted_status")
+    quote = None
+    if isinstance(quoted, dict):
+        quote = _quote_from_payload(
+            quoted,
+            _fx_username(quoted.get("user")),
+            _preview_text(quoted, bool(quoted.get("photos") or quoted.get("video"))),
+        )
+    if not text and not media and not candidates and not quote:
         return None
-    status_url = (
-        f"https://x.com/{username}/status/{link.status_id}"
-        if username
-        else link.canonical_url
-    )
-    sensitive = data.get("possibly_sensitive")
     return TweetItem(
         text=text,
-        link=status_url,
+        link=f"https://x.com/{username}/status/{link.status_id}"
+        if username
+        else link.canonical_url,
         published=published,
         media=media,
         media_candidates=candidates,
-        possibly_sensitive=sensitive if isinstance(sensitive, bool) else None,
+        quote=quote,
+        possibly_sensitive=_sensitivity(data),
     )
 
 
@@ -662,41 +767,47 @@ def resolve_status_tweet(
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
     media_quality: str = "high",
     proxy_url: str | None = None,
+    preferred_source: str = "FxTwitter",
+    source_trace: list[str] | None = None,
 ) -> TweetItem:
     """Resolve one status link; raise StatusResolveError on total failure."""
     user = link.username or "i"
     sid = link.status_id
     sources = [
         (
-            "fxtwitter",
+            "FxTwitter",
             f"https://api.fxtwitter.com/{user}/status/{sid}",
             _tweet_from_fx,
         ),
         (
-            "vxtwitter",
+            "VxTwitter",
             f"https://api.vxtwitter.com/{user}/status/{sid}",
             _tweet_from_vx,
         ),
         (
-            "syndication",
+            "Syndication",
             f"https://cdn.syndication.twimg.com/tweet-result?id={sid}&token=x",
             _tweet_from_syndication,
         ),
     ]
+    if str(preferred_source).strip().casefold() == "vxtwitter":
+        sources[0], sources[1] = sources[1], sources[0]
     errors: list[str] = []
     for name, url, builder in sources:
+        if source_trace is not None:
+            source_trace.append(name)
         try:
             payload = _fetch_json(url, timeout=timeout, proxy_url=proxy_url)
             tweet = builder(link, payload)
             if tweet is None:
-                errors.append(f"{name}: empty")
+                errors.append(f"{name.lower()}: empty")
                 continue
             _apply_image_quality(tweet, media_quality)
             return tweet
         except HttpProxyConfigError as exc:
             raise StatusResolveError(str(exc.reason)) from exc
         except Exception as exc:
-            errors.append(f"{name}: {type(exc).__name__}")
+            errors.append(f"{name.lower()}: {type(exc).__name__}")
     raise StatusResolveError("; ".join(errors) or "resolve failed")
 
 
@@ -706,6 +817,8 @@ async def resolve_status_tweet_async(
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
     media_quality: str = "high",
     proxy_url: str | None = None,
+    preferred_source: str = "FxTwitter",
+    source_trace: list[str] | None = None,
 ) -> TweetItem:
     import asyncio
 
@@ -715,4 +828,6 @@ async def resolve_status_tweet_async(
         timeout=timeout,
         media_quality=media_quality,
         proxy_url=proxy_url,
+        preferred_source=preferred_source,
+        source_trace=source_trace,
     )

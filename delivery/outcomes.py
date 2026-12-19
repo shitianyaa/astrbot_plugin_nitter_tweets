@@ -25,6 +25,9 @@ class SendAttempt:
     #: 与 retryable=True 一起返回；消费方按 rejected 分支决定是否换字节重发，
     #: 不再靠 retryable=False 截断有损降级链。
     rejected: bool = False
+    #: 合并转发 payload 被拒收，可触发二分拆分；与普通内容拒收区分，
+    #: 避免把仅图片/媒体拒收扩大成合并转发拆分。
+    forward_rejected: bool = False
     error: str = ""
     warning: str = ""
 
@@ -169,8 +172,25 @@ def delivery_history_error(outcome) -> str:
     )
 
 
+def combine_warnings(*warnings: str) -> str:
+    return "; ".join(dict.fromkeys(w for w in warnings if w))
+
+
+def split_delivery_status(previous: str, part) -> str:
+    """Keep the worst final child result, excluding the superseded parent attempt."""
+    if previous == "uncertain" or delivery_uncertain(part):
+        return "uncertain"
+    if (
+        previous == "partial_failed"
+        or getattr(part, "omitted_videos", 0)
+        or delivery_history_status(part) != "success"
+    ):
+        return "partial_failed"
+    return "success"
+
+
 def delivery_is_complete(outcome) -> bool:
-    """Return whether an outcome counts as a successful delivery."""
+    """Whether processing completed, including handled partial deliveries."""
     return (
         bool(getattr(outcome, "success", False))
         and not delivery_uncertain(outcome)

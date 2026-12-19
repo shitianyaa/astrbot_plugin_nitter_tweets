@@ -12,6 +12,7 @@ try:
         redact_instance_urls,
         sanitize_diagnostic,
     )
+    from ..shared.delivery_trace import DeliveryTrace
     from ..shared.group_ids import DEFAULT_GROUP_NAME, GLOBAL_GROUP_ID
     from .formatting import _format_limited_values
 except ImportError:
@@ -23,6 +24,7 @@ except ImportError:
         redact_instance_urls,
         sanitize_diagnostic,
     )
+    from shared.delivery_trace import DeliveryTrace
     from shared.group_ids import DEFAULT_GROUP_NAME, GLOBAL_GROUP_ID
 
 if TYPE_CHECKING:
@@ -158,6 +160,7 @@ class ScheduledCheckResult:
     prepare_exhausted_details: list[str] = field(default_factory=list)
     stopped_stage: str = ""
     platform_submissions: int = 0
+    target_outcomes: dict[str, set[str]] = field(default_factory=dict)
     delivery_outcomes: Counter[str] = field(default_factory=Counter)
     cleared_delivery_intents: int = 0
     skipped_reason: str = ""
@@ -167,6 +170,7 @@ class ScheduledCheckResult:
     filtered_empty_users: list[str] = field(default_factory=list)
     failed_users: dict[str, str] = field(default_factory=dict)
     source_statuses: dict[str, str] = field(default_factory=dict)
+    source_instance_numbers: dict[str, int] = field(default_factory=dict)
     source_attempts: dict[str, list[str]] = field(default_factory=dict)
     baseline_rebuilt_users: dict[str, int] = field(default_factory=dict)
     baseline_rebuild_failed_users: dict[str, str] = field(default_factory=dict)
@@ -205,6 +209,27 @@ class ScheduledCheckResult:
             return per_user_attempts + self.merged_push_total_targets
         return per_user_attempts
 
+    def _target_counts(self) -> Counter[str]:
+        counts = Counter()
+        for statuses in self.target_outcomes.values():
+            if "uncertain" in statuses:
+                counts["待核实"] += 1
+            elif statuses == {"success"}:
+                counts["完整送达"] += 1
+            elif statuses & {"success", "partial_failed"}:
+                counts["部分送达"] += 1
+            else:
+                counts["失败"] += 1
+        return counts
+
+    def _target_summary(self) -> str:
+        counts = self._target_counts()
+        return "，".join(
+            f"{label} {counts[label]} 个目标"
+            for label in ("完整送达", "部分送达", "失败", "待核实")
+            if counts[label]
+        )
+
     @property
     def needs_attention(self) -> bool:
         """Return whether the result contains an operational warning or failure."""
@@ -216,7 +241,10 @@ class ScheduledCheckResult:
             or self.delivery_warnings
             or self.media_only_retrying
             or self.prepare_exhausted
-            or self.delivery_outcomes["uncertain"]
+            or any(
+                self.delivery_outcomes[key]
+                for key in ("uncertain", "failed", "partial_failed", "skipped")
+            )
             or self.pushed_target_successes < self.pushed_target_attempts
             or self.skipped_reason
             in {
@@ -247,12 +275,12 @@ class ScheduledCheckResult:
             and self.new_tweet_count == 0
             and not self.baseline_rebuilt_users
             and not self.baseline_rebuild_failed_users
+            and not self.failed_users
             and (
                 bool(self.initialized_users)
                 or bool(self.no_new_users)
                 or bool(self.empty_users)
                 or bool(self.filtered_empty_users)
-                or bool(self.failed_users)
             )
         )
 
@@ -389,7 +417,12 @@ class ScheduledCheckResult:
             f"{filtered_part}{retweet_part}{sensitive_part}{target_blocked_part}{media_part}"
         )
 
-    def format_structured_task_log(self, duration_ms: float | None = None) -> str:
+    def format_structured_task_log(
+        self,
+        duration_ms: float | None = None,
+        *,
+        delivery_trace: DeliveryTrace | None = None,
+    ) -> str:
         """Format a complete, sanitized multi-line check summary."""
         type_map = {
             "blogger": "博主推文",
@@ -426,7 +459,6 @@ class ScheduledCheckResult:
             state = "已中止" if self.stopped_stage else "已跳过"
             reason = {
                 "push_paused": "订阅推送已暂停",
-                "push_disabled": "后台推送总开关已关闭",
                 "group_disabled": "分组已停用",
                 "push_stopped": "订阅推送已停止",
                 "push_storage_failed": "投递记录写入失败",
@@ -437,10 +469,40 @@ class ScheduledCheckResult:
                 f"无效 {len(self.invalid_targets)} 个"
             )
 
+        all_failed = (
+            bool(self.failed_users) and set(self.users) <= self.failed_users.keys()
+        )
+        counts = self._target_counts()
         if not self.skipped_reason:
-            lines.append(
-                f"  执行状态: {'需关注' if self.needs_attention else '正常完成'}"
+            attention = self.needs_attention or (
+                delivery_trace and delivery_trace.warnings
             )
+            state = "需关注" if attention else "正常完成"
+            if not self.stopped_stage:
+                if all_failed:
+                    state = "抓取失败"
+                elif counts["待核实"]:
+                    state = "投递待核实"
+                elif counts["部分送达"] or (counts["完整送达"] and counts["失败"]):
+                    state = "部分送达"
+                elif counts["失败"]:
+                    state = "发送失败"
+                elif not attention and (
+                    any(
+                        any(item.endswith("=成功") for item in attempts)
+                        and any(
+                            item.partition("=")[2].startswith(("失败", "跳过"))
+                            for item in attempts
+                        )
+                        for attempts in self.source_attempts.values()
+                    )
+                    or (
+                        delivery_trace
+                        and (delivery_trace.splits or delivery_trace.recoveries)
+                    )
+                ):
+                    state = "正常完成（已恢复）"
+            lines.append(f"  执行状态: {state}")
             if self.users:
                 lines.append(f"  抓取状态: {self._source_status_message()}")
 
@@ -461,7 +523,8 @@ class ScheduledCheckResult:
                             "ListRSS",
                             "HTML",
                         ) or inst.startswith("#"):
-                            inst = "Nitter"
+                            number = self.source_instance_numbers.get(source_name)
+                            inst = f"Nitter #{number}" if number else "Nitter"
                         if inst not in successful_instances:
                             successful_instances.append(inst)
                 if len(attempts) > 1:
@@ -524,6 +587,10 @@ class ScheduledCheckResult:
             stats.append(
                 f"发现新推文 {self.new_tweet_count} 条"
                 if self.new_tweet_count
+                else "未能确认更新"
+                if all_failed
+                else "已检查成功的来源未发现新推文"
+                if self.failed_users
                 else "无新推文"
             )
         if self.initialized_users:
@@ -557,7 +624,29 @@ class ScheduledCheckResult:
             lines.append(
                 f"  已记录投递: 成功 {counts['success']} 条，部分送达 {counts['partial_failed']} 条，"
                 f"失败 {counts['failed']} 条，待核实 {counts['uncertain']} 条，"
+                f"跳过 {counts['skipped']} 条，"
                 f"本批未提交 {self.cleared_delivery_intents} 条"
+            )
+        elif counts and (
+            counts["部分送达"]
+            or counts["待核实"]
+            or counts["失败"]
+            or len(self.target_outcomes) != self.pushed_target_attempts
+        ):
+            lines.append("  推送结果: " + self._target_summary())
+            lines.append(
+                "  投递统计: "
+                + "，".join(
+                    f"{label} {self.delivery_outcomes[key]} 次"
+                    for key, label in (
+                        ("success", "成功"),
+                        ("partial_failed", "部分送达"),
+                        ("failed", "失败"),
+                        ("uncertain", "待核实"),
+                        ("skipped", "跳过"),
+                    )
+                    if self.delivery_outcomes[key]
+                )
             )
         elif self.pushed_target_attempts > 0:
             lines.append(
@@ -565,6 +654,12 @@ class ScheduledCheckResult:
             )
         elif self.new_tweet_count > 0:
             lines.append("  推送结果: 未调用发送（无有效目标或全部被过滤）")
+        elif self.failed_users:
+            lines.append(
+                "  推送结果: 未触发推送（抓取失败）"
+                if all_failed
+                else "  推送结果: 未触发推送（部分来源抓取失败）"
+            )
         else:
             lines.append("  推送结果: 未触发推送（无新推文）")
 
@@ -620,6 +715,9 @@ class ScheduledCheckResult:
                 + _format_limited_values(warning_items, limit=5, separator="; ")
             )
 
+        if delivery_trace:
+            lines.extend(delivery_trace.lines())
+
         if self.prepare_exhausted_details:
             lines.append(
                 "  准备失败详情: "
@@ -635,11 +733,13 @@ class ScheduledCheckResult:
                     redact_instance_urls(f"{self._failure_label(user)}: {error}")
                 )
                 for user, error in self.failed_users.items()
+                if not self._failure_in_trace(user, error)
             ]
-            lines.append(
-                "  失败详情: "
-                + _format_limited_values(failed_items, limit=3, separator="; ")
-            )
+            if failed_items:
+                lines.append(
+                    "  失败详情: "
+                    + _format_limited_values(failed_items, limit=3, separator="; ")
+                )
 
         # Elapsed
         if duration_ms is not None:
@@ -653,6 +753,17 @@ class ScheduledCheckResult:
             lines.append(f"  任务耗时: {elapsed_str}")
 
         return "\n".join(lines)
+
+    def _failure_in_trace(self, user: str, error: str) -> bool:
+        attempts = self.source_attempts.get(user, ())
+        # RSS/HTML failures contain the reversed Nitter attempts, optionally
+        # preceded in the trace by another backend. Reasons may contain "; ".
+        if len(attempts) < 2 or not error or "=失败:" not in error:
+            return False
+        return any(
+            error == redact_instance_urls("; ".join(reversed(attempts[start:])))
+            for start in range(len(attempts))
+        )
 
     def _failure_label(self, user: str) -> str:
         source = str(user or "").strip()
@@ -734,7 +845,6 @@ class ScheduledCheckResult:
                 "storage_not_ready": "调度存储尚未就绪",
                 "unknown_group": "未找到指定分组",
                 "push_paused": "订阅推送已暂停",
-                "push_disabled": "后台推送总开关已关闭",
                 "push_stopped": "订阅推送已停止",
                 "push_storage_failed": "投递记录写入失败，已停止本轮发送",
                 "group_disabled": "分组已停用",
@@ -787,6 +897,9 @@ class ScheduledCheckResult:
                 "QQ 合并推送: "
                 f"{self.merged_push_success_targets}/{self.merged_push_total_targets}"
             )
+
+        if self.target_outcomes:
+            lines.append("投递结果: " + self._target_summary())
 
         if self.no_new_users:
             lines.append(

@@ -238,7 +238,7 @@ class _BlockingMedia(_Media):
 
 
 class _Translator:
-    async def attach_translations(self, tweets, target):
+    async def attach_translations(self, tweets, target, *, enabled=True):
         for tweet in tweets:
             tweet.translation = "translated"
 
@@ -247,7 +247,7 @@ class _RecordingTranslator(_Translator):
     def __init__(self, events):
         self.events = events
 
-    async def attach_translations(self, tweets, target):
+    async def attach_translations(self, tweets, target, *, enabled=True):
         self.events.append("translate:" + ",".join(tweet.status_id for tweet in tweets))
         await super().attach_translations(tweets, target)
 

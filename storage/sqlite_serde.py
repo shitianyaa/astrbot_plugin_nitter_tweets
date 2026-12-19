@@ -72,6 +72,11 @@ class SQLiteSerdeMixin:
                 username=str(quote.get("username") or ""),
                 text=str(quote.get("text") or ""),
                 url=str(quote.get("url") or ""),
+                possibly_sensitive=(
+                    quote["possibly_sensitive"]
+                    if isinstance(quote.get("possibly_sensitive"), bool)
+                    else None
+                ),
             )
             if isinstance(quote, dict)
             else None,

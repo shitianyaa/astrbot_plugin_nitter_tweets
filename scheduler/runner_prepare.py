@@ -103,7 +103,9 @@ class SchedulerPrepareMixin:
                     try:
                         prepared = await self._interruptible_push_step(
                             lambda: self._prepare_immediate_batch(
-                                current_batch, target_umo
+                                current_batch,
+                                target_umo,
+                                translate_enabled=group.translate_enabled,
                             )
                         )
                     except Exception as exc:
@@ -209,17 +211,31 @@ class SchedulerPrepareMixin:
             group_id, batch.username, [tweet.status_id], seen_map, handled=True
         )
 
+    async def _translate_subscription(
+        self, tweets: list[TweetItem], target: str | None, *, enabled: bool
+    ):
+        if enabled:
+            return await self.translator.attach_translations(
+                tweets, target, enabled=True
+            )
+        # Retry and history snapshots may contain a previous translation.
+        for tweet in tweets:
+            tweet.translation = ""
+            tweet.ai_warnings = [
+                warning for warning in tweet.ai_warnings if "翻译" not in str(warning)
+            ]
+        return None
+
     async def _prepare_immediate_batch(
         self,
         batch: PendingTweetBatch,
         target_umo: str,
+        *,
+        translate_enabled: bool = False,
     ) -> PreparedBatchResult:
-        translation_report = None
-        if not batch.media_only:
-            translation_report = await self.translator.attach_translations(
-                batch.tweets, target_umo
-            )
-
+        translation_report = await self._translate_subscription(
+            batch.tweets, target_umo, enabled=translate_enabled and not batch.media_only
+        )
         media_status = MEDIA_STATUS_READY
         media_error = ""
         if batch.media_only:

@@ -7,7 +7,6 @@ from dataclasses import dataclass, field
 from time import perf_counter
 
 try:
-    from ..config import config_get, parse_config_bool
     from ..shared import safe_block_log
     from ..shared.push_control import (
         PushStopped,
@@ -16,7 +15,6 @@ try:
         platform_wait,
     )
 except ImportError:
-    from config import config_get, parse_config_bool
     from shared import safe_block_log
     from shared.push_control import (
         PushStopped,
@@ -49,15 +47,8 @@ class SchedulerControlMixin:
         self._push_paused = False
         self._paused_groups: set[str] = set()
         self._active_push: ActivePushCheck | None = None
-        self._push_switch_snapshot: bool | None = None
-        self._push_switch_off_pending = False
         self._last_push_stats: dict[str, dict] = {}
         self._push_stopping = False
-
-    def _push_config_enabled(self) -> bool:
-        return parse_config_bool(
-            config_get(self.config, "schedule_enabled", False), False
-        )
 
     def _push_block_reason(self, group_id: str) -> str:
         if self._push_paused or group_id in self._paused_groups:
@@ -65,36 +56,7 @@ class SchedulerControlMixin:
         group = self._schedule_group(group_id, log_invalid_targets=False)
         if group is None or not group.enabled:
             return "group_disabled"
-        if (
-            config_get(self.config, "schedule_enabled", None) is not None
-            and not self._push_config_enabled()
-        ):
-            return "push_disabled"
         return ""
-
-    async def _sync_push_switch(self) -> None:
-        enabled = self._push_config_enabled()
-        if not enabled and self._active_push is not None:
-            self._active_push.stop.set()
-        if not enabled and self._push_switch_snapshot is not False:
-            self._push_switch_off_pending = True
-        if enabled == self._push_switch_snapshot and not self._push_switch_off_pending:
-            return
-        async with self._push_control_lock:
-            if self._push_switch_off_pending:
-                await self.storage.sync_push_switch(False, [])
-                self._push_switch_snapshot = False
-                self._push_switch_off_pending = False
-            enabled = self._push_config_enabled()
-            if enabled == self._push_switch_snapshot:
-                return
-            groups = [
-                group.group_id
-                for group in self._schedule_groups(log_invalid_targets=False)
-                if group.enabled
-            ]
-            await self.storage.sync_push_switch(enabled, groups)
-            self._push_switch_snapshot = enabled
 
     async def set_push_paused(
         self, group_name: str, paused: bool, *, origin: str = "调度器"
@@ -251,7 +213,7 @@ class SchedulerControlMixin:
     @staticmethod
     def _source_interruption_threshold(group) -> int:
         periods = []
-        if group.interval_check_enabled:
+        if group.check_interval_minutes > 0:
             periods.append(group.check_interval_minutes * 60)
         if group.daily_check_enabled and group.daily_check_times:
             slots = sorted(

@@ -1,6 +1,12 @@
 from __future__ import annotations
 
-from astrbot.api import logger
+try:
+    from ..shared.observability import safe_block_log
+    from ..shared.delivery_trace import delivery_reason, record_warning
+except ImportError:
+    from shared.observability import safe_block_log
+    from shared.delivery_trace import delivery_reason, record_warning
+
 
 from .default import DefaultDeliveryAdapter
 from .outcomes import SendOutcome
@@ -70,7 +76,7 @@ class LarkDeliveryAdapter(DefaultDeliveryAdapter):
         )
         client = lark_client_from_event(event, sender._platform_inst_from_context)
         if client is None:
-            logger.warning("[NitterTweets] 未找到 Lark 客户端，改用通用发送")
+            safe_block_log("warning", "[NitterTweets] 未找到 Lark 客户端，改用通用发送")
             return await sender._send_default_direct_event(
                 event,
                 username,
@@ -113,9 +119,9 @@ class LarkDeliveryAdapter(DefaultDeliveryAdapter):
             and receive_id
             and receive_id_type
         ):
-            logger.warning(
-                "[NitterTweets] Lark 回复 post 发送失败，改用当前会话重试: "
-                f"{post_attempt.error}"
+            safe_block_log(
+                "debug",
+                f"[NitterTweets] Lark 回复 post 发送失败，改用当前会话重试: {delivery_reason(post_attempt.error)}",
             )
             post_attempt = await send_lark_post(
                 client,
@@ -138,9 +144,11 @@ class LarkDeliveryAdapter(DefaultDeliveryAdapter):
                 sender._send_event_chain,
             )
             if not (video_attempt.success or video_attempt.uncertain):
-                logger.warning(
-                    "[NitterTweets] Lark post 已发送，但视频媒体发送失败: "
-                    f"{video_attempt.error}"
+                if not media_only:
+                    record_warning("部分内容未送达")
+                safe_block_log(
+                    "warning",
+                    f"[NitterTweets] Lark post 已发送，但视频媒体发送失败: {delivery_reason(video_attempt.error)}",
                 )
                 # Ordinary mode keeps the visible post accepted to avoid a
                 # duplicate text fallback. Media-only still needs real media.
@@ -148,9 +156,9 @@ class LarkDeliveryAdapter(DefaultDeliveryAdapter):
             # 空组件时 post 与媒体重试都会返回 success；media_only 不能据此判定完成。
             return bool(media_components(components)) or not media_only
 
-        logger.warning(
-            "[NitterTweets] Lark post 发送失败，降级为文本/媒体发送: "
-            f"{post_attempt.error}"
+        safe_block_log(
+            "warning",
+            f"[NitterTweets] Lark post 发送失败，降级为文本/媒体发送: {delivery_reason(post_attempt.error)}",
         )
         text_attempt = await send_lark_text(
             client,
@@ -169,9 +177,9 @@ class LarkDeliveryAdapter(DefaultDeliveryAdapter):
             and receive_id
             and receive_id_type
         ):
-            logger.warning(
-                "[NitterTweets] Lark 回复文本发送失败，改用当前会话重试: "
-                f"{text_attempt.error}"
+            safe_block_log(
+                "debug",
+                f"[NitterTweets] Lark 回复文本发送失败，改用当前会话重试: {delivery_reason(text_attempt.error)}",
             )
             text_attempt = await send_lark_text(
                 client,
@@ -193,9 +201,11 @@ class LarkDeliveryAdapter(DefaultDeliveryAdapter):
             sender._send_event_chain,
         )
         if not (media_attempt.success or media_attempt.uncertain):
-            logger.warning(
-                "[NitterTweets] Lark 推文文本已发送，但媒体发送失败: "
-                f"{media_attempt.error}"
+            if not media_only:
+                record_warning("部分内容未送达")
+            safe_block_log(
+                "warning",
+                f"[NitterTweets] Lark 推文文本已发送，但媒体发送失败: {delivery_reason(media_attempt.error)}",
             )
             # Ordinary mode keeps the visible text accepted to avoid a
             # duplicate fallback. Media-only must retain its media for retry.
@@ -245,8 +255,8 @@ class LarkDeliveryAdapter(DefaultDeliveryAdapter):
             context, umo, sender._platform_inst_from_context
         )
         if client is None or not receive_id_type or not receive_id:
-            logger.warning(
-                f"[NitterTweets] 未找到 Lark 客户端或目标: target={umo}，改用通用发送"
+            safe_block_log(
+                "warning", "[NitterTweets] 未找到 Lark 客户端或目标: 改用通用发送"
             )
             return await sender._send_default_direct_to_umo(
                 context,
@@ -288,9 +298,9 @@ class LarkDeliveryAdapter(DefaultDeliveryAdapter):
             warning = post_attempt.warning or video_attempt.warning
             if not (video_attempt.success or video_attempt.uncertain):
                 warning = video_attempt.error
-                logger.warning(
-                    f"[NitterTweets] Lark post 已发送到 {umo}，但视频媒体发送失败: "
-                    f"{video_attempt.error}"
+                safe_block_log(
+                    "warning",
+                    f"[NitterTweets] Lark post 已发送，但视频媒体发送失败: {delivery_reason(video_attempt.error)}",
                 )
             media_ok = video_attempt.success or video_attempt.uncertain
             # 图片随 post 一起送达，视频单独发。但空组件时 send_lark_post 和
@@ -305,9 +315,9 @@ class LarkDeliveryAdapter(DefaultDeliveryAdapter):
                 delivery_error=(video_attempt.error if not media_ok else ""),
             )
 
-        logger.warning(
-            f"[NitterTweets] Lark post 发送到 {umo} 失败，降级为文本/媒体发送: "
-            f"{post_attempt.error}"
+        safe_block_log(
+            "warning",
+            f"[NitterTweets] Lark post 发送失败，降级为文本/媒体发送: {delivery_reason(post_attempt.error)}",
         )
         text_attempt = await send_lark_text(
             client,
@@ -333,9 +343,9 @@ class LarkDeliveryAdapter(DefaultDeliveryAdapter):
         media_ok = media_attempt.success or media_attempt.uncertain
         if not media_ok:
             warning = media_attempt.error
-            logger.warning(
-                f"[NitterTweets] Lark 推文文本已发送到 {umo}，但媒体发送失败: "
-                f"{media_attempt.error}"
+            safe_block_log(
+                "warning",
+                f"[NitterTweets] Lark 推文文本已发送，但媒体发送失败: {delivery_reason(media_attempt.error)}",
             )
         # 降级路径的文本不含媒体；空媒体列表会让 send_media_with_video_retry
         # 直接返回 success，media_only 下不能据此判定完成。

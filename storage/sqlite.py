@@ -21,7 +21,7 @@ try:
         LEGACY_GLOBAL_GROUP_ID,
         normalize_stable_group_id,
     )
-    from .records import PushHistoryGroupSummary, PushHistoryRecord
+    from .records import PushHistoryGroupSummary, PushHistoryRecord, history_author
     from .seen import SEEN_LIMIT_PER_USER
     from .sqlite_schedule import SQLiteScheduleMixin
     from .sqlite_schema import (
@@ -39,7 +39,11 @@ except ImportError:
         LEGACY_GLOBAL_GROUP_ID,
         normalize_stable_group_id,
     )
-    from storage.records import PushHistoryGroupSummary, PushHistoryRecord
+    from storage.records import (
+        PushHistoryGroupSummary,
+        PushHistoryRecord,
+        history_author,
+    )
     from storage.seen import SEEN_LIMIT_PER_USER
     from storage.sqlite_schedule import SQLiteScheduleMixin
     from storage.sqlite_schema import (  # noqa: F401  拆分前定义于此，保留再导出
@@ -95,6 +99,9 @@ class SQLiteStorage(SQLiteSchemaMixin, SQLiteSerdeMixin, SQLiteScheduleMixin):
                 check_same_thread=False,
             )
             connection.row_factory = sqlite3.Row
+            connection.create_function(
+                "history_author", 1, history_author, deterministic=True
+            )
             self.conn = connection
             try:
                 await asyncio.to_thread(self._init_schema)
@@ -907,8 +914,15 @@ class SQLiteStorage(SQLiteSchemaMixin, SQLiteSerdeMixin, SQLiteScheduleMixin):
                 .replace("%", "\\%")
                 .replace("_", "\\_")
             )
-            clauses.append("username LIKE ? ESCAPE '\\' COLLATE NOCASE")
-            params.append(f"%{escaped_username}%")
+            # username 是订阅键。仅在原帖地址缺少作者时读取旧记录的推文快照。
+            clauses.append(
+                r"""(username LIKE ? ESCAPE '\' COLLATE NOCASE OR
+                     COALESCE(history_author(original_link),
+                              CASE WHEN json_valid(tweet_data)
+                                   THEN history_author(json_extract(tweet_data, '$.link')) END)
+                     LIKE ? ESCAPE '\' COLLATE NOCASE)"""
+            )
+            params.extend([f"%{escaped_username}%"] * 2)
         where = "WHERE " + " AND ".join(clauses) if clauses else ""
         return where, params
 
@@ -1114,8 +1128,6 @@ class SQLiteStorage(SQLiteSchemaMixin, SQLiteSerdeMixin, SQLiteScheduleMixin):
                     "name": group.name,
                     "enabled": group.enabled,
                     "baseline_reset_token": getattr(group, "baseline_reset_token", ""),
-                    "check_on_startup": group.check_on_startup,
-                    "interval_check_enabled": group.interval_check_enabled,
                     "check_interval_minutes": group.check_interval_minutes,
                     "daily_check_enabled": group.daily_check_enabled,
                     "daily_check_times": group.daily_check_times,
@@ -1136,6 +1148,20 @@ class SQLiteStorage(SQLiteSchemaMixin, SQLiteSerdeMixin, SQLiteScheduleMixin):
             json.dumps(fingerprint_data, sort_keys=True).encode()
         ).hexdigest()[:32]  # 128 bits for lower collision risk
 
+        # Consume the last pre-3.0 switch state even if the group list is unchanged.
+        # A disabled group will reset its own baseline when it is enabled again.
+        legacy_switch = self.get_meta("push_switch")
+        if legacy_switch is not None:
+            if legacy_switch == "0":
+                self._reset_push_baselines_unlocked(
+                    [
+                        normalize_stable_group_id(g.group_id)
+                        for g in schedule_groups
+                        if g.enabled
+                    ]
+                )
+            self.conn.execute("DELETE FROM meta WHERE key = 'push_switch'")
+
         stored_fingerprint = self.get_meta("config_groups_fingerprint")
 
         if stored_fingerprint == config_fingerprint:
@@ -1153,8 +1179,8 @@ class SQLiteStorage(SQLiteSchemaMixin, SQLiteSerdeMixin, SQLiteScheduleMixin):
                 group_id=group.group_id,
                 name=group.name,
                 enabled=group.enabled,
-                check_on_startup=group.check_on_startup,
-                interval_check_enabled=group.interval_check_enabled,
+                check_on_startup=False,
+                interval_check_enabled=group.check_interval_minutes > 0,
                 check_interval_minutes=group.check_interval_minutes,
                 daily_check_enabled=group.daily_check_enabled,
                 daily_check_times=group.daily_check_times,
@@ -1200,7 +1226,6 @@ for _method_name in (
     "get_pending_baselines",
     "get_push_pauses",
     "set_push_pause",
-    "sync_push_switch",
     "reset_push_baselines",
     "get_schedule_sources",
     "record_source_success",

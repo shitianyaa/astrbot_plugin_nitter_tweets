@@ -9,7 +9,24 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from astrbot.api import logger
+try:
+    from ..shared.delivery_trace import (
+        record_route,
+        record_split,
+        record_skipped,
+        record_warning,
+        record_plain_fallback,
+    )
+    from .diagnostics import log_delivery_result
+except ImportError:
+    from shared.delivery_trace import (
+        record_route,
+        record_split,
+        record_skipped,
+        record_warning,
+        record_plain_fallback,
+    )
+    from delivery.diagnostics import log_delivery_result
 
 try:
     from astrbot.api.all import MessageChain
@@ -23,20 +40,31 @@ except ImportError:
 
 try:
     from ..rendering import TweetBatch
-    from ..shared.observability import sanitize_sensitive_text
+    from ..shared.observability import safe_block_log
     from .default import build_message_chain
-    from .outcomes import MergedSendOutcome, SendAttempt, send_chunk_with_receipts
+    from .outcomes import (
+        MergedSendOutcome,
+        SendAttempt,
+        send_chunk_with_receipts,
+        combine_warnings,
+        split_delivery_status,
+    )
 except ImportError:
     from delivery import MergedSendOutcome, SendAttempt
     from delivery.default import build_message_chain
-    from delivery.outcomes import send_chunk_with_receipts
+    from delivery.outcomes import (
+        combine_warnings,
+        send_chunk_with_receipts,
+        split_delivery_status,
+    )
     from rendering import TweetBatch
-    from shared.observability import sanitize_sensitive_text
+    from shared.observability import safe_block_log
 
 
 class SenderMergedForwardMixin:
     """跨账号合并转发路径。"""
 
+    @log_delivery_result
     async def send_merged_to_umo(
         self,
         context,
@@ -55,20 +83,11 @@ class SenderMergedForwardMixin:
         if link_style == "plain":
             link_style = self.resolve_link_style(getattr(adapter, "name", ""))
         tweet_count = self._count_batch_tweets(batches)
-        if not self._should_use_merge_for_count(tweet_count):
-            return await self._send_merged_direct_to_umo(
-                context,
-                umo,
-                batches,
-                group_label,
-                batch_summary,
-                media_only=media_only,
-                omit_status_url=omit_status_url,
-                hide_original_when_translated=hide_original_when_translated,
-                link_style=link_style,
-            )
-
-        if not adapter.supports_merged_forward:
+        merged = adapter.supports_merged_forward and self._should_use_merge_for_count(
+            tweet_count
+        )
+        record_route(adapter, merged)
+        if not merged:
             return await self._send_merged_direct_to_umo(
                 context,
                 umo,
@@ -138,7 +157,7 @@ class SenderMergedForwardMixin:
         delivery_errors: list[str] = []
         delivered: list[str] = []
         attempted: list[str] = []
-        partial_delivery = False
+        chunk_status = "success"
         rejected_chunk = False
         for indexed_chunk in chunked_batches:
             chunk_ids = self._status_ids_from_batches(indexed_chunk[2])
@@ -164,8 +183,7 @@ class SenderMergedForwardMixin:
             if outcome.warning:
                 warnings.append(outcome.warning)
             status = self._normalized_delivery_status(outcome)
-            if status in {"partial_failed", "failed"}:
-                partial_delivery = True
+            chunk_status = split_delivery_status(chunk_status, outcome)
             outcome_delivery_error = getattr(outcome, "delivery_error", "")
             if outcome_delivery_error:
                 delivery_errors.append(outcome_delivery_error)
@@ -180,7 +198,6 @@ class SenderMergedForwardMixin:
                 continue
             if replay and not uncertain and getattr(outcome, "rejected", False):
                 rejected_chunk = True
-                partial_delivery = True
                 continue
             delivery_error = "; ".join(delivery_errors) or "; ".join(errors)
             return MergedSendOutcome(
@@ -188,10 +205,10 @@ class SenderMergedForwardMixin:
                 mode=outcome.mode,
                 omitted_videos=omitted_videos,
                 error="; ".join(errors) or outcome.error,
-                warning="; ".join(warnings),
+                warning=combine_warnings(*warnings),
                 delivery_status=(
                     "uncertain"
-                    if uncertain
+                    if chunk_status == "uncertain"
                     else "partial_failed"
                     if delivered or status == "partial_failed"
                     else "failed"
@@ -201,20 +218,16 @@ class SenderMergedForwardMixin:
                 attempted_status_ids=tuple(attempted) if replay else None,
             )
         final_delivery_error = "; ".join(delivery_errors)
-        if partial_delivery and not final_delivery_error:
+        if chunk_status != "success" and not final_delivery_error:
             final_delivery_error = "; ".join(errors)
         return MergedSendOutcome(
             success=not rejected_chunk,
             mode="chunked_forward",
             omitted_videos=omitted_videos,
             error="; ".join(errors),
-            warning="; ".join(warnings),
+            warning=combine_warnings(*warnings),
             delivery_status=(
-                "failed"
-                if rejected_chunk and not delivered
-                else "partial_failed"
-                if partial_delivery
-                else "success"
+                "failed" if rejected_chunk and not delivered else chunk_status
             ),
             delivery_error=final_delivery_error,
             delivered_status_ids=self._dedupe_status_ids(delivered),
@@ -253,6 +266,7 @@ class SenderMergedForwardMixin:
             retryable=True,
             error="video merged forward not attempted",
         )
+        forward_rejected = False
         if raw_forward_available:
             raw_nodes = self.renderer.build_merged_onebot_nodes_for_uin(
                 10000,
@@ -278,6 +292,7 @@ class SenderMergedForwardMixin:
                     error=attempt.error,
                     warning=attempt.warning,
                 )
+            forward_rejected = self._attempt_forward_rejected(attempt)
 
             # 换传输编码重发是无损的，排在下面的去视频降级之前。
             merged_tweets = [tweet for _u, _i, tweets in batches for tweet in tweets]
@@ -298,7 +313,12 @@ class SenderMergedForwardMixin:
                 retry_attempt = await self._send_onebot_umo_forward(
                     context, umo, retry_nodes, "merged scheduled tweets transport retry"
                 )
-                if retry_attempt.success or retry_attempt.uncertain:
+                if (
+                    retry_attempt.success
+                    or retry_attempt.rejected
+                    or retry_attempt.uncertain
+                    or not retry_attempt.retryable
+                ):
                     return retry_attempt
                 return None
 
@@ -306,14 +326,28 @@ class SenderMergedForwardMixin:
                 lambda: self._delivery_adapter_for_umo(context, umo),
                 merged_tweets,
                 rebuild_and_send=rebuild_and_send,
-                last_error=Exception(str(attempt.error)) if attempt.error else None,
+                last_attempt=attempt,
             )
             if retried is not None:
-                return MergedSendOutcome(
-                    success=True,
-                    mode=("uncertain_delivery" if retried.uncertain else "raw_forward"),
-                    warning=retried.warning,
-                )
+                if getattr(retried, "rejected", False):
+                    attempt = retried
+                    forward_rejected = (
+                        forward_rejected or self._attempt_forward_rejected(retried)
+                    )
+                elif getattr(retried, "success", False) or getattr(
+                    retried, "uncertain", False
+                ):
+                    return MergedSendOutcome(
+                        success=True,
+                        mode=(
+                            "uncertain_delivery"
+                            if getattr(retried, "uncertain", False)
+                            else "raw_forward"
+                        ),
+                        warning=getattr(retried, "warning", ""),
+                    )
+                else:
+                    attempt = retried
 
         if not raw_forward_available:
             nodes = self.renderer.build_merged_nodes_for_uin(
@@ -340,6 +374,7 @@ class SenderMergedForwardMixin:
                     error=attempt.error,
                     warning=attempt.warning,
                 )
+            forward_rejected = self._attempt_forward_rejected(attempt)
 
         if omitted_videos and not media_only:
             raw_nodes_nv = self.renderer.build_merged_onebot_nodes_for_uin(
@@ -361,9 +396,10 @@ class SenderMergedForwardMixin:
                 "merged tweets without videos",
             )
             if raw_retry_attempt.success:
-                logger.warning(
-                    f"[NitterTweets] 初次失败后已向 {umo} 发送去除 "
-                    f"{omitted_videos} 个视频/GIF 附件的合并推文"
+                record_warning("已去除视频")
+                safe_block_log(
+                    "warning",
+                    f"[NitterTweets] 初次失败后已发送去除 {omitted_videos} 个视频/GIF 附件的合并推文",
                 )
                 return MergedSendOutcome(
                     success=not media_only,
@@ -384,6 +420,9 @@ class SenderMergedForwardMixin:
                     delivery_status=("partial_failed" if retry_accepted else "failed"),
                     delivery_error=raw_retry_attempt.error or attempt.error,
                 )
+            forward_rejected = forward_rejected or self._attempt_forward_rejected(
+                raw_retry_attempt
+            )
             nodes_nv = self.renderer.build_merged_nodes_for_uin(
                 10000,
                 batches,
@@ -403,9 +442,10 @@ class SenderMergedForwardMixin:
                 "merged tweets without videos",
             )
             if retry_attempt.success:
-                logger.warning(
-                    f"[NitterTweets] 初次失败后已向 {umo} 发送去除 "
-                    f"{omitted_videos} 个视频/GIF 附件的合并推文"
+                record_warning("已去除视频")
+                safe_block_log(
+                    "warning",
+                    f"[NitterTweets] 初次失败后已发送去除 {omitted_videos} 个视频/GIF 附件的合并推文",
                 )
                 return MergedSendOutcome(
                     success=not media_only,
@@ -426,11 +466,12 @@ class SenderMergedForwardMixin:
                     delivery_status=("partial_failed" if retry_accepted else "failed"),
                     delivery_error=retry_attempt.error or attempt.error,
                 )
+            forward_rejected = forward_rejected or self._attempt_forward_rejected(
+                retry_attempt
+            )
             attempt = retry_attempt
 
-        reject = bool(attempt.error) and self._is_forward_payload_rejected_error(
-            Exception(str(attempt.error))
-        )
+        reject = forward_rejected or self._attempt_forward_rejected(attempt)
         remaining_batches = batches
         remaining_start_index = tweet_start_index
         remaining_group_label = group_label
@@ -438,15 +479,17 @@ class SenderMergedForwardMixin:
         delivered: list[str] = []
         split_error = ""
         split_warning = ""
+        split_status = "success"
         split_omitted_videos = 0
         if reject:
             attempted_parts: list[str] = []
             parts = self._split_batches_for_forward_retry(batches)
             if parts:
                 split_rejected = False
-                logger.info(
-                    f"[NitterTweets] 定时多批次合并转发失败，拆成 {len(parts)} 段重试 "
-                    f"(tweets={self._count_batch_tweets(batches)}, target={umo})"
+                record_split()
+                safe_block_log(
+                    "debug",
+                    f"[NitterTweets] 定时多批次合并转发失败，拆成 {len(parts)} 段重试 (tweets={self._count_batch_tweets(batches)})",
                 )
                 index = tweet_start_index
                 for offset, part in enumerate(parts):
@@ -467,6 +510,9 @@ class SenderMergedForwardMixin:
                             replay=replay,
                         ),
                     )
+                    split_warning = combine_warnings(
+                        split_warning, part_outcome.warning
+                    )
                     split_omitted_videos += part_outcome.omitted_videos
                     if replay:
                         reported_ids = part_outcome.attempted_status_ids
@@ -479,6 +525,7 @@ class SenderMergedForwardMixin:
                         ):
                             return replace(
                                 part_outcome,
+                                warning=split_warning,
                                 success=False,
                                 delivery_status=(
                                     "uncertain"
@@ -491,6 +538,13 @@ class SenderMergedForwardMixin:
                                 ),
                                 attempted_status_ids=tuple(attempted_parts),
                             )
+                    split_status = split_delivery_status(split_status, part_outcome)
+                    if split_status != "success":
+                        split_error = (
+                            getattr(part_outcome, "delivery_error", "")
+                            or part_outcome.error
+                            or split_error
+                        )
                     part_delivered = tuple(
                         getattr(part_outcome, "delivered_status_ids", ()) or ()
                     )
@@ -502,7 +556,6 @@ class SenderMergedForwardMixin:
                             getattr(part_outcome, "delivery_error", "")
                             or part_outcome.error
                         )
-                        split_warning = part_outcome.warning
                         if replay:
                             # Only explicit rejection can reach this branch in a replay.
                             split_rejected = True
@@ -522,7 +575,11 @@ class SenderMergedForwardMixin:
                         break
                     index += self._count_batch_tweets(part)
                 else:
-                    error = split_error or attempt.error
+                    error = (
+                        (split_error or attempt.error)
+                        if split_status != "success"
+                        else ""
+                    )
                     return MergedSendOutcome(
                         success=not split_rejected,
                         mode="split_forward",
@@ -532,7 +589,7 @@ class SenderMergedForwardMixin:
                         delivery_status=(
                             "failed"
                             if split_rejected and not delivered
-                            else "partial_failed"
+                            else split_status
                         ),
                         delivery_error=error,
                         delivered_status_ids=self._dedupe_status_ids(delivered),
@@ -589,16 +646,18 @@ class SenderMergedForwardMixin:
                     rejected=True,
                 )
             delivered.extend(omitted_ids)
-            logger.warning(
-                f"[NitterTweets] 合并转发因内容风控被拒收 ({sanitize_sensitive_text(str(err_msg))})，"
-                f"跳过纯文本降级并标记已处理: {len(omitted_ids)} 条推文 (target={umo})"
+            safe_block_log(
+                record_skipped(umo, omitted_ids),
+                f"[NitterTweets] 合并转发未获成功回执，跳过纯文本降级并标记已处理: {len(omitted_ids)} 条推文",
             )
             return MergedSendOutcome(
                 success=True,
                 mode="rejected_omitted",
                 omitted_videos=split_omitted_videos or omitted_videos,
                 error=err_msg,
-                warning="合并转发触发平台内容风控，已略过违规推文并标记已读",
+                warning=combine_warnings(
+                    split_warning, "合并转发未获成功回执，已跳过相关推文并标记已处理"
+                ),
                 delivery_status="partial_failed",
                 delivery_error=err_msg,
                 delivered_status_ids=self._dedupe_status_ids(delivered),
@@ -624,6 +683,7 @@ class SenderMergedForwardMixin:
         )
 
         async def send_fallback():
+            record_plain_fallback()
             fallback = await self._send_context_message(
                 context, umo, fallback_chain, "merged scheduled tweet fallback"
             )
@@ -640,7 +700,7 @@ class SenderMergedForwardMixin:
                 mode=mode,
                 omitted_videos=split_omitted_videos or omitted_videos,
                 error=error,
-                warning=fallback.warning or split_warning,
+                warning=combine_warnings(split_warning, fallback.warning),
                 delivery_status=status,
                 delivery_error=error,
                 delivered_status_ids=remaining_ids if fallback.success else (),

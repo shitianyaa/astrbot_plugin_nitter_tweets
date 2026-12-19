@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+try:
+    from ..shared.delivery_trace import trace_delivery_task, take_delivery_trace
+except ImportError:
+    from shared.delivery_trace import trace_delivery_task, take_delivery_trace
+
 import asyncio
 import time
 
-from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent
 
 try:
@@ -99,6 +103,7 @@ class LinkPreviewMixin:
             return False
         return bool(sender and self_id and sender == self_id)
 
+    @trace_delivery_task
     async def _cmd_link_preview_impl(self, event: AstrMessageEvent):
         """Handle passive status-link preview for one message."""
         if not self._link_preview_enabled():
@@ -137,17 +142,15 @@ class LinkPreviewMixin:
                                 int(raw["self_id"]),
                             ),
                         ):
-                            logger.debug(
-                                "[NitterTweets] link preview arbiter lost, "
-                                "skipping: umo=%s",
-                                umo,
+                            safe_block_log(
+                                "debug",
+                                "[NitterTweets] link preview arbiter lost, skipping",
                             )
                             return
                     except Exception as exc:
-                        logger.debug(
-                            "[NitterTweets] link preview arbiter error, "
-                            "proceeding without arbitration: %s",
-                            exc,
+                        safe_block_log(
+                            "debug",
+                            f"[NitterTweets] link preview arbiter error, proceeding without arbitration ({type(exc).__name__})",
                         )
 
         event.stop_event()
@@ -160,21 +163,21 @@ class LinkPreviewMixin:
             True,
         )
 
+        preferred_source = config_get(
+            self.config, "link_preview_preferred_source", "FxTwitter"
+        )
         for link in links:
             if self._link_preview_debounce_hit(umo, link.status_id):
-                logger.debug(
-                    "[NitterTweets] link preview debounced: status_id=%s umo=%s",
-                    link.status_id,
-                    umo,
+                safe_block_log(
+                    "debug",
+                    f"[NitterTweets] link preview debounced: status_id={link.status_id}",
                 )
                 continue
 
             if not self._claim_link_preview(umo, link.status_id):
-                logger.debug(
-                    "[NitterTweets] link preview already in flight: "
-                    "status_id=%s umo=%s",
-                    link.status_id,
-                    umo,
+                safe_block_log(
+                    "debug",
+                    f"[NitterTweets] link preview already in flight: status_id={link.status_id}",
                 )
                 continue
 
@@ -182,6 +185,7 @@ class LinkPreviewMixin:
                 link_started = time.perf_counter()
                 tweet = None
                 task_warnings: list[str] = []
+                source_trace: list[str] = []
                 try:
                     tweet = await resolve_status_tweet_async(
                         link,
@@ -189,6 +193,8 @@ class LinkPreviewMixin:
                             config_get(self.config, "media_quality", "high") or "high"
                         ),
                         proxy_url=fetch_proxy_url(self.config, "api"),
+                        preferred_source=preferred_source,
+                        source_trace=source_trace,
                     )
                 except StatusResolveError as exc:
                     safe_block_log(
@@ -215,9 +221,9 @@ class LinkPreviewMixin:
                             )
                         )
                     except Exception as send_exc:
-                        logger.debug(
-                            "[NitterTweets] link preview failure notice send failed: %s",
-                            send_exc,
+                        safe_block_log(
+                            "debug",
+                            f"[NitterTweets] link preview failure notice send failed ({type(send_exc).__name__})",
                         )
                     continue
                 except Exception as exc:
@@ -246,13 +252,29 @@ class LinkPreviewMixin:
                             )
                         )
                     except Exception as send_exc:
-                        logger.debug(
-                            "[NitterTweets] link preview failure notice send failed: %s",
-                            send_exc,
+                        safe_block_log(
+                            "debug",
+                            f"[NitterTweets] link preview failure notice send failed ({type(send_exc).__name__})",
                         )
                     continue
 
-                if filter_sensitive and tweet.possibly_sensitive is True:
+                resolution = {
+                    "instance": source_trace[-1] if source_trace else "",
+                    "failover_trace": " → ".join(source_trace)
+                    if len(source_trace) > 1
+                    else "",
+                }
+                hide_quote = (
+                    filter_sensitive
+                    and tweet.quote is not None
+                    and tweet.quote.possibly_sensitive is True
+                )
+                if hide_quote:
+                    tweet.quote = None
+                if (filter_sensitive and tweet.possibly_sensitive is True) or (
+                    hide_quote
+                    and not (tweet.text or tweet.media or tweet.media_candidates)
+                ):
                     safe_task_log(
                         "info",
                         "推文链接解析完成",
@@ -262,6 +284,7 @@ class LinkPreviewMixin:
                         sent_count=0,
                         filtered_count=1,
                         filtered_label="过滤敏感推文",
+                        **resolution,
                         result_status="敏感推文已过滤",
                         elapsed_ms=(time.perf_counter() - link_started) * 1000,
                     )
@@ -271,12 +294,10 @@ class LinkPreviewMixin:
                     try:
                         await self.translator.attach_translations([tweet], umo)
                     except Exception as exc:
-                        task_warnings.append(f"翻译失败: {exc}")
-                        logger.warning(
-                            "[NitterTweets] link preview translate failed: "
-                            "status_id=%s error=%s",
-                            link.status_id,
-                            exc,
+                        task_warnings.append(f"翻译失败: {type(exc).__name__}")
+                        safe_block_log(
+                            "debug",
+                            f"[NitterTweets] link preview translate failed: status_id={link.status_id} ({type(exc).__name__})",
                         )
 
                     try:
@@ -284,12 +305,10 @@ class LinkPreviewMixin:
                             [tweet], force_all_media=True
                         )
                     except Exception as exc:
-                        task_warnings.append(f"媒体准备失败: {exc}")
-                        logger.warning(
-                            "[NitterTweets] link preview media failed: "
-                            "status_id=%s error=%s",
-                            link.status_id,
-                            exc,
+                        task_warnings.append(f"媒体准备失败: {type(exc).__name__}")
+                        safe_block_log(
+                            "debug",
+                            f"[NitterTweets] link preview media failed: status_id={link.status_id} ({type(exc).__name__})",
                         )
 
                     username = tweet.username or link.username or "unknown"
@@ -307,12 +326,10 @@ class LinkPreviewMixin:
                         elapsed_ms = (time.perf_counter() - link_started) * 1000
                         media_items = getattr(tweet, "media", []) or []
                         photo_count = sum(
-                            1 for m in media_items if getattr(m, "type", "") == "photo"
+                            1 for m in media_items if getattr(m, "is_image", False)
                         )
                         video_count = sum(
-                            1
-                            for m in media_items
-                            if getattr(m, "type", "") in ("video", "gif")
+                            1 for m in media_items if getattr(m, "is_video", False)
                         )
                         media_desc = (
                             f"图片 {photo_count} 张"
@@ -332,8 +349,12 @@ class LinkPreviewMixin:
                             tweet_count=1,
                             sent_count=1,
                             media_summary=media_desc,
+                            delivery_trace=take_delivery_trace(),
+                            **resolution,
                             target_success_ratio="1/1",
                             result_status="成功（含告警）" if task_warnings else "成功",
+                            filtered_count=int(hide_quote),
+                            filtered_label="隐藏敏感引用",
                             warning_detail="; ".join(task_warnings),
                             elapsed_ms=elapsed_ms,
                         )
@@ -346,6 +367,8 @@ class LinkPreviewMixin:
                             trigger="passive_link",
                             tweet_count=1,
                             sent_count=0,
+                            delivery_trace=take_delivery_trace(),
+                            **resolution,
                             target_success_ratio="0/1",
                             result_status="发送失败",
                             warning_detail="; ".join(
@@ -357,16 +380,16 @@ class LinkPreviewMixin:
                     try:
                         await asyncio.to_thread(self.media.cleanup_after_send, [tweet])
                     except Exception as cleanup_exc:
-                        logger.debug(
-                            "[NitterTweets] link preview async cleanup failed: %s",
-                            cleanup_exc,
+                        safe_block_log(
+                            "debug",
+                            f"[NitterTweets] link preview async cleanup failed ({type(cleanup_exc).__name__})",
                         )
                         try:
                             self.media.cleanup_after_send([tweet])
                         except Exception as cleanup_exc2:
-                            logger.debug(
-                                "[NitterTweets] link preview sync cleanup failed: %s",
-                                cleanup_exc2,
+                            safe_block_log(
+                                "debug",
+                                f"[NitterTweets] link preview sync cleanup failed ({type(cleanup_exc2).__name__})",
                             )
             finally:
                 self._release_link_preview(umo, link.status_id)
