@@ -2,22 +2,22 @@ from __future__ import annotations
 
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from astrbot.api import logger
 
 try:
-    from .batch import BatchRunner, split_batches
+    from .batch import BatchRunner
     from .provider import TranslationModel
     from ..config import config_get, parse_config_bool
     from ..shared.observability import safe_block_log
-    from ..shared import TweetItem, clamp_int, strip_external_links
+    from ..shared import TweetItem, strip_external_links
 except ImportError:
-    from ai.batch import BatchRunner, split_batches
+    from ai.batch import BatchRunner
     from ai.provider import TranslationModel
     from config import config_get, parse_config_bool
     from shared.observability import safe_block_log
-    from shared import TweetItem, clamp_int, strip_external_links
+    from shared import TweetItem, strip_external_links
 
 
 LOG_PREFIX = "[NitterTweets]"
@@ -140,17 +140,11 @@ class TweetTranslator:
         self.batch_enabled = parse_config_bool(
             config_get(config, "translate_batch_enabled", False), False
         )
-        self.batch_size = _limit(config, "translate_batch_size", 50, 1, 100)
-        self.batch_tokens = _limit(
-            config, "translate_batch_max_tokens", 12000, 1000, 128000
-        )
+        self.batch_size = _limit(config, "translate_batch_size", 20, 1, 100)
         self.disable_thinking = (
             config_get(config, "translate_thinking_mode", "默认") == "关闭思考"
         )
         self.min_chars = 8
-        self.max_chars = clamp_int(
-            config_get(config, "translate_max_chars", 2000), 100, 10000
-        )
         self.chinese_ratio_threshold = 0.2
         self.prompt_template = self._load_prompt(config)
         if "{text}" not in self.prompt_template:
@@ -168,9 +162,6 @@ class TweetTranslator:
         for index in range(len(tweets)):
             await plan.prepare(index)
         return plan.report
-
-    def prompt_text(self, text: str) -> str:
-        return strip_external_links(text)[: self.max_chars].rstrip()
 
     def clean_translation(self, value: str, original: str) -> str:
         result = strip_external_links(self._clean(value.strip()))
@@ -302,33 +293,59 @@ class TranslationPlan:
         self.report = TranslationReport()
         self.elapsed = 0.0
         self.runner = None
-        self.keys = {}
-        self.entries = []
-        self.groups = {}
-        self.results = {}
-        self.batch = translator.batch_enabled and translator.batch_size > 1
+        self.keys: dict[int, dict[str, int]] = {}
+        self.owners: dict[int, int] = {}
+        self.groups: dict[int, list[tuple[int, str]]] = {}
+        self.results: dict[int, str] = {}
         active = translator.enabled if enabled is None else enabled
+        batch = translator.batch_enabled and translator.batch_size > 1
         by_text = {}
+        pending = []
+        count = 0
         for i, tweet in enumerate(tweets):
             item = TranslationTweetResult(tweet.status_id or f"index-{i + 1}")
             self.report.tweet_results.append(item)
             if not active:
                 continue
-            if tweet.translation:
-                item.status = "existing"
-                item.chars = len(tweet.translation)
+            # Stable, disjoint IDs even when either part is skipped or deduplicated.
+            parts = [("body", tweet, i + 1)]
+            if tweet.quote is not None:
+                parts.append(("quote", tweet.quote, len(tweets) + i + 1))
+            fresh = []
+            for name, part, key in parts:
+                if part.translation:
+                    item.status = "existing"
+                    item.chars += len(part.translation)
+                    continue
+                should, reason = translator._should_translate(part.text)
+                if name == "body":
+                    item.reason = reason
+                text = strip_external_links(part.text) if should else ""
+                if not text:
+                    continue
+                target = by_text.setdefault(text, key) if batch else key
+                self.keys.setdefault(i, {})[name] = target
+                if key == target:
+                    self.owners[key] = i
+                    fresh.append((key, text))
+            if i in self.keys:
+                item.reason = ""
+            else:
+                if item.status != "existing":
+                    item.status = "skipped"
                 self.report.skipped += 1
-                continue
-            should, item.reason = translator._should_translate(tweet.text)
-            text = translator.prompt_text(tweet.text) if should else ""
-            if not text:
-                item.status = "skipped"
-                self.report.skipped += 1
-                continue
-            key = by_text.setdefault(text, i + 1) if self.batch else i + 1
-            self.keys[i] = key
-            if key == i + 1:
-                self.entries.append((key, text))
+            if not batch:
+                for entry in fresh:
+                    self.groups[entry[0]] = [entry]
+            elif fresh:
+                pending.extend(fresh)
+                count += 1
+                if count == translator.batch_size:
+                    self.groups[pending[0][0]] = pending
+                    pending = []
+                    count = 0
+        if pending:
+            self.groups[pending[0][0]] = pending
 
     async def _start(self):
         t = self.translator
@@ -342,18 +359,15 @@ class TranslationPlan:
             return
         model = TranslationModel(t.context, pid, t.disable_thinking)
         self.runner = BatchRunner(model, t.prompt_template)
-        limit = model.input_limit(t.batch_tokens) if self.batch else t.batch_tokens
-        for group in split_batches(
-            self.entries, t.prompt_template, t.batch_size if self.batch else 1, limit
-        ):
-            self.groups[group[0][0]] = group
 
     async def _run_group(self, group):
         runner = self.runner
         runner.last_error = ""
         t = self.translator
         if len(group) > 1:
-            self.results.update(await runner.translate(group, t.clean_translation))
+            self.results.update(
+                await runner.translate(group, self.owners, t.clean_translation)
+            )
         else:
             runner.batches += 1
             key, text = group[0]
@@ -366,7 +380,12 @@ class TranslationPlan:
                         self.results[key] = t.clean_translation(value, text)
                     break
                 runner.last_error = error
-                if error in ("unavailable", "invalid", "length", "unsupported"):
+                if error == "length":
+                    self.results[key] = await runner.translate_fragments(
+                        key, text, t.clean_translation
+                    )
+                    break
+                if error in ("unavailable", "invalid", "unsupported"):
                     break
         stats = runner.model.stats
         self.report.calls = stats.calls
@@ -384,24 +403,38 @@ class TranslationPlan:
         if index in self.keys:
             if not self.report.provider_source:
                 await self._start()
-            key = self.keys[index]
-            group = self.groups.pop(key, None)
-            if group:
-                start = time.monotonic()
-                await self._run_group(group)
-                self.elapsed += time.monotonic() - start
             tweet = self.tweets[index]
-            value = self.results.get(key)
+            failed = False
+            for name, key in self.keys[index].items():
+                group = self.groups.pop(key, None)
+                if group and self.runner:
+                    start = time.monotonic()
+                    await self._run_group(group)
+                    self.elapsed += time.monotonic() - start
+                value = self.results.get(key)
+                if not value:
+                    failed = True
+                    continue
+                if key in self.runner.partial_keys:
+                    failed = True
+                if name == "body":
+                    tweet.translation = value
+                else:
+                    tweet.quote = replace(tweet.quote, translation=value)
+                item.chars += len(value)
             if not self.runner:
                 item.status = "unavailable"
-            elif value:
-                tweet.translation = value
+            elif not failed:
                 item.status = "done"
-                item.chars = len(value)
                 self.report.translated += 1
             else:
-                item.status = "failed"
-                _append_ai_warning(tweet, AI_TRANSLATION_FAILED_WARNING)
+                item.status = "partial" if item.chars else "failed"
+                warning = (
+                    "翻译：部分内容未译出，已保留原文。"
+                    if item.chars
+                    else AI_TRANSLATION_FAILED_WARNING
+                )
+                _append_ai_warning(tweet, warning)
                 self.report.failed += 1
         if index + 1 == len(self.tweets) and len(self.tweets) > 1 and self.runner:
             self._summarize()

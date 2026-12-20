@@ -71,6 +71,7 @@ class SQLiteSerdeMixin:
             quote=TweetQuote(
                 username=str(quote.get("username") or ""),
                 text=str(quote.get("text") or ""),
+                translation=str(quote.get("translation") or ""),
                 url=str(quote.get("url") or ""),
                 possibly_sensitive=(
                     quote["possibly_sensitive"]

@@ -539,7 +539,7 @@ function openGroupSheet(gid) {
         toggleRow(d.translate_enabled, "启用翻译", v => updateDraft(gid, "translate_enabled", v)),
         toggleRow(!d.hide_original_when_translated, "有译文时显示原文", v => updateDraft(gid, "hide_original_when_translated", !v)),
       ]),
-      h("span", { class: "hint-line", text: "订阅与历史重推共用「AI 翻译」中的模型设置。仅媒体推送跳过翻译。" }),
+      h("span", { class: "hint-line", text: "订阅与历史重推共用「AI 翻译」中的模型设置。启用后也会翻译转推原帖和可见引用。仅媒体推送跳过翻译。" }),
     ]),
   ]);
 
@@ -795,10 +795,20 @@ function renderTargetChips(group, draft, probe) {
   return h("div", { class: "chip-list", "data-target-chips": "true" },
     targets.map(t => {
       const info = probe?.targets?.find(x => x.umo === t);
-      const { label, id: targetId } = replayTargetParts(t);
-      return h("span", { class: "chip", title: t }, [
-        h("span", { text: label }),
-        targetId ? h("span", { class: "replay-target-id", text: replayTargetShortId(targetId) }) : null,
+      const split = t.lastIndexOf(":");
+      const prefix = split < 0 ? "" : t.slice(0, split);
+      const suffix = split < 0 ? t : t.slice(split);
+      return h("span", { class: "chip target-umo-chip", title: t }, [
+        h("button", {
+          type: "button", class: "target-umo-copy", "aria-label": "复制 " + t,
+          onClick: async () => {
+            const ok = await copyPlainText(t);
+            pushNotice(ok ? "success" : "error", ok ? "已复制完整 UMO" : "复制失败，请检查剪贴板权限");
+          },
+        }, [
+          prefix ? h("span", { class: "target-umo-prefix", text: prefix }) : null,
+          h("span", { class: "target-umo-suffix" }, [h("bdi", { dir: "ltr", text: suffix })]),
+        ]),
         info ? h("span", { class: `badge ${info.valid ? "badge-ok" : "badge-danger"}`, text: info.platform_kind || (info.valid ? "有效" : "失败") }) : null,
         h("button", { class: "btn-icon chip-remove", title: "移除", "aria-label": `移除 ${t}`, html: svgIcon("close", 12), onClick: () => {
           if (state.actionBusy) return;

@@ -346,6 +346,28 @@ function renderTerminal(container, entries, { title = "probe.sh", empty = "暂�
   if (wasAtBottom) body.scrollTop = body.scrollHeight;
 }
 
+async function copyPlainText(text) {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch (_) {}
+  const previous = document.activeElement;
+  const ta = h("textarea", { style: { position: "fixed", opacity: "0" } });
+  ta.value = text;
+  document.body.appendChild(ta);
+  try {
+    ta.select();
+    return document.execCommand("copy");
+  } catch (_) {
+    return false;
+  } finally {
+    ta.remove();
+    previous?.focus?.({ preventScroll: true });
+  }
+}
+
 /* ==========================================================================
    7e. 错误追踪终端（macOS 仿苹果黑曜石终端）
    专用于推文发送失败时的 ActionFailed 等错误追踪，支持状态提取、高亮与一键复制。
@@ -364,23 +386,7 @@ function renderErrorTerminal(rawError, { title = "delivery_error.log", status = 
     html: `${svgIcon("copy", 11)}<span>复制</span>`,
     onClick: async (e) => {
       e.stopPropagation();
-      let copied = false;
-      try {
-        if (navigator.clipboard?.writeText) {
-          await navigator.clipboard.writeText(str);
-          copied = true;
-        }
-      } catch (_) {}
-      if (!copied) {
-        const ta = document.createElement("textarea");
-        ta.value = str;
-        ta.style.position = "fixed";
-        ta.style.opacity = "0";
-        document.body.appendChild(ta);
-        ta.select();
-        try { document.execCommand("copy"); copied = true; } catch (_) {}
-        document.body.removeChild(ta);
-      }
+      const copied = await copyPlainText(str);
       if (copied) {
         copyBtn.innerHTML = `${svgIcon("check", 11)}<span>已复制</span>`;
         copyBtn.classList.add("copied");

@@ -665,7 +665,7 @@
         "description": "手动查询与链接解析：启用翻译",
         "type": "bool",
         "default": false,
-        "hint": "翻译手动查询、搜索和链接解析中的非中文推文。订阅和历史重推由各分组单独设置。"
+        "hint": "翻译手动查询、搜索和链接解析中的非中文推文。订阅和历史重推由各分组单独设置。转推原帖和可见引用正文也会翻译，可能增加模型用量。"
       },
       "translation_provider_id": {
         "description": "翻译模型",
@@ -690,20 +690,8 @@
       "translate_batch_size": {
         "description": "每批最大推文数",
         "type": "int",
-        "default": 50,
-        "hint": "范围 1–100。设为 1 时逐条翻译。模型容易漏译时可调低，不影响每轮推送额度。"
-      },
-      "translate_batch_max_tokens": {
-        "description": "每批最大输入 Token",
-        "type": "int",
-        "default": 12000,
-        "hint": "范围 1000–128000。估算提示词和正文的输入量，按模型上下文自动下调，为译文和推理预留空间。单条超出时单独翻译。"
-      },
-      "translate_max_chars": {
-        "description": "单条推文翻译字数上限",
-        "type": "int",
-        "default": 2000,
-        "hint": "每条推文最多发送给模型的字符数，范围 100–10000。"
+        "default": 20,
+        "hint": "范围 1–100，默认 20。主帖和引用合计一条。按完整推文分批，遇到超限时尝试拆分。设为 1 时逐条翻译，不影响每轮推送额度。"
       },
       "translate_prompt": {
         "description": "翻译提示词",

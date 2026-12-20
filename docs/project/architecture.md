@@ -121,7 +121,7 @@ HTML 只分类真实时间线、空页、登录/维护/错误页和异常页面�
 - `delivery/media_transport.py` + `delivery/sender_transport.py`: 媒体线上编码梯度（path / base64 / url / skip）与其执行；只有 OneBot 适配器启用，见[平台发送指南](./platform-delivery.md#媒体传输编码)。
 - `media_support/`: Nitter RSS、xdown、媒体下载、缓存和视频探测。
 - `storage/`: SQLite、push history、旧 KV seen 迁移。
-- `ai/enrichment.py` 负责按原位置收集候选、按需取译文及生成报告。`ai/batch.py` 按两项上限拆批、按编号校验和补翻。`ai/provider.py` 隔离翻译请求的思考参数和任务内回退状态。订阅先筛选再规划，每条在复制重试快照后才应用结果。模型批次不改变发送批次、逐目标历史和 seen。
+- `ai/enrichment.py` 负责按推文条数分批，分别收集正文和引用、按需取译文及生成报告。`ai/batch.py` 按编号校验和补翻，明确超限后优先按推文拆批，单段过长时再拆分文本。`ai/provider.py` 隔离翻译请求的思考参数和任务内回退状态。订阅先筛选再规划，每条在复制重试快照后才应用结果。模型批次不改变发送批次、逐目标历史和 seen。
 - `command_handlers/link_preview.py` 在表情仲裁和停止事件之前检查群聊范围，私聊沿用全局开关。同一消息的各条链接独立处理。
 - `rendering/`: 推文文本、平台安全 Markdown、MessageChain、OneBot raw nodes 渲染。
 - `config/`: 配置读取、分组迁移和旧字段兼容。

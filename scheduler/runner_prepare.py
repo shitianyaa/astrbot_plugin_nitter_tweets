@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from dataclasses import replace
 
 try:
     from ..ai import batch_plan, translation_task
@@ -240,6 +241,8 @@ class SchedulerPrepareMixin:
         # Retry and history snapshots may contain a previous translation.
         for tweet in tweets:
             tweet.translation = ""
+            if tweet.quote and tweet.quote.translation:
+                tweet.quote = replace(tweet.quote, translation="")
             tweet.ai_warnings = [
                 warning for warning in tweet.ai_warnings if "翻译" not in str(warning)
             ]

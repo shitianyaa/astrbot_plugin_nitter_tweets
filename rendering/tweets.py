@@ -1108,7 +1108,9 @@ class TweetMessageRenderer:
         if quoted_tweet:
             blocks.append(
                 TweetMessageRenderer._format_tweet_quote(
-                    quoted_tweet, link_style=link_style
+                    quoted_tweet,
+                    link_style=link_style,
+                    hide_original=hide_original_when_translated,
                 )
             )
 
@@ -1194,12 +1196,21 @@ class TweetMessageRenderer:
         return f"🔁 {name}转推{line_break}{header}"
 
     @staticmethod
-    def _format_tweet_quote(quote: TweetQuote, *, link_style: str) -> str:
+    def _format_tweet_quote(
+        quote: TweetQuote, *, link_style: str, hide_original: bool = False
+    ) -> str:
         title = "引用" + (f" @{quote.username}" if quote.username else "")
         if not quote.username and not quote.text.strip() and quote.url:
             title = "引用（未获取到正文）"
+        original = quote.text.strip()
+        body = original
+        translation = quote.translation.strip()
+        if translation and translation != original and original:
+            title += " · 译文"
+            body = translation
+            if not hide_original:
+                body += f"\n\n原文\n{original}"
         title = TweetMessageRenderer._tweet_heading(title, link_style)
-        body = quote.text.strip()
         if not body:
             return title
         if link_style == "qq_official_md":

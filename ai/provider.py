@@ -19,6 +19,7 @@ class ModelState:
     fallback: bool = False
     unavailable: bool = False
     retries_left: int = 4
+    length_retries_left: int = 16
     failures: int = 0
 
 
@@ -93,7 +94,13 @@ def _error_kind(exc):
         return "rate_limit"
     if code == 413 or any(
         x in message
-        for x in ("context length", "context_length_exceeded", "too many tokens")
+        for x in (
+            "context window",
+            "context limit",
+            "context length",
+            "context_length_exceeded",
+            "too many tokens",
+        )
     ):
         return "length"
     if "reasoning_effort" in message and any(
@@ -146,14 +153,6 @@ class TranslationModel:
         )
         self.stats = CallStats()
 
-    def input_limit(self, maximum: int) -> int:
-        config = getattr(_lookup(self.context, self.pid), "provider_config", {})
-        try:
-            window = int(config.get("max_context_tokens", 0))
-        except (ValueError, TypeError, OverflowError, AttributeError):
-            return maximum
-        return min(maximum, window // 4) if window > 0 else maximum
-
     def _fallback(self):
         self.state.fallback = True
         safe_block_log(
@@ -182,6 +181,22 @@ class TranslationModel:
                 result = await asyncio.wait_for(action, timeout=timeout)
                 self.stats.record(result)
                 self.state.failures = 0
+                raw = getattr(result, "raw_completion", None)
+                choices = (
+                    raw.get("choices")
+                    if isinstance(raw, dict)
+                    else getattr(raw, "choices", None)
+                )
+                reason = getattr(result, "finish_reason", None)
+                if isinstance(choices, (list, tuple)) and choices:
+                    choice = choices[0]
+                    reason = (
+                        choice.get("finish_reason", reason)
+                        if isinstance(choice, dict)
+                        else getattr(choice, "finish_reason", reason)
+                    )
+                if reason in ("length", "max_tokens", "max_output_tokens"):
+                    return None, "length"
                 return result, ""
             except Exception as exc:
                 error = _error_kind(exc)

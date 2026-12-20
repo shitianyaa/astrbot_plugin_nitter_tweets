@@ -26,7 +26,7 @@ python -m py_compile main.py scheduler/__init__.py scheduler/runner.py scheduler
 
 ## 批量翻译与群聊解析
 
-`tests/test_ai_batch.py` 和 `tests/test_ai_provider.py` 覆盖分批、回填、失败补救与 SDK 模拟传输。与 `tests/test_ai_enrichment.py` 一起运行。调度回归需检查后批阻塞时的直发顺序和合并阈值，搜索回归需检查未发送部分。群聊名单在 `tests/test_status_link_preview.py` 覆盖，检查拦截前静默跳过及私聊不受影响。
+`tests/test_ai_batch.py` 和 `tests/test_ai_provider.py` 覆盖按推文分批、正文与引用独立回填、长文超限拆分、失败补救与 SDK 模拟传输。与 `tests/test_ai_enrichment.py` 一起运行。调度回归需检查后批阻塞时的直发顺序和合并阈值，搜索回归需检查未发送部分。群聊名单在 `tests/test_status_link_preview.py` 覆盖，检查拦截前静默跳过及私聊不受影响。
 
 ## 测试维护
 

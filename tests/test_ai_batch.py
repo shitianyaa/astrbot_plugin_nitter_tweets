@@ -4,11 +4,9 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from ai.batch import _units, batch_prompt, split_batches
 from ai.enrichment import TweetTranslator
-from ai.provider import TranslationModel
 from command_handlers.manual import ManualCommandMixin
-from shared import TweetItem
+from shared import TweetItem, TweetQuote
 
 
 def tweets(n):
@@ -55,8 +53,8 @@ def translator(responder=echo, **cfg):
         (1, True, 1),
         (20, False, 20),
         (20, True, 1),
-        (50, True, 1),
-        (51, True, 2),
+        (21, True, 2),
+        (50, True, 3),
     ],
 )
 async def test_batch_boundary(count, enabled, calls):
@@ -155,25 +153,6 @@ async def test_no_retry_storm_on_unavailable_provider():
     assert report.calls == 1 and report.failed == 5
 
 
-def test_input_limit_and_exact_fit():
-    entries = [(1, 'long\\n"😇'), (2, "こんにちは")]
-    template = "custom {text}"
-    total = 16 + (_units(batch_prompt(template, entries)) + 2) // 3
-    assert list(split_batches(entries, template, 4, total)) == [entries]
-    for limit in (total - 1, 1):
-        assert list(split_batches(entries, template, 4, limit)) == [
-            [entries[0]],
-            [entries[1]],
-        ]
-    for window, want in [(8192, 2048), (65536, 12000), (0, 12000), ("bad", 12000)]:
-        ctx = SimpleNamespace(
-            get_provider_by_id=lambda _: SimpleNamespace(
-                provider_config={"max_context_tokens": window}
-            )
-        )
-        assert TranslationModel(ctx, "p", False).input_limit(12000) == want
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("merge", [False, True])
 async def test_manual_prepares_once_and_keeps_delivery_order(merge):
@@ -235,3 +214,131 @@ async def test_disabled_translation_and_media_captions_do_not_invoke_provider():
     await t.attach_translations(items)
     assert t.context.llm_generate.await_count == 1
     assert [x.translation for x in items] == ["译文1", "", "译文3"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch", [True, False])
+async def test_complete_long_body_and_quote_ignore_retired_limits(batch):
+    items = tweets(2)
+    items[0].text = "An English post. " * 1000 + "End of long post"
+    items[0].quote = TweetQuote(
+        "other", "Original quoted text. " * 200 + "Final quote line", ""
+    )
+    items[0].is_retweet = True
+    t = translator(
+        translate_batch_enabled=batch,
+        translate_batch_size=2,
+        translate_max_chars=100,
+        translate_batch_max_tokens=1000,
+    )
+    report = await t.attach_translations(items)
+    assert report.calls == (1 if batch else 3)
+    prompts = "\n".join(
+        call.kwargs["prompt"] for call in t.context.llm_generate.await_args_list
+    )
+    assert "End of long post" in prompts and "Final quote line" in prompts
+    assert items[0].quote.translation == ("译文3" if batch else "单条译文")
+    assert items[0].translation == ("译文1" if batch else "单条译文")
+    assert items[1].translation == ("译文2" if batch else "单条译文")
+
+
+@pytest.mark.asyncio
+async def test_quote_and_body_skip_independently():
+    items = tweets(4)
+    for i, tweet in enumerate(items):
+        tweet.quote = TweetQuote("q", f"Another quoted message {i}", "")
+    items[0].text = "主帖已经是中文了"
+    items[1].translation = "已有主帖译文"
+    items[2].quote = TweetQuote("q", "引用已经是中文了", "")
+    items[3].quote = TweetQuote(
+        "q", "Previously translated", "", translation="已有引用译文"
+    )
+    t = translator()
+    await t.attach_translations(items)
+    assert [(x.translation, x.quote.translation) for x in items] == [
+        ("", "译文5"),
+        ("已有主帖译文", "译文6"),
+        ("译文3", ""),
+        ("译文4", "已有引用译文"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_length_split_keeps_tweets_and_quotes_together():
+    batches = []
+
+    async def generate(prompt, **kwargs):
+        entries = json.loads(prompt.split("待翻译数据：\n")[-1])
+        batches.append([e["id"] for e in entries])
+        if len(entries) > 2:
+            raise ValueError("maximum context length")
+        return await echo(prompt)
+
+    items = tweets(4)
+    for i, tweet in enumerate(items):
+        tweet.quote = TweetQuote("q", f"Quote number {i}", "")
+    await translator(generate).attach_translations(items)
+    assert batches == [
+        [1, 5, 2, 6, 3, 7, 4, 8],
+        [1, 5, 2, 6],
+        [3, 7, 4, 8],
+        [1, 5],
+        [2, 6],
+        [3, 7],
+        [4, 8],
+    ]
+    assert all(t.translation and t.quote.translation for t in items)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch", [True, False])
+async def test_truncated_single_preserves_failed_paragraph(batch):
+    items = tweets(1)
+    items[0].text = "First paragraph.\n\nSecond paragraph."
+    t = translator(
+        [
+            SimpleNamespace(
+                completion_text="残缺",
+                raw_completion=SimpleNamespace(
+                    choices=[SimpleNamespace(finish_reason="length")]
+                ),
+            ),
+            SimpleNamespace(completion_text="第一段。"),
+            TimeoutError(),
+        ],
+        translate_batch_enabled=batch,
+    )
+    report = await t.attach_translations(items)
+    assert items[0].translation == "第一段。\n\nSecond paragraph."
+    assert report.tweet_results[0].status == "partial"
+    assert any("部分内容未译出" in warning for warning in items[0].ai_warnings)
+    assert report.calls == 3
+    assert (
+        t.context.llm_generate.await_args_list[0]
+        .kwargs["prompt"]
+        .endswith(items[0].text)
+    )
+
+
+@pytest.mark.asyncio
+async def test_partial_quote_failure_preserves_main_translation():
+    item = tweets(1)[0]
+    item.quote = TweetQuote("q", "Quoted original message", "")
+    t = translator([reply([(1, "主帖翻译成功")]), TimeoutError()])
+    report = await t.attach_translations([item])
+    assert item.translation == "主帖翻译成功" and not item.quote.translation
+    assert report.tweet_results[0].status == "partial"
+
+
+@pytest.mark.asyncio
+async def test_disabled_replay_clears_both_translations():
+    from scheduler.runner_prepare import SchedulerPrepareMixin
+
+    tweet = tweets(1)[0]
+    tweet.translation = "原有正文译文"
+    tweet.quote = TweetQuote(
+        "q", "Quoted original message", "", translation="原有引用译文"
+    )
+    await SchedulerPrepareMixin()._translate_subscription([tweet], None, enabled=False)
+    assert not tweet.translation and not tweet.quote.translation
+    assert tweet.quote.text == "Quoted original message"
