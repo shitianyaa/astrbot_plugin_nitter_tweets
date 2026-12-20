@@ -1,23 +1,26 @@
 from __future__ import annotations
 
-import asyncio
 import re
+import time
 from dataclasses import dataclass, field
 
 from astrbot.api import logger
 
 try:
+    from .batch import BatchRunner, split_batches
+    from .provider import TranslationModel
     from ..config import config_get, parse_config_bool
     from ..shared.observability import safe_block_log
     from ..shared import TweetItem, clamp_int, strip_external_links
 except ImportError:
+    from ai.batch import BatchRunner, split_batches
+    from ai.provider import TranslationModel
     from config import config_get, parse_config_bool
     from shared.observability import safe_block_log
     from shared import TweetItem, clamp_int, strip_external_links
 
 
 LOG_PREFIX = "[NitterTweets]"
-LLM_CALL_TIMEOUT_SECONDS = 15.0
 LLM_CALL_MAX_ATTEMPTS = 3
 
 AI_TRANSLATION_FAILED_WARNING = "翻译：AI 翻译调用失败，已跳过。"
@@ -55,48 +58,14 @@ class TranslationReport:
     skipped: int = 0
     failed: int = 0
     tweet_results: list[TranslationTweetResult] = field(default_factory=list)
+    calls: int = 0
+    batches: int = 0
+    recoveries: int = 0
 
 
 def _append_ai_warning(tweet: TweetItem, warning: str) -> None:
     if warning and warning not in tweet.ai_warnings:
         tweet.ai_warnings.append(warning)
-
-
-async def _llm_generate_with_retry(
-    context,
-    *,
-    provider_id: str,
-    purpose: str,
-    status_id: str,
-    **kwargs,
-):
-    last_error = ""
-    for attempt in range(1, LLM_CALL_MAX_ATTEMPTS + 1):
-        try:
-            response = await asyncio.wait_for(
-                context.llm_generate(chat_provider_id=provider_id, **kwargs),
-                timeout=LLM_CALL_TIMEOUT_SECONDS,
-            )
-            return response, ""
-        except TimeoutError:
-            last_error = f"timeout({LLM_CALL_TIMEOUT_SECONDS:g}s)"
-            safe_block_log(
-                "warning",
-                f"{LOG_PREFIX} AI {purpose} 调用超时: status={status_id}, "
-                f"provider={provider_id}, attempt={attempt}/{LLM_CALL_MAX_ATTEMPTS}, "
-                f"error={last_error}",
-            )
-        except Exception as exc:
-            last_error = type(exc).__name__ or "exception"
-            status = getattr(exc, "status_code", None) or getattr(exc, "status", None)
-            http_detail = f", http_status={status}" if isinstance(status, int) else ""
-            safe_block_log(
-                "warning",
-                f"{LOG_PREFIX} AI {purpose} 调用失败: status={status_id}, "
-                f"provider={provider_id}, attempt={attempt}/{LLM_CALL_MAX_ATTEMPTS}, "
-                f"error={last_error}{http_detail}",
-            )
-    return None, last_error or "failed"
 
 
 def format_ai_tweet_summary(
@@ -168,6 +137,16 @@ class TweetTranslator:
         self.provider_id = str(
             config_get(config, "translation_provider_id", "") or ""
         ).strip()
+        self.batch_enabled = parse_config_bool(
+            config_get(config, "translate_batch_enabled", False), False
+        )
+        self.batch_size = _limit(config, "translate_batch_size", 50, 1, 100)
+        self.batch_tokens = _limit(
+            config, "translate_batch_max_tokens", 12000, 1000, 128000
+        )
+        self.disable_thinking = (
+            config_get(config, "translate_thinking_mode", "默认") == "关闭思考"
+        )
         self.min_chars = 8
         self.max_chars = clamp_int(
             config_get(config, "translate_max_chars", 2000), 100, 10000
@@ -185,87 +164,19 @@ class TweetTranslator:
         *,
         enabled: bool | None = None,
     ) -> TranslationReport:
-        report = TranslationReport()
-        if enabled is None:
-            enabled = self.enabled
-        if not enabled:
-            logger.debug(f"{LOG_PREFIX} 翻译已跳过: translate_enabled=false")
-            report.tweet_results = [
-                TranslationTweetResult(
-                    status_id=tweet.status_id or f"index-{index}",
-                    status="off",
-                )
-                for index, tweet in enumerate(tweets, 1)
-            ]
-            return report
-        if not tweets:
-            logger.debug(f"{LOG_PREFIX} 翻译已跳过: no_tweets")
-            return report
+        plan = TranslationPlan(self, tweets, umo, enabled)
+        for index in range(len(tweets)):
+            await plan.prepare(index)
+        return plan.report
 
-        translated = skipped = failed = 0
-        candidates: list[tuple[TweetItem, str, TranslationTweetResult, str]] = []
-        for index, tweet in enumerate(tweets, 1):
-            sid = tweet.status_id or f"index-{index}"
-            tweet_result = TranslationTweetResult(status_id=sid)
-            report.tweet_results.append(tweet_result)
-            if tweet.translation:
-                tweet_result.status = "existing"
-                tweet_result.chars = len(tweet.translation)
-                skipped += 1
-                continue
+    def prompt_text(self, text: str) -> str:
+        return strip_external_links(text)[: self.max_chars].rstrip()
 
-            should, reason = self._should_translate(tweet.text)
-            if not should:
-                tweet_result.status = "skipped"
-                tweet_result.reason = reason
-                skipped += 1
-                continue
-
-            candidates.append((tweet, sid, tweet_result, reason))
-
-        if not candidates:
-            report.skipped = skipped
-            return report
-
-        provider_id, source = await self._resolve_provider(umo)
-        report.provider_id = provider_id
-        report.provider_source = source
-        if not provider_id:
-            if not self._warned_no_provider:
-                logger.warning(f"{LOG_PREFIX} 翻译已启用但没有可用模型")
-                self._warned_no_provider = True
-            for _, _, tweet_result, _ in candidates:
-                tweet_result.status = "unavailable"
-            report.skipped = skipped
-            return report
-        if len(candidates) > 1:
-            safe_block_log(
-                "info",
-                f"{LOG_PREFIX} 翻译开始: tweets={len(candidates)}, provider={provider_id} ({source})",
-            )
-
-        for tweet, sid, tweet_result, reason in candidates:
-            result = await self._translate(provider_id, tweet, sid)
-            if result:
-                tweet.translation = result
-                tweet_result.status = "done"
-                tweet_result.reason = reason
-                tweet_result.chars = len(result)
-                translated += 1
-            else:
-                tweet_result.status = "failed"
-                tweet_result.reason = reason
-                failed += 1
-
-        report.translated = translated
-        report.skipped = skipped
-        report.failed = failed
-        if len(tweets) > 1:
-            safe_block_log(
-                "info",
-                f"{LOG_PREFIX} 翻译完成: translated={translated}, skipped={skipped}, failed={failed}",
-            )
-        return report
+    def clean_translation(self, value: str, original: str) -> str:
+        result = strip_external_links(self._clean(value.strip()))
+        if re.match(r'^\{\s*"items"\s*:', result):
+            return ""
+        return "" if self._same(result, original) else result
 
     # ── 判断是否需要翻译 ──
 
@@ -296,37 +207,6 @@ class TweetTranslator:
     @staticmethod
     def _is_empty_tweet_body(text: str) -> bool:
         return str(text or "").strip() in {"", "(无正文)", "（无正文）"}
-
-    async def _translate(
-        self, provider_id: str, tweet: TweetItem, status_id: str
-    ) -> str:
-        text = tweet.text
-        prompt_text = strip_external_links(text)
-        if not prompt_text:
-            return ""
-        if len(prompt_text) > self.max_chars:
-            prompt_text = prompt_text[: self.max_chars].rstrip()
-
-        prompt = self.prompt_template.replace("{text}", prompt_text)
-        resp, error = await _llm_generate_with_retry(
-            self.context,
-            provider_id=provider_id,
-            purpose="translation",
-            status_id=status_id,
-            prompt=prompt,
-        )
-        if resp is None:
-            _append_ai_warning(tweet, AI_TRANSLATION_FAILED_WARNING)
-            safe_block_log(
-                "warning",
-                f"{LOG_PREFIX} 翻译重试后仍失败: status={status_id}, error={error}",
-            )
-            return ""
-
-        result = strip_external_links(self._clean((resp.completion_text or "").strip()))
-        if self._same(result, prompt_text):
-            return ""
-        return result
 
     # ── Provider 解析（配置 > 当前会话 > 第一个） ──
 
@@ -397,3 +277,155 @@ class TweetTranslator:
             return SPACE_RE.sub("", v or "").casefold()
 
         return bool(left) and norm(left) == norm(right)
+
+
+def _limit(config, key, default, low, high):
+    value = config_get(config, key, default)
+    return value if type(value) is int and low <= value <= high else default
+
+
+def batch_plan(translator, tweets, umo, *, enabled=None):
+    if getattr(translator, "batch_enabled", False) is not True:
+        return None
+    if not (translator.enabled if enabled is None else enabled):
+        return None
+    return TranslationPlan(translator, list(tweets), umo, enabled)
+
+
+class TranslationPlan:
+    """Plan by original position. Apply a result only when its item reaches preparation."""
+
+    def __init__(self, translator, tweets, umo, enabled):
+        self.translator = translator
+        self.tweets = tweets
+        self.umo = umo
+        self.report = TranslationReport()
+        self.elapsed = 0.0
+        self.runner = None
+        self.keys = {}
+        self.entries = []
+        self.groups = {}
+        self.results = {}
+        self.batch = translator.batch_enabled and translator.batch_size > 1
+        active = translator.enabled if enabled is None else enabled
+        by_text = {}
+        for i, tweet in enumerate(tweets):
+            item = TranslationTweetResult(tweet.status_id or f"index-{i + 1}")
+            self.report.tweet_results.append(item)
+            if not active:
+                continue
+            if tweet.translation:
+                item.status = "existing"
+                item.chars = len(tweet.translation)
+                self.report.skipped += 1
+                continue
+            should, item.reason = translator._should_translate(tweet.text)
+            text = translator.prompt_text(tweet.text) if should else ""
+            if not text:
+                item.status = "skipped"
+                self.report.skipped += 1
+                continue
+            key = by_text.setdefault(text, i + 1) if self.batch else i + 1
+            self.keys[i] = key
+            if key == i + 1:
+                self.entries.append((key, text))
+
+    async def _start(self):
+        t = self.translator
+        pid, source = await t._resolve_provider(self.umo)
+        self.report.provider_id = pid
+        self.report.provider_source = source
+        if not pid:
+            if not t._warned_no_provider:
+                logger.warning(f"{LOG_PREFIX} 翻译已启用但没有可用模型")
+                t._warned_no_provider = True
+            return
+        model = TranslationModel(t.context, pid, t.disable_thinking)
+        self.runner = BatchRunner(model, t.prompt_template)
+        limit = model.input_limit(t.batch_tokens) if self.batch else t.batch_tokens
+        for group in split_batches(
+            self.entries, t.prompt_template, t.batch_size if self.batch else 1, limit
+        ):
+            self.groups[group[0][0]] = group
+
+    async def _run_group(self, group):
+        runner = self.runner
+        runner.last_error = ""
+        t = self.translator
+        if len(group) > 1:
+            self.results.update(await runner.translate(group, t.clean_translation))
+        else:
+            runner.batches += 1
+            key, text = group[0]
+            prompt = t.prompt_template.replace("{text}", text)
+            for _ in range(LLM_CALL_MAX_ATTEMPTS):
+                response, error = await runner.model.request(prompt, multiple=False)
+                if not error:
+                    value = getattr(response, "completion_text", "") or ""
+                    if isinstance(value, str):
+                        self.results[key] = t.clean_translation(value, text)
+                    break
+                runner.last_error = error
+                if error in ("unavailable", "invalid", "length", "unsupported"):
+                    break
+        stats = runner.model.stats
+        self.report.calls = stats.calls
+        self.report.batches = runner.batches
+        self.report.recoveries = runner.recoveries
+        failed = sum(not self.results.get(key) for key, _ in group)
+        if failed:
+            safe_block_log(
+                "warning",
+                f"{LOG_PREFIX} 翻译未完成: provider={self.report.provider_id}, failed={failed}, reason={runner.last_error or 'empty'}",
+            )
+
+    async def prepare(self, index: int) -> TranslationReport:
+        item = self.report.tweet_results[index]
+        if index in self.keys:
+            if not self.report.provider_source:
+                await self._start()
+            key = self.keys[index]
+            group = self.groups.pop(key, None)
+            if group:
+                start = time.monotonic()
+                await self._run_group(group)
+                self.elapsed += time.monotonic() - start
+            tweet = self.tweets[index]
+            value = self.results.get(key)
+            if not self.runner:
+                item.status = "unavailable"
+            elif value:
+                tweet.translation = value
+                item.status = "done"
+                item.chars = len(value)
+                self.report.translated += 1
+            else:
+                item.status = "failed"
+                _append_ai_warning(tweet, AI_TRANSLATION_FAILED_WARNING)
+                self.report.failed += 1
+        if index + 1 == len(self.tweets) and len(self.tweets) > 1 and self.runner:
+            self._summarize()
+        return TranslationReport(
+            provider_id=self.report.provider_id,
+            provider_source=self.report.provider_source,
+            tweet_results=[item],
+        )
+
+    def _summarize(self):
+        r = self.report
+        model = self.runner.model
+        stats = model.stats
+        usage = (
+            f", tokens={stats.input_tokens}/{stats.output_tokens}"
+            if stats.measured and stats.measured == stats.calls
+            else ""
+        )
+        thinking = (
+            "默认回退"
+            if model.state.fallback
+            else ("已请求关闭" if model.disable_thinking else "默认")
+        )
+        safe_block_log(
+            "info",
+            f"{LOG_PREFIX} 翻译完成: provider={r.provider_id}, thinking={thinking}, candidates={len(self.keys)}, translated={r.translated}, skipped={r.skipped}, failed={r.failed}, batches={r.batches}, calls={r.calls}, recoveries={r.recoveries}, elapsed={self.elapsed:.2f}s{usage}",
+        )

@@ -892,3 +892,104 @@ def test_vx_repost_anonymous_permalink(original, expected):
     )
     assert tweet.link == "https://x.com/" + expected
     assert tweet.username != "i"
+
+
+@pytest.mark.parametrize(
+    "mode,entries,umo,allowed",
+    [
+        ("不限制", ["1"], "qq:GroupMessage:1", True),
+        ("黑名单", [], "qq:GroupMessage:1", True),
+        ("白名单", [], "qq:GroupMessage:1", False),
+        ("黑名单", [" 1 "], "qq:GroupMessage:1", False),
+        ("白名单", ["1"], "other:GroupMessage:1", True),
+        ("黑名单", ["qq:GroupMessage:1"], "other:GroupMessage:1", True),
+        ("白名单", ["qq:GroupMessage:1"], "qq:GroupMessage:1", True),
+        ("白名单", ["qq:GroupMessage:1"], "other:GroupMessage:1", False),
+        ("白名单", [], "qq:FriendMessage:1", True),
+        ("黑名单", ["1"], "qq:FriendMessage:1", True),
+    ],
+)
+def test_group_preview_scope(mode, entries, umo, allowed):
+    plugin = _FakePlugin()
+    plugin.config = {
+        "basic": {"link_preview_group_mode": mode, "link_preview_groups": entries}
+    }
+    event = _make_event(text="x")
+    event.unified_msg_origin = umo
+    event.get_group_id.return_value = "1"
+    assert plugin._link_preview_group_allowed(event) is allowed
+
+
+@pytest.mark.asyncio
+async def test_blocked_preview_is_silent_before_arbitration(monkeypatch):
+    plugin = _FakePlugin()
+    plugin.config.update(link_preview_group_mode="黑名单", link_preview_groups=["1"])
+    event = _make_event(text="https://x.com/test/status/123")
+    event.get_group_id.return_value = "1"
+    resolve = AsyncMock()
+    arbiter = AsyncMock()
+    monkeypatch.setattr(
+        "command_handlers.link_preview.resolve_status_tweet_async", resolve
+    )
+    monkeypatch.setattr(
+        "command_handlers.link_preview.EmojiLikeArbiter.compete", arbiter
+    )
+    await plugin._cmd_link_preview_impl(event)
+    event.stop_event.assert_not_called()
+    event.send.assert_not_awaited()
+    arbiter.assert_not_awaited()
+    resolve.assert_not_awaited()
+    plugin.translator.attach_translations.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_multiple_links_send_one_at_a_time_and_share_only_fallback(monkeypatch):
+    from ai.enrichment import TweetTranslator
+
+    plugin = _FakePlugin()
+    calls = []
+
+    async def resolve(link, **kwargs):
+        calls.append("resolve" + link.status_id)
+        return TweetItem(
+            text="English message number " + link.status_id,
+            link=link.canonical_url,
+            published="",
+        )
+
+    async def generate(**kwargs):
+        calls.append("translate")
+        assert "待翻译数据" not in kwargs["prompt"]
+        return SimpleNamespace(completion_text="翻译结果")
+
+    async def send(event, user, source, tweets, **kwargs):
+        calls.append("send" + tweets[0].status_id)
+        return True
+
+    warnings = MagicMock()
+    monkeypatch.setattr("ai.provider.safe_block_log", warnings)
+    monkeypatch.setattr(
+        "command_handlers.link_preview.resolve_status_tweet_async", resolve
+    )
+    plugin.translator = TweetTranslator(
+        SimpleNamespace(llm_generate=generate),
+        {
+            "translation_provider_id": "p",
+            "translate_thinking_mode": "关闭思考",
+            "translate_enabled": True,
+            "translate_batch_enabled": True,
+        },
+    )
+    plugin.sender.send = send
+    await plugin._cmd_link_preview_impl(
+        _make_event(text="https://x.com/u/status/11 https://x.com/u/status/22")
+    )
+    assert calls == [
+        "resolve11",
+        "translate",
+        "send11",
+        "resolve22",
+        "translate",
+        "send22",
+    ]
+    warnings.assert_called_once()

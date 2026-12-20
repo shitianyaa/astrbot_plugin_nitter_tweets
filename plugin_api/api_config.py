@@ -119,6 +119,14 @@ class WebAPIConfigMixin:
                 return self._error("该配置项在「分组订阅管理」维护，不支持此处修改")
             try:
                 value = _coerce_config_value(item_type, raw_value, item_schema)
+                bounds = {
+                    "translate_batch_size": (1, 100),
+                    "translate_batch_max_tokens": (1000, 128000),
+                }.get(key)
+                if bounds and (
+                    isinstance(raw_value, bool) or not bounds[0] <= value <= bounds[1]
+                ):
+                    raise ValueError(f"请输入 {bounds[0]}–{bounds[1]} 之间的整数")
             except (TypeError, ValueError) as exc:
                 return self._error(f"{key}：{str(exc) or '取值不合法'}")
             validated.append((group_key, key, value))

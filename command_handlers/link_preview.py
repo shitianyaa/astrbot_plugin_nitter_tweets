@@ -13,6 +13,7 @@ import time
 from astrbot.api.event import AstrMessageEvent
 
 try:
+    from ..ai import translation_task
     from ..config import (
         config_get,
         fetch_proxy_url,
@@ -28,6 +29,7 @@ try:
     from ..shared.arbiter import ArbiterContext, EmojiLikeArbiter
     from ..shared.observability import safe_block_log, safe_task_log
 except ImportError:
+    from ai import translation_task
     from config import (
         config_get,
         fetch_proxy_url,
@@ -103,12 +105,44 @@ class LinkPreviewMixin:
             return False
         return bool(sender and self_id and sender == self_id)
 
+    def _link_preview_group_allowed(self, event) -> bool:
+        mode = config_get(self.config, "link_preview_group_mode", "不限制")
+        if mode not in ("黑名单", "白名单"):
+            return True
+        umo = str(getattr(event, "unified_msg_origin", "") or "").strip()
+        parts = umo.split(":", 2)
+        if len(parts) == 3 and parts[1] == "FriendMessage":
+            return True
+        try:
+            group_id = str(event.get_group_id() or "").strip()
+        except Exception:
+            group_id = ""
+        if len(parts) == 3 and parts[1] == "GroupMessage":
+            session = parts[2]
+        elif not group_id:
+            return True
+        else:
+            session = ""
+        entries = config_get(self.config, "link_preview_groups", [])
+        if isinstance(entries, str):
+            entries = entries.splitlines()
+        groups = (
+            {str(v).strip() for v in entries if str(v).strip()}
+            if isinstance(entries, list)
+            else set()
+        )
+        match = any(value in groups for value in (umo, session, group_id) if value)
+        return match if mode == "白名单" else not match
+
     @trace_delivery_task
+    @translation_task
     async def _cmd_link_preview_impl(self, event: AstrMessageEvent):
         """Handle passive status-link preview for one message."""
         if not self._link_preview_enabled():
             return
-        if self._is_bot_self_message(event):
+        if self._is_bot_self_message(event) or not self._link_preview_group_allowed(
+            event
+        ):
             return
 
         text = ""

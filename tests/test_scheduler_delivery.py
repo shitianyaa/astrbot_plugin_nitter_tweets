@@ -4679,6 +4679,101 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
             ["102", "100", "99"],
         )
 
+    async def test_translation_batches_release_immediate_before_second_and_merge_once(
+        self,
+    ):
+        await self._check_batch_delivery(cancel=False)
+
+    async def test_cancel_second_translation_batch_and_resume_pending_targets(self):
+        await self._check_batch_delivery(cancel=True)
+
+    async def _check_batch_delivery(self, *, cancel):
+        import json
+        from ai.enrichment import TweetTranslator
+
+        direct = "telegram:FriendMessage:1"
+        qq = "aiocqhttp:GroupMessage:1"
+        sender = _Sender(merge_targets={qq})
+        sizes = []
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def generate(prompt, **kwargs):
+            entries = json.loads(prompt.split("待翻译数据：\n")[-1])
+            sizes.append(len(entries))
+            if len(sizes) == 2:
+                entered.set()
+                await release.wait()
+            return types.SimpleNamespace(
+                completion_text=json.dumps(
+                    {"items": [{"id": v["id"], "translation": "译文"} for v in entries]}
+                )
+            )
+
+        translator = TweetTranslator(
+            types.SimpleNamespace(llm_generate=generate),
+            {
+                "translation_provider_id": "test",
+                "translate_batch_enabled": True,
+                "translate_batch_size": 12,
+            },
+        )
+        users = {"NASA": 100, "NASAHubble": 200}
+        nitter = _MultiUserNitter(
+            {
+                name: [self._make_tweet(name, str(base + i)) for i in range(10, -1, -1)]
+                for name, base in users.items()
+            }
+        )
+        scheduler = self._create_scheduler(
+            {
+                "schedule_enabled": True,
+                "tweet_groups": [
+                    {
+                        "group_id": "default",
+                        "watch_users": list(users),
+                        "translate_enabled": True,
+                        "push_targets": [direct, qq],
+                    }
+                ],
+                "merge_tweet_threshold": 15,
+                "scheduled_fetch_limit": 20,
+            },
+            sender=sender,
+            translator=translator,
+            nitter=nitter,
+        )
+        await scheduler.storage.migrate_and_sync(
+            scheduler._schedule_groups(log_invalid_targets=False)
+        )
+        for name, base in users.items():
+            await scheduler.storage.add_seen_ids("global", name, [str(base)])
+        job = asyncio.create_task(scheduler.run_check(reason="batch"))
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=5)
+            self.assertEqual(sizes, [12, 8])
+            self.assertEqual(len(sender.sent), 12)
+            self.assertFalse(sender.merged_sent)
+            if cancel:
+                job.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await job
+                self.assertGreaterEqual(scheduler.media.cleaned, 12)
+                self.assertEqual(
+                    await scheduler.storage.get_group_handled_seen_map("global"), {}
+                )
+        finally:
+            release.set()
+            if not job.cancelled():
+                await job
+        if cancel:
+            await scheduler.run_check(reason="resume")
+        self.assertEqual(len(sender.sent), 20)
+        self.assertEqual(len({row[3][0] for row in sender.sent}), 20)
+        self.assertEqual(len(sender.merged_sent), 1)
+        self.assertEqual(sum(len(row[2]) for row in sender.merged_sent[0][1]), 20)
+        if not cancel:
+            self.assertEqual(sizes, [12, 8])
+
     async def test_ordinary_targets_send_per_account_but_qq_merges_at_end(self):
         events = []
         media = _Media()

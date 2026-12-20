@@ -570,3 +570,38 @@ def test_web_probe_all_requires_configured_instances_but_single_url_stays_compat
     assert len(single["results"]) == 1
     assert single["results"][0]["instance"] == "https://single.example"
     assert single["results"][0]["success"] is True
+
+
+def test_batch_and_preview_settings_round_trip_and_reject_invalid_values():
+    config = _FakeConfig({"ai_translation": {"translate_prompt": "Custom {text}"}})
+    api = _Host(config)
+    changes = {
+        "translate_batch_enabled": True,
+        "translate_batch_size": 5,
+        "translate_batch_max_tokens": 8000,
+        "translate_thinking_mode": "关闭思考",
+        "link_preview_group_mode": "白名单",
+        "link_preview_groups": ["123", "qq:GroupMessage:456"],
+    }
+    assert _schema_default("ai_translation", "translate_batch_enabled") is False
+    assert _schema_default("basic", "link_preview_group_mode") == "不限制"
+    assert asyncio.run(api.update_config_items({"changes": changes}))["success"]
+    assert config["ai_translation"]["translate_prompt"] == "Custom {text}"
+    for key, value in changes.items():
+        assert (
+            config["basic" if key.startswith("link_") else "ai_translation"][key]
+            == value
+        )
+    for key, value in [
+        ("translate_batch_size", True),
+        ("translate_batch_size", 101),
+        ("translate_batch_max_tokens", 999),
+        ("translate_thinking_mode", "unknown"),
+        ("link_preview_group_mode", "bad"),
+    ]:
+        assert not asyncio.run(
+            api.update_config_items(
+                {"changes": {"translate_batch_enabled": False, key: value}}
+            )
+        )["success"]
+        assert config["ai_translation"]["translate_batch_enabled"] is True
