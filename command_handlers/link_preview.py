@@ -117,12 +117,17 @@ class LinkPreviewMixin:
             group_id = str(event.get_group_id() or "").strip()
         except Exception:
             group_id = ""
-        if len(parts) == 3 and parts[1] == "GroupMessage":
-            session = parts[2]
-        elif not group_id:
-            return True
-        else:
-            session = ""
+        is_group = len(parts) == 3 and parts[1] == "GroupMessage"
+        session = parts[2].strip() if is_group else ""
+        if not session and not group_id:
+            if mode != "白名单":
+                return True
+            # A malformed UMO must not grant whitelist access. An adapter
+            # can still identify a private conversation independently.
+            try:
+                return not is_group and event.is_private_chat() is True
+            except Exception:
+                return False
         entries = config_get(self.config, "link_preview_groups", [])
         if isinstance(entries, str):
             entries = entries.splitlines()

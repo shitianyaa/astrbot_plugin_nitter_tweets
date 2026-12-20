@@ -11,12 +11,12 @@ from dataclasses import asdict
 
 try:
     from ..media_support.xdown import XdownMediaCandidate
-    from ..shared import TweetItem, TweetMedia, TweetQuote
+    from ..shared import TweetItem, TweetMedia, TweetQuote, strip_external_links
     from .records import PushHistoryRecord
     from .sqlite_schema import PUSH_HISTORY_V6_COLUMN_ADD_STATEMENTS
 except ImportError:
     from media_support.xdown import XdownMediaCandidate
-    from shared import TweetItem, TweetMedia, TweetQuote
+    from shared import TweetItem, TweetMedia, TweetQuote, strip_external_links
     from storage.records import PushHistoryRecord
     from storage.sqlite_schema import PUSH_HISTORY_V6_COLUMN_ADD_STATEMENTS
 
@@ -63,17 +63,27 @@ class SQLiteSerdeMixin:
         except (TypeError, ValueError):
             data = {}
         quote = data.get("quote")
-        # Earlier snapshots only flagged the whole tweet. Retry ambiguous
-        # translations once rather than treating mixed text as complete.
+        # Early batch snapshots only flagged the whole tweet.
         legacy_partial = "翻译：部分内容未译出，已保留原文。" in data.get(
             "ai_warnings", []
         )
 
         def is_partial(part):
-            return (
-                bool(part.get("translation"))
-                and part.get("translation_partial", legacy_partial) is True
-            )
+            if not part.get("translation"):
+                return False
+            marker = part.get("translation_partial")
+            if isinstance(marker, bool):
+                return marker
+            if "translation_partial" not in part and legacy_partial:
+                return True
+            # Before 2.6 only the body was capped. The minimum configurable
+            # limit was 100 and the old limit was not stored with the snapshot.
+            if (
+                part is data
+                and len(strip_external_links(str(part.get("text") or ""))) > 100
+            ):
+                return None
+            return False
 
         tweet = TweetItem(
             text=str(data.get("text") or ""),

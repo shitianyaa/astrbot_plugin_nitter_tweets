@@ -49,7 +49,7 @@ def _lookup(context, pid):
         return None
 
 
-def _isolated_provider(original):
+def _isolated_provider(original, *, disable_thinking):
     """Only adapt the verified Chat Completions implementation, never subclasses."""
     if original is None:
         return None
@@ -59,22 +59,32 @@ def _isolated_provider(original):
         if type(original) is not ProviderOpenAIOfficial:
             return None
         config = deepcopy(original.provider_config)
-        body = config.setdefault("custom_extra_body", {})
-        if not isinstance(body, dict) or any(
-            k in body
-            for k in (
-                "reasoning",
-                "think",
-                "enable_thinking",
-                "thinking",
-                "chat_template_kwargs",
-            )
-        ):
-            return None
-        body["reasoning_effort"] = "none"
+        if disable_thinking:
+            body = config.setdefault("custom_extra_body", {})
+            if not isinstance(body, dict) or any(
+                k in body
+                for k in (
+                    "reasoning",
+                    "think",
+                    "enable_thinking",
+                    "thinking",
+                    "chat_template_kwargs",
+                )
+            ):
+                return None
+            body["reasoning_effort"] = "none"
         config["model"] = original.get_model()
         config["key"] = list(original.api_keys)
-        return ProviderOpenAIOfficial(config, deepcopy(original.provider_settings))
+
+        class TranslationProvider(ProviderOpenAIOfficial):
+            async def _handle_api_error(self, e, *args, **kwargs):
+                # text_chat otherwise drops our only message and retries an
+                # empty conversation. The planner owns splitting and backoff.
+                if _error_kind(e) in ("length", "rate_limit", "unsupported"):
+                    raise e
+                return await super()._handle_api_error(e, *args, **kwargs)
+
+        return TranslationProvider(config, deepcopy(original.provider_settings))
     except Exception:
         return None
 
@@ -174,13 +184,17 @@ class TranslationModel:
     async def request(self, prompt: str, *, multiple: bool):
         if self.state.unavailable:
             return None, "unavailable"
+        # The next call may be a retry, a sibling fragment, or the next post.
+        if self.state.failures:
+            await asyncio.sleep(0.5)
         timeout = 60 if multiple else 15
-        scoped = None
-        if self.disable_thinking and not self.state.fallback:
-            scoped = _isolated_provider(_lookup(self.context, self.pid))
-            if scoped is None:
-                self._fallback()
+        original = _lookup(self.context, self.pid)
         while True:
+            disable = self.disable_thinking and not self.state.fallback
+            scoped = _isolated_provider(original, disable_thinking=disable)
+            if disable and scoped is None:
+                self._fallback()
+                continue
             self.stats.calls += 1
             try:
                 if scoped is not None:
@@ -213,7 +227,11 @@ class TranslationModel:
                 error = _error_kind(exc)
                 if error == "unavailable":
                     self.state.unavailable = True
-                if scoped is None or error != "unsupported":
+                elif error in ("network", "rate_limit", "timeout"):
+                    self.state.failures += 1
+                    if self.state.failures >= 2:
+                        self.state.unavailable = True
+                if not disable or error != "unsupported":
                     return None, error
                 self._fallback()
             finally:
@@ -224,4 +242,3 @@ class TranslationModel:
                         safe_block_log(
                             "warning", "[NitterTweets] 释放临时翻译客户端失败"
                         )
-            scoped = None

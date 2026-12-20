@@ -21,7 +21,6 @@ except ImportError:
 
 
 LOG_PREFIX = "[NitterTweets]"
-LLM_CALL_MAX_ATTEMPTS = 3
 
 AI_TRANSLATION_FAILED_WARNING = "翻译：AI 翻译调用失败，已跳过。"
 AI_TRANSLATION_PARTIAL_WARNING = "翻译：部分内容未译出，已保留原文。"
@@ -319,7 +318,7 @@ class TranslationPlan:
                 parts.append(("quote", tweet.quote, len(tweets) + i + 1))
             fresh = []
             for name, part, key in parts:
-                if part.translation and not part.translation_partial:
+                if part.translation and part.translation_partial is False:
                     item.status = "existing"
                     item.chars += len(part.translation)
                     continue
@@ -370,29 +369,9 @@ class TranslationPlan:
         runner = self.runner
         runner.last_error = ""
         t = self.translator
-        if len(group) > 1:
-            self.results.update(
-                await runner.translate(group, self.owners, t.clean_translation)
-            )
-        else:
-            runner.batches += 1
-            key, text = group[0]
-            prompt = t.prompt_template.replace("{text}", text)
-            for _ in range(LLM_CALL_MAX_ATTEMPTS):
-                response, error = await runner.model.request(prompt, multiple=False)
-                if not error:
-                    value = getattr(response, "completion_text", "") or ""
-                    if isinstance(value, str):
-                        self.results[key] = t.clean_translation(value, text)
-                    break
-                runner.last_error = error
-                if error == "length":
-                    self.results[key] = await runner.translate_fragments(
-                        key, text, t.clean_translation
-                    )
-                    break
-                if error in ("unavailable", "invalid", "unsupported"):
-                    break
+        self.results.update(
+            await runner.translate(group, self.owners, t.clean_translation)
+        )
         stats = runner.model.stats
         self.report.calls = stats.calls
         self.report.batches = runner.batches
@@ -418,13 +397,13 @@ class TranslationPlan:
                     await self._run_group(group)
                     self.elapsed += time.monotonic() - start
                 value = self.results.get(key)
-                if not value:
+                part = tweet if name == "body" else tweet.quote
+                partial = bool(value) and key in self.runner.partial_keys
+                if not value or (partial and part.translation):
                     failed = True
-                    # Keep a partially translated history snapshot on retry failure.
-                    part = tweet if name == "body" else tweet.quote
+                    # A new partial result can lose other previously translated spans.
                     item.chars += len(part.translation)
                     continue
-                partial = key in self.runner.partial_keys
                 failed |= partial
                 if name == "body":
                     tweet.translation = value

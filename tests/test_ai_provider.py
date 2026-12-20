@@ -8,6 +8,8 @@ import pytest
 from astrbot.core.provider.sources.openai_source import ProviderOpenAIOfficial
 
 from ai.provider import TranslationModel, translation_task
+from ai.enrichment import TweetTranslator
+from shared import TweetItem
 
 
 @pytest.mark.asyncio
@@ -103,7 +105,10 @@ async def test_rejected_parameter_falls_back_once_per_task(monkeypatch):
         terminate=AsyncMock(),
     )
     monkeypatch.setattr("ai.provider.safe_block_log", warnings)
-    monkeypatch.setattr("ai.provider._isolated_provider", lambda _: adapter)
+    monkeypatch.setattr(
+        "ai.provider._isolated_provider",
+        lambda _, disable_thinking: adapter if disable_thinking else None,
+    )
     ctx = SimpleNamespace(
         llm_generate=AsyncMock(return_value=SimpleNamespace(completion_text="ok"))
     )
@@ -130,7 +135,10 @@ async def test_other_errors_and_cancellation_do_not_retry_as_default(monkeypatch
         ),
         terminate=AsyncMock(),
     )
-    monkeypatch.setattr("ai.provider._isolated_provider", lambda _: adapter)
+    monkeypatch.setattr(
+        "ai.provider._isolated_provider",
+        lambda _, disable_thinking: adapter if disable_thinking else None,
+    )
     ctx = SimpleNamespace(llm_generate=AsyncMock())
     model = TranslationModel(ctx, "p", True)
     assert (await model.request("x", multiple=True))[1]
@@ -138,3 +146,76 @@ async def test_other_errors_and_cancellation_do_not_retry_as_default(monkeypatch
         await model.request("x", multiple=True)
     assert adapter.terminate.await_count == 2
     ctx.llm_generate.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["默认", "关闭思考"])
+async def test_sdk_context_limit_splits_before_empty_message_retry(monkeypatch, mode):
+    requests = []
+
+    async def respond(request):
+        messages = json.loads(request.content)["messages"]
+        requests.append(messages)
+        if not messages or "待翻译数据" in messages[-1]["content"]:
+            message = (
+                "maximum context length exceeded"
+                if messages
+                else "messages must be non-empty"
+            )
+            return httpx.Response(
+                400,
+                json={"error": {"message": message, "type": "invalid_request_error"}},
+            )
+        return httpx.Response(
+            200,
+            json={
+                "id": "demo",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "demo",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "已翻译"},
+                        "finish_reason": "stop",
+                    }
+                ],
+            },
+        )
+
+    monkeypatch.setattr(
+        ProviderOpenAIOfficial,
+        "_create_http_client",
+        lambda *_: httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+    )
+    provider = ProviderOpenAIOfficial(
+        {"api_base": "https://example.invalid/v1", "key": ["test"], "model": "demo"}, {}
+    )
+    try:
+
+        async def generate(**kwargs):
+            return await provider.text_chat(prompt=kwargs["prompt"])
+
+        ctx = SimpleNamespace(
+            get_provider_by_id=lambda _: provider, llm_generate=generate
+        )
+        t = TweetTranslator(
+            ctx,
+            {
+                "translation_provider_id": "test",
+                "translate_enabled": True,
+                "translate_batch_enabled": True,
+                "translate_thinking_mode": mode,
+            },
+        )
+        items = [TweetItem(f"English post number {i}", "", "") for i in range(2)]
+        report = await t.attach_translations(items)
+        assert [len(m) for m in requests] == [1, 1, 1]
+        assert report.translated == 2 and report.recoveries == 2
+        assert all(
+            messages[0]["content"].endswith(item.text)
+            for messages, item in zip(requests[1:], items)
+        )
+        assert type(provider) is ProviderOpenAIOfficial
+    finally:
+        await provider.terminate()

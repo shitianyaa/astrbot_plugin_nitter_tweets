@@ -795,9 +795,10 @@ function renderTargetChips(group, draft, probe) {
   return h("div", { class: "chip-list", "data-target-chips": "true" },
     targets.map(t => {
       const info = probe?.targets?.find(x => x.umo === t);
-      const split = t.lastIndexOf(":");
+      const split = t.indexOf(":", t.indexOf(":") + 1);
       const prefix = split < 0 ? "" : t.slice(0, split);
       const suffix = split < 0 ? t : t.slice(split);
+      const compound = suffix.indexOf(":", 1) >= 0;
       return h("span", { class: "chip target-umo-chip", title: t }, [
         h("button", {
           type: "button", class: "target-umo-copy", "aria-label": "复制 " + t,
@@ -807,7 +808,7 @@ function renderTargetChips(group, draft, probe) {
           },
         }, [
           prefix ? h("span", { class: "target-umo-prefix", text: prefix }) : null,
-          h("span", { class: "target-umo-suffix" }, [h("bdi", { dir: "ltr", text: suffix })]),
+          h("span", { class: "target-umo-suffix", dir: compound ? "ltr" : "rtl" }, [h("bdi", { dir: "ltr", text: suffix })]),
         ]),
         info ? h("span", { class: `badge ${info.valid ? "badge-ok" : "badge-danger"}`, text: info.platform_kind || (info.valid ? "有效" : "失败") }) : null,
         h("button", { class: "btn-icon chip-remove", title: "移除", "aria-label": `移除 ${t}`, html: svgIcon("close", 12), onClick: () => {

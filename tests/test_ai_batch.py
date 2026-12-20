@@ -7,6 +7,7 @@ from astrbot.core.exceptions import EmptyModelOutputError
 
 from ai.enrichment import TweetTranslator
 from command_handlers.manual import ManualCommandMixin
+from rendering.tweets import TweetMessageRenderer
 from scheduler.runner_prepare import SchedulerPrepareMixin
 from shared import TweetItem, TweetQuote
 from storage.sqlite_serde import SQLiteSerdeMixin
@@ -154,6 +155,83 @@ async def test_no_retry_storm_on_unavailable_provider():
     t = translator([ValueError("insufficient_quota")], translate_batch_size=2)
     report = await t.attach_translations(tweets(5))
     assert report.calls == 1 and report.failed == 5
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size", [1, 2])
+async def test_rate_limit_backs_off_then_stops_for_task(monkeypatch, size):
+    sleep = AsyncMock()
+    monkeypatch.setattr("ai.provider.asyncio.sleep", sleep)
+    limit = RuntimeError("rate limited")
+    limit.status_code = 429
+    t = translator(limit, translate_batch_size=size)
+    report = await t.attach_translations(tweets(4))
+    assert report.calls == 2 and report.failed == 4
+    sleep.assert_awaited_once()
+    assert sleep.await_args.args[0] > 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("quoted", [True, False])
+async def test_second_partial_replay_cannot_replace_previous_fragments(quoted):
+    text = "First paragraph.\n\nSecond paragraph."
+    old = "第一段。\n\nSecond paragraph."
+    tweet = tweets(1)[0]
+    if quoted:
+        tweet.translation = "正文"
+        tweet.quote = TweetQuote(
+            "q", text, "", translation=old, translation_partial=True
+        )
+    else:
+        tweet.text = text
+        tweet.translation = old
+        tweet.translation_partial = True
+    t = translator(
+        [
+            SimpleNamespace(finish_reason="length"),
+            TimeoutError(),
+            SimpleNamespace(completion_text="第二段。"),
+        ]
+    )
+    report = await t.attach_translations([tweet])
+    assert report.calls == 3 and report.tweet_results[0].status == "partial"
+    part = tweet.quote if quoted else tweet
+    assert part.translation == old and part.translation_partial
+
+
+@pytest.mark.asyncio
+async def test_partial_links_are_restored_per_source_after_dedupe():
+    items = tweets(2)
+    for i, tweet in enumerate(items):
+        tweet.text = f"First paragraph.\n\nSecond paragraph. https://example.org/{i}"
+        tweet.quote = TweetQuote(
+            "q",
+            f"First paragraph.\n\nSecond paragraph. https://example.org/quote{i}",
+            "",
+        )
+    t = translator(
+        [
+            SimpleNamespace(finish_reason="length"),
+            SimpleNamespace(completion_text="第一段。"),
+            TimeoutError(),
+        ]
+    )
+    report = await t.attach_translations(items)
+    assert report.calls == 3
+    assert all(
+        "example.org" not in call.kwargs["prompt"]
+        for call in t.context.llm_generate.await_args_list
+    )
+    for i, tweet in enumerate(items):
+        for hide in (True, False):
+            output = TweetMessageRenderer.format_tweet(
+                0, "author", tweet, hide_original_when_translated=hide
+            )
+            assert output.count("https://example.org/") == 2
+            assert (
+                f"https://example.org/{i}" in output
+                and f"https://example.org/quote{i}" in output
+            )
 
 
 @pytest.mark.asyncio
@@ -372,6 +450,34 @@ async def test_empty_length_error_splits_batch_instead_of_retrying_same_prompt()
 
 def history_roundtrip(tweet):
     return SQLiteSerdeMixin._deserialize_tweet(SQLiteSerdeMixin._serialize_tweet(tweet))
+
+
+@pytest.mark.asyncio
+async def test_legacy_unmarked_cutoff_retries_and_keeps_tail_visible_until_complete():
+    def legacy(text):
+        return SQLiteSerdeMixin._deserialize_tweet(
+            json.dumps({"translation": "旧译文", "text": text})
+        )
+
+    short = legacy("a" * 100 + " https://example.org/long")
+    custom = legacy("b" * 101)
+    long = legacy("English " * 300 + "TAIL")
+    assert short.translation_partial is False
+    assert custom.translation_partial is None
+    t = translator([SimpleNamespace(completion_text="")])
+    await t.attach_translations([short, long])
+    t.context.llm_generate.assert_awaited_once()
+    retry = history_roundtrip(long)
+    assert retry.translation_partial is None
+    output = TweetMessageRenderer.format_tweet(
+        0, "author", retry, hide_original_when_translated=True
+    )
+    assert "TAIL" in output and "旧译文" in output
+    t = translator()
+    await t.attach_translations([retry])
+    assert retry.translation == "单条译文" and retry.translation_partial is False
+    await t.attach_translations([history_roundtrip(retry)])
+    t.context.llm_generate.assert_awaited_once()
 
 
 @pytest.mark.asyncio

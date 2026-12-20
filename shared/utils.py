@@ -73,7 +73,8 @@ class TweetItem:
     possibly_sensitive: bool | None = None
     quote: TweetQuote | None = None
     reposted_by: str = ""
-    translation_partial: bool = False
+    # None means a legacy body translation may have been cut off before translation.
+    translation_partial: bool | None = False
 
     @property
     def status_id(self) -> str:

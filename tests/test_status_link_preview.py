@@ -920,6 +920,25 @@ def test_group_preview_scope(mode, entries, umo, allowed):
     assert plugin._link_preview_group_allowed(event) is allowed
 
 
+@pytest.mark.parametrize(
+    "umo,private,allowed",
+    [
+        ("", False, False),
+        ("broken", True, True),
+        ("qq:GroupMessage:", False, False),
+        ("qq:FriendMessage:1", True, True),
+    ],
+)
+def test_preview_whitelist_requires_known_group_or_private_chat(umo, private, allowed):
+    plugin = _FakePlugin()
+    plugin.config.update(link_preview_group_mode="白名单", link_preview_groups=["1"])
+    event = _make_event(text="x")
+    event.unified_msg_origin = umo
+    event.get_group_id.return_value = ""
+    event.is_private_chat.return_value = private
+    assert plugin._link_preview_group_allowed(event) is allowed
+
+
 @pytest.mark.asyncio
 async def test_blocked_preview_is_silent_before_arbitration(monkeypatch):
     plugin = _FakePlugin()

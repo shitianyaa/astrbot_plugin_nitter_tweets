@@ -878,7 +878,6 @@ class NitterTweetScheduler(
             "skipped": skipped,
         }
 
-    @translation_task
     async def _run_replay_push_history_batch(
         self,
         group_plans: list[tuple[ScheduleGroup, list[PushHistoryRecord], list[str]]],
@@ -915,6 +914,7 @@ class NitterTweetScheduler(
                 f"[NitterTweets] 批量重推结束: groups={len(group_plans)}, records={total_records}, duration_ms={duration_ms:.1f}",
             )
 
+    @translation_task
     async def _replay_push_history_group(
         self,
         group: ScheduleGroup,

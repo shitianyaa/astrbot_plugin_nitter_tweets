@@ -512,7 +512,7 @@ a:hover { text-decoration: underline; }
 .target-umo-copy:hover { text-decoration: underline; }
 .target-umo-prefix, .target-umo-suffix { overflow: hidden; text-overflow: ellipsis; }
 .target-umo-prefix { min-width: 0; }
-.target-umo-suffix { flex: none; max-width: calc(100% - 3ch); direction: rtl; }
+.target-umo-suffix { flex: none; max-width: calc(100% - 3ch); }
 .target-umo-chip .badge { flex: none; }
 .chip-remove { margin-left: 2px; flex: none; }
 .chip-remove:hover { color: var(--red); background: var(--red-soft); }

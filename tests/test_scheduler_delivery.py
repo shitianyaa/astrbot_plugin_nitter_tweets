@@ -2142,6 +2142,51 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
             )
         )
 
+    async def test_replay_provider_failure_is_confined_to_one_group(self):
+        from ai.enrichment import TweetTranslator
+
+        generate = AsyncMock(
+            side_effect=[
+                ValueError("insufficient_quota"),
+                types.SimpleNamespace(
+                    completion_text='{"items":[{"id":1,"translation":"一"},{"id":2,"translation":"二"}]}'
+                ),
+            ]
+        )
+        translator = TweetTranslator(
+            types.SimpleNamespace(llm_generate=generate),
+            {"translation_provider_id": "test", "translate_batch_enabled": True},
+        )
+        scheduler = self._create_scheduler({}, translator=translator)
+        plans = []
+        for name in ("g1", "g2"):
+            group = types.SimpleNamespace(
+                group_id=name, name=name, group_type="blogger", translate_enabled=True
+            )
+            records = [
+                types.SimpleNamespace(
+                    username=name,
+                    instance="",
+                    pushed_at=i,
+                    tweet=self._make_tweet(name, str(i)),
+                )
+                for i in (101, 102)
+            ]
+            plans.append((group, records, ["telegram:FriendMessage:1"]))
+        with patch.object(
+            scheduler, "_send_replay_to_umo", new=AsyncMock(return_value=True)
+        ) as send:
+            await scheduler._run_replay_push_history_batch(plans, [])
+        self.assertEqual(generate.await_count, 2)
+        self.assertEqual(send.await_count, 2)
+        self.assertEqual(
+            [
+                [tweet.translation for tweet in call.args[1][0].tweets]
+                for call in send.await_args_list
+            ],
+            [["", ""], ["一", "二"]],
+        )
+
     async def test_replay_batch_aggregates_groups_and_records_history(self):
         events = []
         sender = _Sender(

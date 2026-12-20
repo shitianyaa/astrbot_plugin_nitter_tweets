@@ -14,6 +14,7 @@ try:
         TweetItem,
         TweetMedia,
         TweetQuote,
+        extract_external_links,
         file_uri,
         format_subscription_count,
         format_subscription_source,
@@ -26,6 +27,7 @@ except ImportError:
         TweetItem,
         TweetMedia,
         TweetQuote,
+        extract_external_links,
         file_uri,
         format_subscription_count,
         format_subscription_source,
@@ -41,6 +43,13 @@ _QQ_OFFICIAL_URL_RE = re.compile(r"https?://[^\s<>]+", re.IGNORECASE)
 _QQ_OFFICIAL_URL_TRAILING_PUNCTUATION = frozenset(".,;:!?)]}。、！）；：，》《？")
 # Renders as nothing, but breaks up a syntax run that must not be recognised.
 _ZERO_WIDTH_SPACE = "\u200b"
+
+
+def _with_original_links(translation: str, original: str) -> str:
+    # The model never sees URLs. Restore them per source, after deduplication.
+    existing = set(extract_external_links(translation))
+    missing = [url for url in extract_external_links(original) if url not in existing]
+    return "\n".join([translation, *missing])
 
 
 class _hybrid_summary_method:
@@ -1088,14 +1097,18 @@ class TweetMessageRenderer:
                 author_label, tweet, link_style, translated=bool(translation)
             )
         ]
+        partial = getattr(tweet, "translation_partial", False)
+        hide_body = hide_original_when_translated and partial is not None
         body = translation or original_text
+        if translation and hide_body and partial:
+            body = _with_original_links(translation, original_text)
         if body:
             blocks.append(
                 TweetMessageRenderer.qq_official_markdown_text(body)
                 if is_qq_official_md
                 else body
             )
-        if translation and original_text and not hide_original_when_translated:
+        if translation and original_text and not hide_body:
             original = (
                 TweetMessageRenderer.qq_official_markdown_text(original_text)
                 if is_qq_official_md
@@ -1210,6 +1223,8 @@ class TweetMessageRenderer:
             body = translation
             if not hide_original:
                 body += f"\n\n原文\n{original}"
+            elif quote.translation_partial:
+                body = _with_original_links(translation, original)
         title = TweetMessageRenderer._tweet_heading(title, link_style)
         if not body:
             return title
