@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
@@ -78,6 +79,12 @@ def _isolated_provider(original):
         return None
 
 
+_LENGTH_REASONS = ("length", "max_tokens", "max_output_tokens")
+_LENGTH_ERROR = re.compile(
+    r"\bfinish_reason\s*=\s*(?:" + "|".join(_LENGTH_REASONS) + r")\b"
+)
+
+
 def _error_kind(exc):
     if isinstance(exc, TimeoutError):
         return "timeout"
@@ -92,6 +99,10 @@ def _error_kind(exc):
         return "unavailable"
     if code == 429:
         return "rate_limit"
+    # AstrBot raises EmptyModelOutputError before returning raw_completion
+    # when the token budget is exhausted without any visible output.
+    if _LENGTH_ERROR.search(message):
+        return "length"
     if code == 413 or any(
         x in message
         for x in (
@@ -195,7 +206,7 @@ class TranslationModel:
                         if isinstance(choice, dict)
                         else getattr(choice, "finish_reason", reason)
                     )
-                if reason in ("length", "max_tokens", "max_output_tokens"):
+                if reason in _LENGTH_REASONS:
                     return None, "length"
                 return result, ""
             except Exception as exc:

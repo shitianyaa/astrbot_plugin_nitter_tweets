@@ -3,10 +3,13 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from astrbot.core.exceptions import EmptyModelOutputError
 
 from ai.enrichment import TweetTranslator
 from command_handlers.manual import ManualCommandMixin
+from scheduler.runner_prepare import SchedulerPrepareMixin
 from shared import TweetItem, TweetQuote
+from storage.sqlite_serde import SQLiteSerdeMixin
 
 
 def tweets(n):
@@ -332,13 +335,121 @@ async def test_partial_quote_failure_preserves_main_translation():
 
 @pytest.mark.asyncio
 async def test_disabled_replay_clears_both_translations():
-    from scheduler.runner_prepare import SchedulerPrepareMixin
-
     tweet = tweets(1)[0]
     tweet.translation = "原有正文译文"
+    tweet.translation_partial = True
     tweet.quote = TweetQuote(
-        "q", "Quoted original message", "", translation="原有引用译文"
+        "q",
+        "Quoted original message",
+        "",
+        translation="原有引用译文",
+        translation_partial=True,
     )
     await SchedulerPrepareMixin()._translate_subscription([tweet], None, enabled=False)
     assert not tweet.translation and not tweet.quote.translation
+    assert not tweet.translation_partial and not tweet.quote.translation_partial
     assert tweet.quote.text == "Quoted original message"
+
+
+@pytest.mark.asyncio
+async def test_empty_length_error_splits_batch_instead_of_retrying_same_prompt():
+    t = translator(
+        [
+            EmptyModelOutputError(
+                "OpenAI completion has no usable output. response_id=demo, finish_reason=length"
+            ),
+            SimpleNamespace(completion_text="第一条"),
+            SimpleNamespace(completion_text="第二条"),
+        ]
+    )
+    items = tweets(2)
+    report = await t.attach_translations(items)
+    assert report.calls == 3
+    assert [item.translation for item in items] == ["第一条", "第二条"]
+    prompts = [call.kwargs["prompt"] for call in t.context.llm_generate.await_args_list]
+    assert prompts[1].endswith(items[0].text) and prompts[2].endswith(items[1].text)
+
+
+def history_roundtrip(tweet):
+    return SQLiteSerdeMixin._deserialize_tweet(SQLiteSerdeMixin._serialize_tweet(tweet))
+
+
+@pytest.mark.asyncio
+async def test_legacy_partial_history_without_per_part_flags_retries_mixed_text():
+    item = SQLiteSerdeMixin._deserialize_tweet(
+        json.dumps(
+            {
+                "text": "First paragraph.\n\nSecond paragraph.",
+                "translation": "第一段。\n\nSecond paragraph.",
+                "ai_warnings": ["翻译：部分内容未译出，已保留原文。"],
+            }
+        )
+    )
+    t = translator()
+    await t.attach_translations([item])
+    t.context.llm_generate.assert_awaited_once()
+    assert item.translation == "单条译文"
+    assert not item.ai_warnings and not item.translation_partial
+
+
+@pytest.mark.asyncio
+async def test_replay_recovers_quote_and_removes_only_translation_warning():
+    item = tweets(1)[0]
+    item.quote = TweetQuote("q", "Quoted original message", "")
+    item.ai_warnings.append("其他提示")
+    await translator([reply([(1, "正文已译")]), TimeoutError()]).attach_translations(
+        [item]
+    )
+    restored = history_roundtrip(item)
+    scheduler = SchedulerPrepareMixin()
+    scheduler.translator = translator()
+    await scheduler._translate_subscription([restored], None, enabled=True)
+    assert restored.translation == "正文已译"
+    assert restored.quote.translation == "单条译文"
+    assert restored.ai_warnings == ["其他提示"]
+    scheduler.translator.context.llm_generate.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("quoted", [False, True])
+async def test_replay_retries_only_partial_text_even_after_another_failure(quoted):
+    text = "First paragraph.\n\nSecond paragraph."
+    item = tweets(1)[0]
+    if quoted:
+        item.translation = "正文已译"
+        item.quote = TweetQuote("q", text, "")
+    else:
+        item.text = text
+        item.quote = TweetQuote(
+            "q", "Another quoted message", "", translation="引用已译"
+        )
+    t = translator(
+        [
+            SimpleNamespace(finish_reason="length"),
+            SimpleNamespace(completion_text="第一段。"),
+            TimeoutError(),
+        ]
+    )
+    await t.attach_translations([item])
+    scheduler = SchedulerPrepareMixin()
+    scheduler.translator = translator([SimpleNamespace(completion_text="")])
+    retry = history_roundtrip(item)
+    report = await scheduler._translate_subscription([retry], None, enabled=True)
+    assert report.tweet_results[0].status == "partial"
+    part = retry.quote if quoted else retry
+    assert part.translation == "第一段。\n\nSecond paragraph."
+    assert len(retry.ai_warnings) == 1
+    recovered = history_roundtrip(retry)
+    scheduler.translator = translator()
+    await scheduler._translate_subscription([recovered], None, enabled=True)
+    model = scheduler.translator.context.llm_generate
+    model.assert_awaited_once()
+    assert model.await_args.kwargs["prompt"].endswith(text)
+    assert recovered.translation == ("正文已译" if quoted else "单条译文")
+    assert recovered.quote.translation == ("单条译文" if quoted else "引用已译")
+    assert not recovered.ai_warnings
+    assert not recovered.translation_partial and not recovered.quote.translation_partial
+    await scheduler._translate_subscription(
+        [history_roundtrip(recovered)], None, enabled=True
+    )
+    model.assert_awaited_once()

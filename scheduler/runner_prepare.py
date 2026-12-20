@@ -241,8 +241,13 @@ class SchedulerPrepareMixin:
         # Retry and history snapshots may contain a previous translation.
         for tweet in tweets:
             tweet.translation = ""
-            if tweet.quote and tweet.quote.translation:
-                tweet.quote = replace(tweet.quote, translation="")
+            tweet.translation_partial = False
+            if tweet.quote and (
+                tweet.quote.translation or tweet.quote.translation_partial
+            ):
+                tweet.quote = replace(
+                    tweet.quote, translation="", translation_partial=False
+                )
             tweet.ai_warnings = [
                 warning for warning in tweet.ai_warnings if "翻译" not in str(warning)
             ]

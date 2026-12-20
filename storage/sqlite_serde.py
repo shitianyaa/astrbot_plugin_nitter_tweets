@@ -51,6 +51,7 @@ class SQLiteSerdeMixin:
                 "media_warnings": tweet.media_warnings,
                 "ai_warnings": tweet.ai_warnings,
                 "translation": tweet.translation,
+                "translation_partial": tweet.translation_partial,
             },
             ensure_ascii=False,
         )
@@ -62,6 +63,18 @@ class SQLiteSerdeMixin:
         except (TypeError, ValueError):
             data = {}
         quote = data.get("quote")
+        # Earlier snapshots only flagged the whole tweet. Retry ambiguous
+        # translations once rather than treating mixed text as complete.
+        legacy_partial = "翻译：部分内容未译出，已保留原文。" in data.get(
+            "ai_warnings", []
+        )
+
+        def is_partial(part):
+            return (
+                bool(part.get("translation"))
+                and part.get("translation_partial", legacy_partial) is True
+            )
+
         tweet = TweetItem(
             text=str(data.get("text") or ""),
             link=str(data.get("link") or ""),
@@ -72,6 +85,7 @@ class SQLiteSerdeMixin:
                 username=str(quote.get("username") or ""),
                 text=str(quote.get("text") or ""),
                 translation=str(quote.get("translation") or ""),
+                translation_partial=is_partial(quote),
                 url=str(quote.get("url") or ""),
                 possibly_sensitive=(
                     quote["possibly_sensitive"]
@@ -109,6 +123,7 @@ class SQLiteSerdeMixin:
                 str(item) for item in data.get("ai_warnings", []) if str(item)
             ],
             translation=str(data.get("translation") or ""),
+            translation_partial=is_partial(data),
         )
         return tweet
 

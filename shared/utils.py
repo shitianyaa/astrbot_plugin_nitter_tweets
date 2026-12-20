@@ -56,6 +56,7 @@ class TweetQuote:
     url: str
     possibly_sensitive: bool | None = None
     translation: str = ""
+    translation_partial: bool = False
 
 
 @dataclass(slots=True)
@@ -72,6 +73,7 @@ class TweetItem:
     possibly_sensitive: bool | None = None
     quote: TweetQuote | None = None
     reposted_by: str = ""
+    translation_partial: bool = False
 
     @property
     def status_id(self) -> str:

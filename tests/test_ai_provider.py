@@ -11,6 +11,26 @@ from ai.provider import TranslationModel, translation_task
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reason,expected",
+    [
+        ("max_tokens", "length"),
+        ("max_output_tokens", "length"),
+        ("stop", "network"),
+        ("length_unknown", "network"),
+    ],
+)
+async def test_only_explicit_length_errors_trigger_splitting(reason, expected):
+    error = RuntimeError(
+        f"OpenAI completion has no usable output. finish_reason={reason}"
+    )
+    model = TranslationModel(
+        SimpleNamespace(llm_generate=AsyncMock(side_effect=error)), "test", False
+    )
+    assert await model.request("test", multiple=False) == (None, expected)
+
+
+@pytest.mark.asyncio
 async def test_only_translation_disables_thinking_on_wire(monkeypatch):
     bodies = []
 

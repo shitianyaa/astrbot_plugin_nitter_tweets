@@ -24,6 +24,7 @@ LOG_PREFIX = "[NitterTweets]"
 LLM_CALL_MAX_ATTEMPTS = 3
 
 AI_TRANSLATION_FAILED_WARNING = "翻译：AI 翻译调用失败，已跳过。"
+AI_TRANSLATION_PARTIAL_WARNING = "翻译：部分内容未译出，已保留原文。"
 
 SPACE_RE = re.compile(r"\s+")
 
@@ -63,8 +64,13 @@ class TranslationReport:
     recoveries: int = 0
 
 
-def _append_ai_warning(tweet: TweetItem, warning: str) -> None:
-    if warning and warning not in tweet.ai_warnings:
+def _set_translation_warning(tweet: TweetItem, warning: str = "") -> None:
+    tweet.ai_warnings = [
+        value
+        for value in tweet.ai_warnings
+        if value not in (AI_TRANSLATION_FAILED_WARNING, AI_TRANSLATION_PARTIAL_WARNING)
+    ]
+    if warning:
         tweet.ai_warnings.append(warning)
 
 
@@ -313,7 +319,7 @@ class TranslationPlan:
                 parts.append(("quote", tweet.quote, len(tweets) + i + 1))
             fresh = []
             for name, part, key in parts:
-                if part.translation:
+                if part.translation and not part.translation_partial:
                     item.status = "existing"
                     item.chars += len(part.translation)
                     continue
@@ -414,27 +420,34 @@ class TranslationPlan:
                 value = self.results.get(key)
                 if not value:
                     failed = True
+                    # Keep a partially translated history snapshot on retry failure.
+                    part = tweet if name == "body" else tweet.quote
+                    item.chars += len(part.translation)
                     continue
-                if key in self.runner.partial_keys:
-                    failed = True
+                partial = key in self.runner.partial_keys
+                failed |= partial
                 if name == "body":
                     tweet.translation = value
+                    tweet.translation_partial = partial
                 else:
-                    tweet.quote = replace(tweet.quote, translation=value)
+                    tweet.quote = replace(
+                        tweet.quote, translation=value, translation_partial=partial
+                    )
                 item.chars += len(value)
             if not self.runner:
                 item.status = "unavailable"
             elif not failed:
                 item.status = "done"
+                _set_translation_warning(tweet)
                 self.report.translated += 1
             else:
                 item.status = "partial" if item.chars else "failed"
                 warning = (
-                    "翻译：部分内容未译出，已保留原文。"
+                    AI_TRANSLATION_PARTIAL_WARNING
                     if item.chars
                     else AI_TRANSLATION_FAILED_WARNING
                 )
-                _append_ai_warning(tweet, warning)
+                _set_translation_warning(tweet, warning)
                 self.report.failed += 1
         if index + 1 == len(self.tweets) and len(self.tweets) > 1 and self.runner:
             self._summarize()
