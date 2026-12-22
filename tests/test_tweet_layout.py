@@ -896,3 +896,30 @@ def test_video_attachment_caption_and_node_contract(class_call):
         link_style="plain",
     )
     assert [_kind(component) for component in components] == ["video"]
+
+
+@pytest.mark.parametrize("style", ["plain", "telegram_md", "qq_official_md"])
+@pytest.mark.parametrize(
+    "body,quoted", [("正文译文", ""), ("", "引用译文"), ("正文译文", "引用译文")]
+)
+def test_quote_translation_visibility_after_history_roundtrip(style, body, quoted):
+    tweet = TweetItem(
+        text="MainText",
+        link="https://x.com/nasa/status/1",
+        published="",
+        translation=body,
+        quote=TweetQuote(
+            "other", "QuoteText", "https://x.com/other/status/2", translation=quoted
+        ),
+    )
+    restored = SQLiteSerdeMixin._deserialize_tweet(
+        SQLiteSerdeMixin._serialize_tweet(tweet)
+    )
+    assert restored == tweet
+    for hide in (True, False):
+        output = R.format_tweet(
+            0, "nasa", restored, link_style=style, hide_original_when_translated=hide
+        )
+        assert ("MainText" in output) == (not hide or not body)
+        assert ("QuoteText" in output) == (not hide or not quoted)
+        assert body in output and quoted in output

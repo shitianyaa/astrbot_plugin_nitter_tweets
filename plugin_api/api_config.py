@@ -119,6 +119,10 @@ class WebAPIConfigMixin:
                 return self._error("该配置项在「分组订阅管理」维护，不支持此处修改")
             try:
                 value = _coerce_config_value(item_type, raw_value, item_schema)
+                if key == "translate_batch_size" and (
+                    isinstance(raw_value, bool) or not 1 <= value <= 100
+                ):
+                    raise ValueError("请输入 1–100 之间的整数")
             except (TypeError, ValueError) as exc:
                 return self._error(f"{key}：{str(exc) or '取值不合法'}")
             validated.append((group_key, key, value))

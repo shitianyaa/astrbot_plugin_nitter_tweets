@@ -1,7 +1,7 @@
 # 推文订阅
 
 <p align="center">
-  <a href="https://github.com/shitianyaa/astrbot_plugin_nitter_tweets/releases"><img alt="Version" src="https://img.shields.io/badge/version-2.5.0-blue?style=for-the-badge" /></a>
+  <a href="https://github.com/shitianyaa/astrbot_plugin_nitter_tweets/releases"><img alt="Version" src="https://img.shields.io/badge/version-2.6.0-blue?style=for-the-badge" /></a>
   <a href="https://github.com/shitianyaa/astrbot_plugin_nitter_tweets/blob/main/LICENSE"><img alt="License" src="https://img.shields.io/badge/license-AGPL--3.0-blue?style=for-the-badge" /></a>
   <a href="https://github.com/Soulter/AstrBot"><img alt="AstrBot" src="https://img.shields.io/badge/AstrBot-plugin-00A86B?style=for-the-badge" /></a>
   <img alt="Python" src="https://img.shields.io/badge/Python-3.12+-3776AB?style=for-the-badge&logo=python&logoColor=white" />
@@ -15,7 +15,7 @@
   <img src="https://count.getloli.com/@astrbot-plugin-nitter-tweets?name=astrbot-plugin-nitter-tweets&theme=booru-jaypee&padding=6&offset=0&align=top&scale=1&pixelated=1&darkmode=auto" alt="README 浏览量计数" />
 </p>
 
-通过 FxTwitter 或可信自建 Nitter 获取公开 X/Twitter 推文：手动查询与搜索、可选链接解析、按分组定时推送、图片/视频与翻译。默认优先 FxTwitter，失败后回退自建 Nitter；Public List 始终使用自建 Nitter。兼容 AstrBot `>=4.26.0`，需要 Python `3.12+`。
+通过 FxTwitter 或可信自建 Nitter（含 [Shitter](https://codeberg.org/shitter/shitter)）获取公开 X/Twitter 推文：手动查询与搜索、可选链接解析、按分组定时推送、图片/视频与翻译。默认优先 FxTwitter，失败后回退自建 Nitter；Public List 始终使用自建 Nitter。兼容 AstrBot `>=4.26.0`，需要 Python `3.12+`。
 
 > 欢迎加入 QQ 群「Bot 测试群」**209949919**  一起玩
 
@@ -212,7 +212,7 @@ List 通过配置文件或 WebUI 添加 ID，暂无导入命令。
 
 | 配置 | 说明 |
 | --- | --- |
-| `instances` | 唯一 Nitter 实例列表，同时用于用户 RSS/HTML、搜索、List 和后台抓取 |
+| `instances` | 自建 Nitter 和 Shitter 共用的实例列表，用于用户 RSS/HTML、搜索、List 和后台抓取 |
 | `fetch_backend` | 推文抓取后端策略：`mix`（优先 FxTwitter，故障增量回退自建 Nitter，默认）、`nitter`（纯自建 Nitter）、`fx`（纯 FxTwitter；List 仍锁定 Nitter） |
 | `http_proxy_scope` / `http_proxy_url` | [HTTP 抓取代理](./docs/advanced.md#http-抓取代理)，默认关闭。可用于全部抓取和媒体请求、仅推文解析 API 或仅 Nitter |
 | `default_limit` | 手动命令默认条数 |
@@ -280,6 +280,14 @@ List 通过配置文件或 WebUI 添加 ID，暂无导入命令。
 - **开源互惠与网络服务约束**：私下使用、以及未分发的修改，不产生源码公开义务。分发本插件或其修改版时，需满足 AGPL-3.0 第 4–6 节，以相同协议提供对应源代码（或按第 6 节提供获取途径），并保留原作者的版权声明与修改记录；修改后以网络服务形式向远程用户提供交互功能时，需向这些用户提供该修改版的对应源代码（第 13 节）。未修改的网络服务不附加公开义务；
 - **禁止闭源与盗用**：严禁任何未保留原作者版权的二次分发、闭源倒卖或二次封装为商业闭源软件的行为；
 - **第三方资产独立授权**：`pages/dashboard/fonts/` 下内置的字体属于独立聚合分发资产，分别遵循其各自独立许可证（MiSans 字体遵循小米官方许可；JetBrains Mono 字体遵循 SIL Open Font License 1.1），详见各字体目录下的许可文本。
+
+## 2.6.0 新增设置
+
+- **批量翻译**默认关闭。在「AI 翻译」中开启后，订阅检查、手动查询与搜索、搜图、批量重推可以共用翻译请求。默认每批最多 20 条，可调整。转推原帖和引用跟随现有翻译开关，正文与引用合计一条。长文完整提交，明确超限后再拆分。聊天链接仍逐条处理。
+- **思考模式**默认沿用模型设置。选择「关闭思考」只作用于翻译。部分供应商可能忽略设置或不支持关闭，明确无法关闭时回退默认模式，可能产生推理费用。
+- **群聊解析范围**默认不限制。开启自动解析后，可在「抓取与查询」中选黑名单或白名单，每行填写一个群号或完整的 `/sid`。白名单为空时所有群都不解析。私聊、主动查询和订阅推送不受群名单影响。
+
+详见[高级设置](./docs/advanced.md)。
 
 ## 2.5.0 升级行为
 

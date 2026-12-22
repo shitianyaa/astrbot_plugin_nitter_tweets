@@ -22,6 +22,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from astrbot.api import logger
 
 try:
+    from ..ai import translation_task
     from ..config import (
         migrate_default_group_config,
         migrate_group_content_policy,
@@ -57,6 +58,7 @@ try:
     from .runner_send import SchedulerSendMixin
     from .runner_status import SchedulerStatusMixin
 except ImportError:
+    from ai import translation_task
     from config import (
         migrate_default_group_config,
         migrate_group_content_policy,
@@ -912,6 +914,7 @@ class NitterTweetScheduler(
                 f"[NitterTweets] 批量重推结束: groups={len(group_plans)}, records={total_records}, duration_ms={duration_ms:.1f}",
             )
 
+    @translation_task
     async def _replay_push_history_group(
         self,
         group: ScheduleGroup,

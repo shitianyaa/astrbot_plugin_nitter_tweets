@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 from urllib.parse import parse_qs, urlsplit
@@ -10,7 +11,7 @@ from xml.sax.saxutils import escape
 
 import pytest
 
-from media_support.client import NitterClient
+from media_support.client import NitterClient, _has_author_media
 
 
 def _rss_xml(tweets: list[tuple[str, str, str] | tuple[str, str, str, str]]) -> bytes:
@@ -48,6 +49,64 @@ def _client_with_instance(instance: str = "http://nitter:8080") -> NitterClient:
         side_effect=lambda key: {"basic": {}, "performance": {}}.get(key, {})
     )
     return NitterClient(config)
+
+
+@pytest.mark.parametrize(
+    "path", ["media", "amplify_video_thumb", "ext_tw_video_thumb", "tweet_video_thumb"]
+)
+def test_shitter_author_media_direct_and_encoded(path):
+    target = f"{path}/photo.jpg?format=jpg&name=small"
+    encoded = base64.urlsafe_b64encode(target.encode()).decode()
+    for src in (
+        f"https://pbs.twimg.com/{target}",
+        f"https://mirror.example/prefix/pic/enc/{encoded}",
+        f"/pic/enc/{encoded.rstrip('=')}",
+        f"/pic/{path}%2Fphoto.jpg",
+    ):
+        assert _has_author_media(f'<img src="{src}">')
+
+
+@pytest.mark.parametrize(
+    "src",
+    [
+        "https://pbs.twimg.com/card_img/1/cover.jpg",
+        "https://pbs.twimg.com/cards/cover.jpg",
+        "https://pbs.twimg.com/profile_images/avatar.jpg",
+        "https://notpbs.twimg.com/media/photo.jpg",
+        "https://pbs.twimg.com.example.org/media/photo.jpg",
+        "https://example.org/?url=https://pbs.twimg.com/media/photo.jpg",
+        "/pic/card_img%2Fcover.jpg",
+        "/pic/enc/!!!",
+        "/pic/enc/" + base64.urlsafe_b64encode(b"card_img/cover.jpg").decode(),
+        "/pic/enc/" + base64.urlsafe_b64encode(b"media/" + b"x" * 4096).decode(),
+    ],
+)
+def test_non_author_or_invalid_media_src_is_ignored(src):
+    assert not _has_author_media(f'<img src="{src}">')
+
+
+def test_shitter_list_filter_counts_only_author_media(monkeypatch):
+    client = _client_with_instance()
+    image = '<img src="https://pbs.twimg.com/media/photo.jpg">'
+    rows = [
+        ("alice", "105", image),
+        ("bob", "104", image, "RT by @reader: post"),
+        ("bob", "103", f"<blockquote>{image}</blockquote>"),
+        ("bob", "102", f'<a href="/i/article/1">{image}</a>'),
+        ("alice", "101", f"<blockquote>quoted</blockquote>{image}"),
+        ("bob", "100", "old"),
+    ]
+    _mock_list_rss(monkeypatch, {"": (rows, "")})
+    _, result = asyncio.run(
+        client.fetch_list_for_scheduler(
+            "12345", ["100"], skip_plain_text=True, filter_reposts=True
+        )
+    )
+    assert [tweet.status_id for tweet in result.tweets] == ["105", "101"]
+    assert result.scanned_status_ids == ["105", "103", "102", "101", "100"]
+    assert result.plain_text_filtered == 3
+    assert result.reposts_filtered == 1
+    assert result.complete and result.reached_watermark
 
 
 def test_list_rss_url_construction():

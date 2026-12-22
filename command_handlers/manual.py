@@ -26,7 +26,7 @@ from astrbot.api.event import AstrMessageEvent
 from astrbot.core.star.filter.command import GreedyStr
 
 try:
-    from ..ai import format_ai_tweet_summary
+    from ..ai import batch_plan, format_ai_tweet_summary, translation_task
     from ..config import (
         config_get,
         fetch_proxy_url,
@@ -47,7 +47,7 @@ try:
     from ..shared import normalize_username, safe_call, sanitize_sensitive_text
     from ..shared.observability import safe_block_log, safe_task_log
 except ImportError:
-    from ai import format_ai_tweet_summary
+    from ai import batch_plan, format_ai_tweet_summary, translation_task
     from config import (
         config_get,
         fetch_proxy_url,
@@ -1005,6 +1005,7 @@ class ManualCommandMixin:
                 started=started,
             )
 
+    @translation_task
     async def _send_tweets_response(
         self,
         event: AstrMessageEvent,
@@ -1015,6 +1016,9 @@ class ManualCommandMixin:
         force_media: bool = False,
     ) -> int:
         hide_original = resolve_hide_original_when_translated(self.config)
+        plan = batch_plan(
+            getattr(self, "translator", None), tweets, event.unified_msg_origin
+        )
         if self.sender.should_merge_for_event(event, len(tweets)):
             notices = []
             sent_count = 0
@@ -1044,6 +1048,7 @@ class ManualCommandMixin:
                             [tweet],
                             event.unified_msg_origin,
                             username=username,
+                            plan=plan,
                             progress_index=tweet_index,
                             progress_total=len(tweets),
                             force_all_media=force_media,
@@ -1080,6 +1085,7 @@ class ManualCommandMixin:
                     [tweet],
                     event.unified_msg_origin,
                     username=username,
+                    plan=plan,
                     progress_index=index,
                     progress_total=total,
                     force_all_media=force_media,
@@ -1132,8 +1138,13 @@ class ManualCommandMixin:
         progress_index: int = 0,
         progress_total: int = 0,
         force_all_media: bool = False,
+        plan=None,
     ) -> list[str]:
-        translation_report = await self.translator.attach_translations(tweets, umo)
+        translation_report = (
+            await plan.prepare(progress_index - 1)
+            if plan is not None
+            else await self.translator.attach_translations(tweets, umo)
+        )
         await self.media.attach_media_with_results(
             tweets, force_all_media=force_all_media
         )

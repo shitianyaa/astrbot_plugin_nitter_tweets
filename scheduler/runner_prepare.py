@@ -7,8 +7,10 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from dataclasses import replace
 
 try:
+    from ..ai import batch_plan, translation_task
     from ..config import media_only_unavailable_reason
     from ..shared import (
         TweetItem,
@@ -31,6 +33,7 @@ try:
         ScheduledCheckResult,
     )
 except ImportError:
+    from ai import batch_plan, translation_task
     from config import media_only_unavailable_reason
     from scheduler.config import ScheduleGroup
     from scheduler.models import (
@@ -66,6 +69,7 @@ class SchedulerPrepareMixin:
             discovered_batch.account_index = account_index
             discovered_batch.account_total = account_total
 
+    @translation_task
     async def _prepare_discovered_batches_serial(
         self,
         group: ScheduleGroup,
@@ -85,6 +89,18 @@ class SchedulerPrepareMixin:
         current_batch: PendingTweetBatch | None = None
         total = sum(len(batch.tweets) for batch in discovered_batches)
         current = 0
+        plan = batch_plan(
+            self.translator,
+            (
+                tweet
+                for b in discovered_batches
+                if not b.media_only
+                for tweet in b.tweets
+            ),
+            target_umo,
+            enabled=group.translate_enabled,
+        )
+        translation_index = -1
         try:
             for discovered_batch in discovered_batches:
                 username = discovered_batch.username
@@ -100,12 +116,16 @@ class SchedulerPrepareMixin:
                         seen_map,
                     )
                     retry_tweet = deepcopy(tweet)
+                    if not current_batch.media_only:
+                        translation_index += 1
                     try:
                         prepared = await self._interruptible_push_step(
                             lambda: self._prepare_immediate_batch(
                                 current_batch,
                                 target_umo,
                                 translate_enabled=group.translate_enabled,
+                                plan=plan,
+                                translation_index=translation_index,
                             )
                         )
                     except Exception as exc:
@@ -221,6 +241,13 @@ class SchedulerPrepareMixin:
         # Retry and history snapshots may contain a previous translation.
         for tweet in tweets:
             tweet.translation = ""
+            tweet.translation_partial = False
+            if tweet.quote and (
+                tweet.quote.translation or tweet.quote.translation_partial
+            ):
+                tweet.quote = replace(
+                    tweet.quote, translation="", translation_partial=False
+                )
             tweet.ai_warnings = [
                 warning for warning in tweet.ai_warnings if "翻译" not in str(warning)
             ]
@@ -232,10 +259,17 @@ class SchedulerPrepareMixin:
         target_umo: str,
         *,
         translate_enabled: bool = False,
+        plan=None,
+        translation_index: int = 0,
     ) -> PreparedBatchResult:
-        translation_report = await self._translate_subscription(
-            batch.tweets, target_umo, enabled=translate_enabled and not batch.media_only
-        )
+        if plan is not None and not batch.media_only:
+            translation_report = await plan.prepare(translation_index)
+        else:
+            translation_report = await self._translate_subscription(
+                batch.tweets,
+                target_umo,
+                enabled=translate_enabled and not batch.media_only,
+            )
         media_status = MEDIA_STATUS_READY
         media_error = ""
         if batch.media_only:

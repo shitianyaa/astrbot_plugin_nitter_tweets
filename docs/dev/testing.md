@@ -24,6 +24,10 @@ git diff --check
 python -m py_compile main.py scheduler/__init__.py scheduler/runner.py scheduler/config.py scheduler/models.py media_support/client.py media_support/service.py delivery/sender.py
 ```
 
+## 批量翻译与群聊解析
+
+`tests/test_ai_batch.py` 和 `tests/test_ai_provider.py` 覆盖按推文分批、正文与引用独立回填、长文超限拆分、失败补救与 SDK 模拟传输。与 `tests/test_ai_enrichment.py` 一起运行。调度回归需检查后批阻塞时的直发顺序和合并阈值，搜索回归需检查未发送部分。群聊名单在 `tests/test_status_link_preview.py` 覆盖，检查拦截前静默跳过及私聊不受影响。
+
 ## 测试维护
 
 - 测试直接使用 `requirements-dev.txt` 中的真实 AstrBot SDK，不注入备用 SDK 桩。抓取、发送、存储等外部边界仍按用例模拟。

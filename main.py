@@ -67,8 +67,8 @@ except ImportError:
 @register(
     "astrbot_plugin_nitter_tweets",
     "shitianyaa",
-    "Fetch public tweets via FxTwitter or trusted self-hosted Nitter and send them to chats.",
-    "2.5.0",
+    "Fetch public tweets via FxTwitter or trusted self-hosted Nitter or Shitter and send them to chats.",
+    "2.6.0",
     "https://github.com/shitianyaa/astrbot_plugin_nitter_tweets",
 )
 class NitterTweetsPlugin(

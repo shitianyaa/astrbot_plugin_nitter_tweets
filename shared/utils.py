@@ -55,6 +55,8 @@ class TweetQuote:
     text: str
     url: str
     possibly_sensitive: bool | None = None
+    translation: str = ""
+    translation_partial: bool = False
 
 
 @dataclass(slots=True)
@@ -71,6 +73,8 @@ class TweetItem:
     possibly_sensitive: bool | None = None
     quote: TweetQuote | None = None
     reposted_by: str = ""
+    # None means a legacy body translation may have been cut off before translation.
+    translation_partial: bool | None = False
 
     @property
     def status_id(self) -> str:
@@ -211,11 +215,17 @@ def format_subscription_source(source: str, group_type: str = "blogger") -> str:
     return f"@{raw}"
 
 
+_BARE_HOST = (
+    r"(?:localhost|(?:\d{1,3}\.){3}\d{1,3}|(?:[a-z0-9-]+\.)+[a-z]{2,})(?::\d+)?"
+)
 URL_LIKE_RE = re.compile(
-    r"(?i)(?<![@\w])(?:"
-    r"https?://[^\s<>()]+"
-    r"|(?:localhost|(?:\d{1,3}\.){3}\d{1,3}|(?:[a-z0-9-]+\.)+[a-z]{2,})(?::\d+)?(?:/[^\s<>()]*)?"
-    r")"
+    rf"(?i)(?<![@\w])(?:https?://[^\s<>()]+|{_BARE_HOST}(?:/[^\s<>()]*)?)"
+)
+# Link restoration can keep parentheses inside URLs without changing the
+# text stripped from translation prompts.
+_RESTORE_URL_CHAR = r"[^\s<>。，！？；：、）】』」”’]"
+_RESTORE_URL_RE = re.compile(
+    rf"(?i)(?<![@\w])(?:https?://{_RESTORE_URL_CHAR}+|{_BARE_HOST}(?:/{_RESTORE_URL_CHAR}*)?)"
 )
 _LINK_START = r"(?<![\w@./?=&%:-])"
 _LINK_END = r"(?![\w/%-]|\.\w)"
@@ -369,11 +379,29 @@ def normalize_external_links(text: str) -> str:
     return text
 
 
+def _trim_restored_url(link: str) -> str:
+    depth = 0
+    opening = 0
+    for i, char in enumerate(link):
+        if char == "(":
+            if not depth:
+                opening = i
+            depth += 1
+        elif char == ")":
+            if not depth:
+                link = link[:i]
+                break
+            depth -= 1
+    if depth:
+        link = link[:opening]
+    return link.rstrip(TRAILING_URL_PUNCT.replace(")", "") + "]}")
+
+
 def extract_external_links(text: str) -> list[str]:
     links: list[str] = []
     seen: set[str] = set()
-    for match in URL_LIKE_RE.finditer(normalize_external_links(text or "")):
-        link = match.group(0).rstrip(TRAILING_URL_PUNCT)
+    for match in _RESTORE_URL_RE.finditer(normalize_external_links(text or "")):
+        link = _trim_restored_url(match.group(0))
         if not link.startswith(("http://", "https://")):
             link = f"https://{link}"
         if link not in seen:
