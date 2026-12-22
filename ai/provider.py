@@ -6,7 +6,7 @@ import asyncio
 import re
 from contextvars import ContextVar
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import wraps
 
 try:
@@ -22,6 +22,7 @@ class ModelState:
     retries_left: int = 4
     length_retries_left: int = 16
     failures: int = 0
+    rate_limited_key: str | None = field(default=None, repr=False)
 
 
 # The scheduler runs individual steps in child tasks. They inherit this map.
@@ -84,7 +85,11 @@ def _isolated_provider(original, *, disable_thinking):
                     raise e
                 return await super()._handle_api_error(e, *args, **kwargs)
 
-        return TranslationProvider(config, deepcopy(original.provider_settings))
+        provider = TranslationProvider(config, deepcopy(original.provider_settings))
+        # request_max_retries only controls AstrBot's wrapper. The SDK would
+        # otherwise retry the same key twice before we can switch keys.
+        provider.client.max_retries = 0
+        return provider
     except Exception:
         return None
 
@@ -198,6 +203,13 @@ class TranslationModel:
             self.stats.calls += 1
             try:
                 if scoped is not None:
+                    limited = self.state.rate_limited_key
+                    if limited:
+                        alternatives = [
+                            key for key in scoped.api_keys if key != limited
+                        ]
+                        if alternatives:
+                            scoped.api_keys = alternatives
                     action = scoped.text_chat(prompt=prompt, request_max_retries=1)
                 else:
                     action = self.context.llm_generate(
@@ -228,6 +240,8 @@ class TranslationModel:
                 if error == "unavailable":
                     self.state.unavailable = True
                 elif error in ("network", "rate_limit", "timeout"):
+                    if error == "rate_limit" and scoped is not None:
+                        self.state.rate_limited_key = scoped.client.api_key
                     self.state.failures += 1
                     if self.state.failures >= 2:
                         self.state.unavailable = True

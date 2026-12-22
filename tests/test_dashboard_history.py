@@ -441,6 +441,40 @@ for (const groupType of ["tag", "list"]) {
     run_node(harness + snapshot + payload + editor + card + scenarios)
 
 
+def test_group_target_preserves_session_end_and_copies_full_umo():
+    source = (ROOT / "pages/dashboard/groups.js").read_text(encoding="utf-8")
+    run_node(
+        """
+const assert = require("node:assert/strict");
+const h = (tag, attrs, children) => ({ tag, attrs, children });
+const copied = [];
+const copyPlainText = async text => copied.push(text);
+const pushNotice = () => {};
+const svgIcon = () => "";
+"""
+        + source[
+            source.index("function renderTargetChips(") : source.index(
+                "function renderTargets("
+            )
+        ]
+        + """
+(async () => {
+  const targets = ["bot:GroupMessage:123", "bot:GroupMessage:!room:server.example"];
+  const list = renderTargetChips({}, { push_targets: targets });
+  for (const chip of list.children) {
+    const button = chip.children[0];
+    const suffix = button.children[1];
+    assert.equal(suffix.attrs.dir, "rtl");
+    assert.equal(suffix.children[0].attrs.dir, "ltr");
+    assert.equal(button.children[0].attrs.text + suffix.children[0].attrs.text, chip.attrs.title);
+    await button.attrs.onClick();
+  }
+  assert.deepEqual(copied, targets);
+})().catch(err => { console.error(err); process.exitCode = 1; });
+"""
+    )
+
+
 def test_group_editor_locked_only_while_saving():
     source = (ROOT / "pages/dashboard/groups.js").read_text(encoding="utf-8")
     run_node(

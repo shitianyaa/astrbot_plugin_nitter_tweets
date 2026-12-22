@@ -199,6 +199,23 @@ async def test_second_partial_replay_cannot_replace_previous_fragments(quoted):
     assert part.translation == old and part.translation_partial
 
 
+def test_partial_translation_preserves_balanced_urls_and_deduplicates():
+    existing = "https://en.wikipedia.org/wiki/Function_(mathematics)"
+    missing = "example.org/path_(part_(one))/end?q=(example)"
+    tweet = TweetItem(
+        text=f"English ({existing})。See ({missing})。",
+        link="https://x.com/author/status/1",
+        published="",
+        translation=f"译文 {existing}",
+        translation_partial=True,
+    )
+    output = TweetMessageRenderer.format_tweet(
+        0, "author", tweet, hide_original_when_translated=True
+    )
+    assert output.count(existing) == 1
+    assert f"https://{missing}" in output.splitlines()
+
+
 @pytest.mark.asyncio
 async def test_partial_links_are_restored_per_source_after_dedupe():
     items = tweets(2)

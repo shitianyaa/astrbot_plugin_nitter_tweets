@@ -33,6 +33,71 @@ async def test_only_explicit_length_errors_trigger_splitting(reason, expected):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "keys,both_limited",
+    [(["first", "second"], False), (["first", "second"], True), (["first"], True)],
+)
+async def test_translation_rotates_rate_limited_key_within_retry_budget(
+    monkeypatch, keys, both_limited
+):
+    calls = []
+
+    async def respond(request):
+        calls.append(request.headers["authorization"])
+        if both_limited or calls[-1] == "Bearer first":
+            return httpx.Response(429, json={"error": {"message": "rate limited"}})
+        return httpx.Response(
+            200,
+            json={
+                "id": "demo",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "demo",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "已翻译"},
+                        "finish_reason": "stop",
+                    }
+                ],
+            },
+        )
+
+    monkeypatch.setattr(
+        ProviderOpenAIOfficial,
+        "_create_http_client",
+        lambda *_: httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+    )
+    monkeypatch.setattr(
+        "astrbot.core.provider.sources.openai_source.random.choice", lambda seq: seq[0]
+    )
+    provider = ProviderOpenAIOfficial(
+        {
+            "api_base": "https://example.invalid/v1",
+            "key": list(keys),
+            "model": "demo",
+        },
+        {},
+    )
+    sdk_retries = provider.client.max_retries
+    try:
+        translator = TweetTranslator(
+            SimpleNamespace(get_provider_by_id=lambda _: provider),
+            {"translation_provider_id": "test", "translate_enabled": True},
+        )
+        report = await translator.attach_translations(
+            [TweetItem("A long enough English sentence.", "", "")]
+        )
+        assert calls == ["Bearer first", f"Bearer {keys[-1]}"]
+        assert report.calls == 2
+        assert report.translated == int(not both_limited)
+        assert provider.api_keys == keys
+        assert provider.client.max_retries == sdk_retries
+    finally:
+        await provider.terminate()
+
+
+@pytest.mark.asyncio
 async def test_only_translation_disables_thinking_on_wire(monkeypatch):
     bodies = []
 
