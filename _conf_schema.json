@@ -19,7 +19,7 @@
         "description": "自建 Nitter 地址",
         "type": "list",
         "default": [],
-        "hint": "每行填一个自己的 Nitter 地址（不要填公共站）。同 Docker 网络可填 http://nitter:8080；注意容器里的 127.0.0.1 指的是容器自己。如果带访问密钥，填到密钥路径为止（如 http://nitter:8080/my-key），不要附带用户名或 /rss。"
+        "hint": "每行填一个自建 Nitter 或 Shitter 地址（不要填公共站）。同 Docker 网络可填 http://nitter:8080；注意容器里的 127.0.0.1 指的是容器自己。如果带访问密钥，填到密钥路径为止（如 http://nitter:8080/my-key），不要附带用户名或 /rss。"
       },
       "filter_reposts_enabled": {
         "description": "手动查询过滤转推",

@@ -15,7 +15,7 @@
   <img src="https://count.getloli.com/@astrbot-plugin-nitter-tweets?name=astrbot-plugin-nitter-tweets&theme=booru-jaypee&padding=6&offset=0&align=top&scale=1&pixelated=1&darkmode=auto" alt="README 浏览量计数" />
 </p>
 
-通过 FxTwitter 或可信自建 Nitter 获取公开 X/Twitter 推文：手动查询与搜索、可选链接解析、按分组定时推送、图片/视频与翻译。默认优先 FxTwitter，失败后回退自建 Nitter；Public List 始终使用自建 Nitter。兼容 AstrBot `>=4.26.0`，需要 Python `3.12+`。
+通过 FxTwitter 或可信自建 Nitter（含 [Shitter](https://codeberg.org/shitter/shitter)）获取公开 X/Twitter 推文：手动查询与搜索、可选链接解析、按分组定时推送、图片/视频与翻译。默认优先 FxTwitter，失败后回退自建 Nitter；Public List 始终使用自建 Nitter。兼容 AstrBot `>=4.26.0`，需要 Python `3.12+`。
 
 > 欢迎加入 QQ 群「Bot 测试群」**209949919**  一起玩
 
@@ -212,7 +212,7 @@ List 通过配置文件或 WebUI 添加 ID，暂无导入命令。
 
 | 配置 | 说明 |
 | --- | --- |
-| `instances` | 唯一 Nitter 实例列表，同时用于用户 RSS/HTML、搜索、List 和后台抓取 |
+| `instances` | 自建 Nitter 和 Shitter 共用的实例列表，用于用户 RSS/HTML、搜索、List 和后台抓取 |
 | `fetch_backend` | 推文抓取后端策略：`mix`（优先 FxTwitter，故障增量回退自建 Nitter，默认）、`nitter`（纯自建 Nitter）、`fx`（纯 FxTwitter；List 仍锁定 Nitter） |
 | `http_proxy_scope` / `http_proxy_url` | [HTTP 抓取代理](./docs/advanced.md#http-抓取代理)，默认关闭。可用于全部抓取和媒体请求、仅推文解析 API 或仅 Nitter |
 | `default_limit` | 手动命令默认条数 |

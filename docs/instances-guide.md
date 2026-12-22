@@ -9,6 +9,8 @@
 
 自建 Nitter 通常同时提供 RSS 和 HTML，因此插件只保留一份实例列表：`instances`。
 
+使用 [Shitter](https://codeberg.org/shitter/shitter) 时，将可信自建实例地址填入同一列表，保留访问密钥路径。博主和 List 的 RSS 纯文本过滤会自动识别 `pbs.twimg.com` 直链、传统 `/pic/` 代理路径和 `/pic/enc/` 编码路径，无需切换实例的媒体代理设置。
+
 | 场景 | 接口 | 路径 | 配置 |
 | --- | --- | --- | --- |
 | 博主订阅 | RSS | `/username/rss` | `instances` |

@@ -126,7 +126,7 @@ filter_reposts_enabled: true
 
 ### `filter_plain_text_enabled`
 
-开启后只推送包含媒体（图片/视频/GIF）的推文，跳过纯文本推文。
+开启后只推送作者附带图片、视频或 GIF 的推文。Shitter RSS 中的图片直链和视频缩略图也能识别。仅含引用推文媒体、链接预览图或文章封面的推文仍会跳过。升级后，已计入扫描水位的历史推文不会自动补推。
 
 ```yaml
 filter_plain_text_enabled: true  # 适合关注摄影、设计等媒体内容创作者

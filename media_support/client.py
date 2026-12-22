@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import contextvars
 import re
 import ssl
@@ -13,7 +15,7 @@ from html.parser import HTMLParser
 from itertools import islice
 from typing import TypeVar
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import Request
 from xml.etree import ElementTree as ET
 
@@ -71,13 +73,13 @@ class EmptyFeedError(RuntimeError):
 _ScanResult = TypeVar("_ScanResult")
 
 
-# 作者上传的媒体标记：Nitter RSS 的 <description> 是 HTML，作者上传的图片走
-# /pic/media（链接预览卡片图走 /pic/card_img，不算作者媒体）；视频/GIF 可能包成
-# <video> 标签，也可能只暴露 Nitter 的 video_thumb 封面图。引用推文里的媒体也不算
-# 当前作者上传的媒体。
-# Twitter Article（长文）的封面图虽走 /pic/media，但包在 <a href="/i/article/...">
-# 里，属于文章卡片而非作者上传的媒体附件，不算作者媒体。
-_MEDIA_SRC_RE = re.compile(r"(?i)/pic/(?:media|[a-z0-9_]+_video_thumb)(?:/|%2f)")
+# RSS 视频有时只有缩略图。引用和 Article 封面也可能用相同路径，
+# 由 _AuthorMediaDetector 先排除对应的 HTML 容器。
+_PROXY_MEDIA_RE = re.compile(r"(?i)/pic/(?:media|[a-z0-9_]+_video_thumb)(?:/|%2f)")
+_PBS_MEDIA_RE = re.compile(
+    r"(?i)(?:media|amplify_video_thumb|ext_tw_video_thumb|tweet_video_thumb)/.+"
+)
+_ENCODED_PIC_RE = re.compile(r"/pic/enc/([A-Za-z0-9_-]{1,4096}={0,2})$")
 _ARTICLE_LINK_RE = re.compile(r"(?i)/i/article/")
 _RSS_REPOST_PREFIX_RE = re.compile(r"(?:RT by @[A-Za-z0-9_]+:\s*)+")
 _RSS_QUOTE_RE = re.compile(
@@ -128,6 +130,32 @@ _HTML_VOID_TAGS = frozenset(
         "wbr",
     }
 )
+
+
+def _is_author_image_src(src: str) -> bool:
+    try:
+        url = urlsplit(src.strip())
+    except ValueError:
+        return False
+    if url.netloc.lower() == "pbs.twimg.com" and url.scheme in ("https", "http", ""):
+        return bool(_PBS_MEDIA_RE.match(url.path.removeprefix("/")))
+    if _PROXY_MEDIA_RE.search(url.path):
+        return True
+
+    # Shitter/Nitter 的 base64Media 模式会编码原始的相对媒体路径，
+    # 包括卡片和头像，因此不能仅根据 /pic/enc/ 前缀判断。
+    match = _ENCODED_PIC_RE.search(url.path)
+    if not match:
+        return False
+    encoded = match[1]
+    try:
+        raw = base64.b64decode(
+            encoded + "=" * (-len(encoded) % 4), altchars=b"-_", validate=True
+        )
+        target = raw.decode("utf-8")
+    except (binascii.Error, UnicodeDecodeError):
+        return False
+    return bool(_PBS_MEDIA_RE.match(target.removeprefix("https://pbs.twimg.com/")))
 
 
 class _AuthorMediaDetector(HTMLParser):
@@ -182,7 +210,7 @@ class _AuthorMediaDetector(HTMLParser):
         if tag != "img":
             return
         src = self._first_attr_value(attrs, "src")
-        if _MEDIA_SRC_RE.search(src):
+        if _is_author_image_src(src):
             self.has_author_media = True
 
     @staticmethod
