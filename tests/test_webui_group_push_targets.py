@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import asyncio
+from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -19,7 +20,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from config.compat import config_get
-from config.subscriptions import set_import_group_users
+from config.subscriptions import set_import_group_users, sync_import_config_groups
 from plugin_api.api import NitterWebAPI
 from plugin_api.groups import WebUIGroupEditor
 from scheduler.config import SchedulerConfigReader
@@ -407,6 +408,179 @@ def _make_group_api(group_type: str = "blogger"):
         ),
     )
     return NitterWebAPI(plugin), config, storage
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "operation,entry", [("delete", "missing"), ("import", "not-a-user")]
+)
+async def test_noop_subscription_does_not_create_default_group(
+    make_config, make_subscription_plugin, command_event, operation, entry
+):
+    config = make_config()
+    plugin = make_subscription_plugin(config)
+    api = NitterWebAPI(plugin)
+    result = await getattr(api, f"{operation}_subscriptions")({"entries": [entry]})
+    assert result["success"] and not result["summary"]["saved"]
+    assert result["summary"]["total_after"] == 0
+    command = (
+        plugin._cmd_tweets_import_impl
+        if operation == "import"
+        else plugin._cmd_tweets_delete_subscriptions_impl
+    )
+    await command(command_event, entry)
+    assert "未改动配置" in command_event.send.await_args.args[0]
+    assert config == {}
+    assert config.save_calls == 0
+    api.scheduler._ensure_storage_ready.assert_not_awaited()
+    api.storage.migrate_and_sync.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("group_type", ["tag", "list"])
+@pytest.mark.parametrize("operation", ["import", "delete"])
+async def test_blogger_api_rejects_empty_non_blogger_groups(
+    make_config, make_subscription_plugin, group_type, operation
+):
+    config = make_config(
+        push={"tweet_groups": [{"group_id": "default", "group_type": group_type}]}
+    )
+    api = NitterWebAPI(make_subscription_plugin(config))
+    before = deepcopy(dict(config))
+    for group_id in ("default", ""):
+        result = await getattr(api, f"{operation}_subscriptions")(
+            {"group_id": group_id, "entries": ["NASA"]}
+        )
+        assert not result["success"] and "博主分组" in result["error"]
+    assert config == before and config.save_calls == 0
+    api.storage.migrate_and_sync.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "writable", [True, False], ids=["save-raises", "no-save-method"]
+)
+@pytest.mark.parametrize(
+    "operation,entry,field",
+    [("import", "spacex", "added"), ("delete", "nasa", "removed")],
+)
+async def test_web_subscription_save_failure_restores_snapshot_and_skips_sync(
+    make_config, make_subscription_plugin, writable, operation, entry, field
+):
+    group = {
+        "group_id": "g",
+        "watch_users": ["@NASA", "bad name"],
+        "push_targets": ["group:9"],
+    }
+    data = {"push": {"tweet_groups": [group], "send_user_interval": 0}}
+    config = make_config(data, save_error=OSError("disk full")) if writable else data
+    api = NitterWebAPI(make_subscription_plugin(config))
+    before = deepcopy(dict(config))
+    result = await getattr(api, f"{operation}_subscriptions")(
+        {"group_id": "g", "entries": [entry, "bad name"]}
+    )
+    assert not result["success"] and "已回滚" in result["message"]
+    summary = result["summary"]
+    assert summary["saved"] is False and summary["save_error"]
+    assert summary["sync_error"] == ""
+    assert summary["total_after"] == 1 and summary[field] == []
+    assert summary["input_count"] == 2 and summary["invalid"] == ["bad name"]
+    assert config == before and _group_raw(config) is group
+    api.scheduler._ensure_storage_ready.assert_not_awaited()
+    api.storage.migrate_and_sync.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_failed_first_import_removes_new_push_container(
+    make_config, make_subscription_plugin
+):
+    config = make_config(save_error=OSError())
+    api = NitterWebAPI(make_subscription_plugin(config))
+    result = await api.import_subscriptions({"entries": ["NASA"]})
+    assert config == {} and config.save_calls == 1
+    assert result["summary"]["saved"] is False and result["summary"]["save_error"]
+    api.storage.migrate_and_sync.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_subscription_sync_failure_keeps_saved_config_and_can_retry(
+    make_config, make_subscription_plugin
+):
+    config = make_config()
+    api = NitterWebAPI(make_subscription_plugin(config))
+    sync = api.storage.migrate_and_sync
+    sync.side_effect = [RuntimeError("database unavailable"), None]
+    result = await asyncio.wait_for(
+        api.import_subscriptions({"entries": ["NASA", "@nasa", "bad name"]}), timeout=1
+    )
+    summary = result["summary"]
+    assert result["success"] and summary["saved"] is True
+    assert (
+        summary["save_error"] == "" and summary["sync_error"] == "database unavailable"
+    )
+    assert summary["added"] == ["NASA"] and summary["duplicates"] == ["@nasa"]
+    assert summary["total_after"] == 1
+    assert summary["group"]["subscription_label"] == "1 位博主"
+    assert _group_raw(config)["watch_users"] == ["NASA"]
+    assert _group_raw(config)["enabled"] is False
+    assert (
+        await asyncio.wait_for(sync_import_config_groups(api.scheduler), timeout=1)
+        == ""
+    )
+    assert config.saved == 1 and sync.await_count == 2
+    assert sync.await_args.args[0][0].users == ["NASA"]
+
+
+@pytest.mark.asyncio
+async def test_deleting_last_blogger_preserves_invalid_entries_and_reports_empty_group():
+    api, config, storage = _make_group_api()
+    _group_raw(config)["watch_users"].append("bad name")
+    result = await api.delete_subscriptions(
+        {"group_id": "g", "entries": ["@NASA", "nasa", "missing", "bad name"]}
+    )
+    summary = result["summary"]
+    assert result["success"] and summary["saved"]
+    assert summary["removed"] == ["nasa"] and summary["missing"] == ["missing"]
+    assert summary["duplicates"] == ["nasa"] and summary["invalid"] == ["bad name"]
+    assert (
+        summary["total_after"] == 0
+        and summary["group"]["subscription_label"] == "0 位博主"
+    )
+    assert _group_raw(config)["watch_users"] == ["bad name"]
+    storage.migrate_and_sync.assert_awaited_once()
+    assert storage.migrate_and_sync.await_args.args[0][0].users == []
+
+
+@pytest.mark.asyncio
+async def test_concurrent_web_and_command_writes_read_latest_group_under_check_lock(
+    make_config, make_subscription_plugin, command_event
+):
+    config = make_config()
+    plugin = make_subscription_plugin(config)
+    api = NitterWebAPI(plugin)
+    lock = api.scheduler._check_lock
+    snapshots = []
+
+    async def sync(groups):
+        assert lock.locked()
+        snapshots.append(groups[0].users)
+        await asyncio.sleep(0)
+        assert groups[0].users == _group_raw(config)["watch_users"]
+
+    api.storage.migrate_and_sync.side_effect = sync
+    async with lock:
+        first = asyncio.create_task(api.import_subscriptions({"entries": "NASA"}))
+        second = asyncio.create_task(
+            plugin._cmd_tweets_import_impl(command_event, "SpaceX")
+        )
+        await asyncio.sleep(0)
+        assert config == {} and config.save_calls == 0
+    result, _ = await asyncio.wait_for(asyncio.gather(first, second), timeout=2)
+    assert result["summary"]["saved"] and not result["summary"]["sync_error"]
+    assert "已写入" in command_event.send.await_args.args[0]
+    assert snapshots == [["NASA"], ["NASA", "SpaceX"]]
+    assert config.saved == 2
+    assert not lock.locked()
 
 
 @pytest.mark.asyncio

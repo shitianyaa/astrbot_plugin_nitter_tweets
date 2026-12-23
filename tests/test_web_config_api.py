@@ -101,6 +101,149 @@ def test_schema_skips_invisible_items():
     assert "target_blocked_users" not in {i["key"] for i in push["items"]}
 
 
+@pytest.mark.asyncio
+async def test_hidden_blacklist_cannot_be_overwritten_by_generic_config(make_config):
+    entries = [{"target_umo": "group:123", "blocked_users": ["@NASA", "bad name"]}]
+    config = make_config(push={"target_blocked_users": entries})
+    result = await _Host(config).update_config_items(
+        {"changes": {"default_limit": 7, "target_blocked_users": ["override"]}}
+    )
+    assert not result["success"]
+    assert config["push"]["target_blocked_users"] is entries
+    assert entries == [
+        {"target_umo": "group:123", "blocked_users": ["@NASA", "bad name"]}
+    ]
+    assert "basic" not in config
+    assert config.save_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_writable_policy_matches_schema_even_if_dedicated_fields_become_visible(
+    make_config,
+):
+    schema = {
+        "private": {
+            "type": "object",
+            "invisible": True,
+            "items": {"secret": {"type": "text"}},
+        },
+        "push": {
+            "type": "object",
+            "items": {
+                "internal": {"type": "list", "invisible": True},
+                "tweet_groups": {"type": "list"},
+                "target_blocked_users": {"type": "list"},
+                "future": {"type": "file"},
+                "manual_send_interval": {"type": "float"},
+            },
+        },
+    }
+    config = make_config()
+    host = _Host(config)
+    with patch("plugin_api.api_config._load_schema", return_value=schema):
+        panel = await host.build_config_schema()
+        assert panel["total"] == 1
+        assert [g["key"] for g in panel["groups"]] == ["push"]
+        assert {i["key"]: i["editable"] for i in panel["groups"][0]["items"]} == {
+            "tweet_groups": False,
+            "target_blocked_users": False,
+            "future": False,
+            "manual_send_interval": True,
+        }
+        for key in (
+            "secret",
+            "internal",
+            "tweet_groups",
+            "target_blocked_users",
+            "future",
+        ):
+            assert not (await host.update_config_item({"key": key, "value": "x"}))[
+                "success"
+            ]
+        assert config.save_calls == 0
+        assert (
+            await host.update_config_item({"key": "manual_send_interval", "value": 0})
+        )["success"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("instances", ["ok", {"url": "invalid"}]),
+        ("instances", [["nested"]]),
+        ("link_preview_groups", [True]),
+        ("link_preview_groups", [1]),
+        ("translation_provider_id", {}),
+        ("translate_prompt", ["text"]),
+        ("default_limit", True),
+        ("default_limit", 1.2),
+        ("default_limit", 0),
+        ("search_max_limit", -1),
+        ("cooldown_seconds", False),
+        ("cooldown_seconds", -0.1),
+        ("request_timeout", 0),
+        ("media_timeout", -1),
+        ("media_max_size_mb", 0),
+        ("html_max_pages", 0),
+        ("send_target_interval", -0.1),
+        ("send_user_interval", 61),
+        ("manual_send_interval", "nan"),
+        ("translate_batch_size", 0),
+        ("merge_tweet_threshold", 21),
+        ("max_media_per_tweet", 13),
+        ("max_video_duration_minutes", 8.1),
+    ],
+)
+async def test_invalid_field_rejects_whole_batch(make_config, key, value):
+    config = make_config()
+    result = await _Host(config).update_config_items(
+        {"changes": {"send_image_attachments": False, key: value}}
+    )
+    assert not result["success"] and key in result["error"]
+    assert config == {}
+    assert config.save_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_config_round_trips_numeric_boundaries_and_multiline_list(make_config):
+    config = make_config()
+    changes = {
+        "default_limit": 15,
+        "search_max_limit": 1,
+        "cooldown_seconds": 0,
+        "request_timeout": 3,
+        "html_max_pages": 10,
+        "merge_tweet_threshold": 0,
+        "send_target_interval": 0,
+        "send_user_interval": 60,
+        "manual_send_interval": 0,
+        "max_video_duration_minutes": 1,
+        "max_media_per_tweet": 0,
+        "media_timeout": 120,
+        "media_max_size_mb": 200,
+        "translate_batch_size": 100,
+    }
+    result = await _Host(config).update_config_items(
+        {"changes": {**changes, "link_preview_groups": " 12 \n\n 34 "}}
+    )
+    assert result["values"] == {**changes, "link_preview_groups": ["12", "34"]}
+    assert config.saved == 1
+
+
+def test_missing_save_config_never_reports_success_or_leaves_new_groups():
+    basic = {"default_limit": 5}
+    config = {"basic": basic}
+    result = asyncio.run(
+        _Host(config).save_config_and_reload(
+            {"changes": {"default_limit": 10, "send_image_attachments": False}}
+        )
+    )
+    assert not result["success"] and "save_config" in result["error"]
+    assert config == {"basic": {"default_limit": 5}}
+    assert config["basic"] is basic
+
+
 def test_update_coerces_and_writes_grouped_location():
     config = _FakeConfig()
     host = _Host(config)

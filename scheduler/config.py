@@ -89,6 +89,8 @@ class WatchQueriesInfo:
     duplicates: list[str] = field(default_factory=list)
     invalid_entries: list[str] = field(default_factory=list)
     changed: bool = False
+    # Keep the original values separate from human-readable diagnostics.
+    raw_invalid_entries: list[object] = field(default_factory=list, repr=False)
 
 
 @dataclass(slots=True)
@@ -220,10 +222,14 @@ class SchedulerConfigReader:
         )
 
     def schedule_groups(self, log_invalid_targets: bool = True) -> list[ScheduleGroup]:
-        groups: list[ScheduleGroup] = []
-        seen_group_ids: set[str] = set()
-
         raw_groups = config_get(self.config, "tweet_groups", []) or []
+        return [
+            group
+            for _, group in self._iter_schedule_groups(raw_groups, log_invalid_targets)
+        ]
+
+    def _iter_schedule_groups(self, raw_groups, log_invalid_targets: bool):
+        seen_group_ids: set[str] = set()
         if isinstance(raw_groups, dict):
             raw_groups = [raw_groups]
         elif not isinstance(raw_groups, list):
@@ -231,7 +237,7 @@ class SchedulerConfigReader:
                 "[NitterTweets] tweet_groups 必须是列表: "
                 f"type={type(raw_groups).__name__}"
             )
-            return groups
+            return
 
         for index, raw_group in enumerate(raw_groups, 1):
             group = self.parse_schedule_group(
@@ -251,70 +257,40 @@ class SchedulerConfigReader:
                 continue
 
             seen_group_ids.add(normalized_group_id)
-            groups.append(group)
+            yield raw_group, group
 
-        if any(group.is_tag_group and group.queries_info.changed for group in groups):
-            self._heal_watch_queries_config(groups)
-        return groups
-
-    def _heal_watch_queries_config(self, groups: list[ScheduleGroup]) -> None:
-        """Persist normalized watch_queries when type/query was auto-fixed."""
+    def heal_watch_queries_config(self) -> bool:
+        """Explicitly normalize valid tag queries, retaining unparseable input."""
         try:
             from ..config.compat import config_set
+            from ..config.subscriptions import PushConfigEdit
             from ..media_support.html_backend import encode_watch_query
-        except ImportError:  # pragma: no cover
+        except ImportError:
             from config.compat import config_set
+            from config.subscriptions import PushConfigEdit
             from media_support.html_backend import encode_watch_query
 
-        raw_groups = config_get(self.config, "tweet_groups", []) or []
-        if not isinstance(raw_groups, list):
-            return
-
-        by_id = {
-            g.group_id: g for g in groups if g.is_tag_group and g.queries_info.changed
-        }
-        if not by_id:
-            return
-
-        try:
-            from ..shared.group_ids import normalize_stable_group_id
-        except ImportError:  # pragma: no cover
-            from shared.group_ids import normalize_stable_group_id
-
-        changed_any = False
-        for raw in raw_groups:
-            if not isinstance(raw, dict):
+        edit = PushConfigEdit(self.config)
+        raw_groups = config_get(edit.draft, "tweet_groups", []) or []
+        changed = False
+        for raw, group in self._iter_schedule_groups(raw_groups, False):
+            if not group.is_tag_group or not group.queries_info.changed:
                 continue
-            raw_gid = str(raw.get("group_id") or "").strip()
-            # Match parse_schedule_group: stable id keeps explicit global, etc.
-            gid = normalize_stable_group_id(raw_gid) if raw_gid else ""
-            if not gid:
-                name = str(raw.get("name") or "").strip()
-                gid = normalize_stable_group_id(name) if name else ""
-            group = by_id.get(gid)
-            if group is None:
-                continue
-            # Persist plain strings so AstrBot WebUI list fields do not show
-            # "[object Object]" (list items are string-only in the schema UI).
-            # Type remains recoverable: leading # => tag, else phrase.
             healed = [
-                encode_watch_query(item.query, item.type)
-                for item in group.queries_info.queries
+                encode_watch_query(item.query, item.type) for item in group.queries
             ]
+            healed.extend(group.queries_info.raw_invalid_entries)
             if raw.get("watch_queries") != healed:
                 raw["watch_queries"] = healed
-                changed_any = True
+                changed = True
 
-        if not changed_any:
-            return
-        config_set(self.config, "tweet_groups", raw_groups)
-        save_config = getattr(self.config, "save_config", None)
-        if callable(save_config):
-            try:
-                save_config()
-                logger.info("[NitterTweets] 已回写规范化后的标签订阅 watch_queries")
-            except Exception as exc:  # pragma: no cover
-                logger.warning(f"[NitterTweets] 回写 watch_queries 失败: {exc}")
+        if not changed:
+            return False
+        config_set(edit.draft, "tweet_groups", raw_groups)
+        if edit.save():
+            return False
+        logger.info("[NitterTweets] 已回写规范化后的标签订阅 watch_queries")
+        return True
 
     def parse_schedule_group(
         self,
@@ -572,36 +548,30 @@ class SchedulerConfigReader:
         seen_keys: set[str] = set()
         duplicates: list[str] = []
         invalid_entries: list[str] = []
+        raw_invalid_entries: list[object] = []
         changed = False
 
         for raw in raw_queries:
-            if raw is None:
+            if raw is None or (isinstance(raw, str) and not raw.strip()):
+                raw_invalid_entries.append(raw)
                 continue
             if isinstance(raw, dict):
-                query_raw = str(raw.get("query") or raw.get("q") or "").strip()
+                value = raw.get("query") or raw.get("q")
                 type_hint = str(raw.get("type") or raw.get("kind") or "").strip()
-                display = query_raw or "(object)"
-                # Object form is accepted for runtime, but disk prefers strings.
                 changed = True
             else:
-                query_raw = str(raw).strip()
+                value = raw
                 type_hint = ""
-                display = query_raw
-            if not query_raw and not display:
-                continue
+            query_raw = value.strip() if isinstance(value, str) else ""
+            display = query_raw or "(object)"
             raw_count += 1
-            # AstrBot list UI stringifies dicts as this literal; drop & re-enter.
             if query_raw.casefold() in {"[object object]", "object object"}:
-                invalid_entries.append("[object Object]（请重新填写 #标签 或短语）")
-                changed = True
-                continue
-            if not query_raw:
-                invalid_entries.append(display)
-                changed = True
-                continue
+                display = "[object Object]（请重新填写 #标签 或短语）"
+                query_raw = ""
             query, kind = normalize_watch_query(query_raw, type_hint or None)
             if not query:
                 invalid_entries.append(display)
+                raw_invalid_entries.append(raw)
                 changed = True
                 continue
             canonical = encode_watch_query(query, kind)
@@ -624,6 +594,7 @@ class SchedulerConfigReader:
             queries=queries,
             duplicates=duplicates,
             invalid_entries=invalid_entries,
+            raw_invalid_entries=raw_invalid_entries,
             changed=changed,
         )
 

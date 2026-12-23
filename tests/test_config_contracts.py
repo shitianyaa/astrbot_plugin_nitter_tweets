@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 
 import pytest
 from pathlib import Path
@@ -25,6 +26,7 @@ from scheduler.config import (
     GROUP_TYPE_TAG,
     SchedulerConfigReader,
 )
+from scheduler.runner import NitterTweetScheduler
 from shared.utils import DEFAULT_INSTANCES
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -890,35 +892,81 @@ def test_removed_tuning_and_group_overrides_are_cleaned_idempotently(tmp_path):
     [("t1", "#foo"), ("T1", "#bar")],
     ids=["plain-id", "normalized-id"],
 )
-def test_watch_queries_heal_object_form(group_id, query):
-    class Config(dict):
-        saved = 0
-
-        def save_config(self):
-            self.saved += 1
-
-    config = Config(
+def test_watch_queries_heal_object_form(group_id, query, make_config):
+    invalid = ["[object Object]", {"bad": [1]}, "x" * 201, {"query": "y" * 201}]
+    raw_queries = [{"query": query, "type": "tag"}, *invalid]
+    config = make_config(
         {
             "tweet_groups": [
                 {
                     "name": "Tags",
                     "group_id": group_id,
                     "group_type": "tag",
-                    "watch_queries": [{"query": query, "type": "tag"}],
+                    "watch_queries": raw_queries,
                     "enabled": True,
                     "push_targets": ["telegram:FriendMessage:1"],
                 }
             ]
         }
     )
-    groups = SchedulerConfigReader(config, None).schedule_groups(
-        log_invalid_targets=False
-    )
+    reader = SchedulerConfigReader(config, None)
+    before = deepcopy(dict(config))
+    groups = reader.schedule_groups(log_invalid_targets=False)
     assert len(groups) == 1
     assert groups[0].group_id == group_id.lower()
-    assert groups[0].queries_info.queries[0].type == "tag"
-    assert config["tweet_groups"][0]["watch_queries"] == [query]
-    assert config.saved >= 1
+    assert [(item.query, item.type) for item in groups[0].queries] == [(query, "tag")]
+    assert len(groups[0].queries_info.invalid_entries) == len(invalid)
+    assert config == before
+    assert config["tweet_groups"][0]["watch_queries"] is raw_queries
+    assert config.saved == config.save_calls == 0
+
+    assert reader.heal_watch_queries_config()
+    assert config["tweet_groups"][0]["watch_queries"] == [query, *invalid]
+    assert compat.config_get(config, "tweet_groups")[0]["watch_queries"] == [
+        query,
+        *invalid,
+    ]
+    assert not reader.heal_watch_queries_config()
+    assert config.saved == config.save_calls == 1
+
+
+@pytest.mark.parametrize("operation", ["heal", "deduplicate"])
+@pytest.mark.parametrize(
+    "writable", [True, False], ids=["save-raises", "no-save-method"]
+)
+def test_explicit_repairs_roll_back_nested_and_flat_config(
+    make_config, operation, writable
+):
+    groups = [
+        {"group_id": "default", "watch_users": ["@NASA", "nasa", "bad name"]},
+        {
+            "group_id": "tags",
+            "group_type": "tag",
+            "watch_queries": [{"q": "news", "type": "tag"}],
+        },
+    ]
+    data = {
+        "tweet_groups": groups,
+        "push": {"tweet_groups": groups, "send_user_interval": 0},
+    }
+    config = make_config(data, save_error=OSError("disk full")) if writable else data
+    reader = SchedulerConfigReader(config, None)
+    before = deepcopy(dict(config))
+    if operation == "heal":
+        assert not reader.heal_watch_queries_config()
+    else:
+        scheduler = object.__new__(NitterTweetScheduler)
+        scheduler.config = config
+        scheduler.config_reader = reader
+        info = scheduler.deduplicate_watch_users()
+        assert info.changed and not info.saved
+        assert info.save_error == (
+            "disk full" if writable else "当前配置对象不支持 save_config()"
+        )
+    assert config == before
+    assert config["push"]["tweet_groups"] is config["tweet_groups"] is groups
+    if writable:
+        assert config.save_calls == 1 and config.saved == 0
 
 
 def test_retired_retry_values_are_ignored_without_migration():

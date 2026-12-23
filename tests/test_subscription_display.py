@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import asyncio
+from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from config import config_get
 from plugin_api.api import NitterWebAPI
 from rendering.tweets import TweetMessageRenderer
 from scheduler.config import SchedulerConfigReader
@@ -14,6 +17,94 @@ from scheduler.runner_send import SchedulerSendMixin
 from scheduler.runner_status import SchedulerStatusMixin
 from shared import TweetItem, format_subscription_count, format_subscription_source
 from storage import PushHistoryRecord
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "writable", [True, False], ids=["save-raises", "no-save-method"]
+)
+@pytest.mark.parametrize(
+    "command,args",
+    [
+        ("_cmd_tweets_import_impl", "newuser"),
+        ("_cmd_tweets_delete_subscriptions_impl", "nasa"),
+        ("_cmd_tag_import_impl", "#moon tags"),
+        ("_cmd_tag_delete_impl", "#space tags"),
+    ],
+)
+async def test_command_subscription_save_failure_never_claims_or_syncs_changes(
+    make_config, make_subscription_plugin, command_event, command, args, writable
+):
+    data = {
+        "tweet_groups": [
+            {"group_id": "default", "watch_users": ["NASA", "bad user"]},
+            {
+                "group_id": "tags",
+                "group_type": "tag",
+                "watch_queries": [{"query": "space", "type": "tag"}, {"bad": 1}],
+            },
+        ],
+    }
+    config = make_config(data, save_error=OSError("disk full")) if writable else data
+    plugin = make_subscription_plugin(config)
+    before = deepcopy(dict(config))
+    await asyncio.wait_for(getattr(plugin, command)(command_event, args), timeout=1)
+    command_event.stop_event.assert_called_once()
+    command_event.send.assert_awaited_once()
+    message = command_event.send.await_args.args[0]
+    assert "保存失败" in message and "已回滚" in message
+    assert "已写入" not in message and "已删除" not in message
+    assert "已更新运行时配置" not in message
+    assert config == before
+    if writable:
+        assert config.save_calls == 1 and config.saved == 0
+    plugin.scheduler._ensure_storage_ready.assert_not_awaited()
+    plugin.scheduler.storage.migrate_and_sync.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_tag_commands_keep_invalid_queries_and_report_sync_failure(
+    make_config, make_subscription_plugin, command_event
+):
+    invalid = {"missing_query": True}
+    config = make_config(
+        push={
+            "tweet_groups": [
+                {
+                    "group_id": "tags",
+                    "group_type": "tag",
+                    "watch_queries": [{"query": "#literal", "type": "phrase"}, invalid],
+                },
+            ]
+        }
+    )
+    plugin = make_subscription_plugin(config)
+    sync = plugin.scheduler.storage.migrate_and_sync
+    sync.side_effect = [RuntimeError("offline"), None]
+    await plugin._cmd_tag_import_impl(command_event, "[object Object] tags")
+    assert "无效: 1 个" in command_event.send.await_args.args[0]
+    assert config.save_calls == 0
+    sync.assert_not_awaited()
+    await asyncio.wait_for(
+        plugin._cmd_tag_import_impl(command_event, "#Moon,#moon tags"), timeout=1
+    )
+    message = command_event.send.await_args.args[0]
+    assert "新增查询: #Moon (tag)" in message and "数据库同步失败" in message
+    assert "已写入" in message and "保存失败" not in message
+    assert config_get(config, "tweet_groups")[0]["watch_queries"] == [
+        "nitter-query:phrase:#literal",
+        "#Moon",
+        invalid,
+    ]
+    await asyncio.wait_for(
+        plugin._cmd_tag_delete_impl(command_event, "#moon tags"), timeout=1
+    )
+    assert "已删除查询: #Moon (tag)" in command_event.send.await_args.args[0]
+    assert config_get(config, "tweet_groups")[0]["watch_queries"] == [
+        "nitter-query:phrase:#literal",
+        invalid,
+    ]
+    assert config.saved == sync.await_count == 2
 
 
 def _tweet(status_id: str = "1") -> TweetItem:

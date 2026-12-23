@@ -9,6 +9,7 @@ from astrbot.api import logger
 
 try:
     from ..config import config_get, config_set
+    from ..config.subscriptions import PushConfigEdit
     from ..shared import format_subscription_count, format_subscription_source
     from ..shared.group_ids import (
         GLOBAL_GROUP_ID,
@@ -28,6 +29,7 @@ try:
     from .models import ScheduledCheckResult
 except ImportError:
     from config import config_get, config_set
+    from config.subscriptions import PushConfigEdit
     from scheduler.config import ScheduleGroup, WatchUsersInfo
     from scheduler.formatting import (
         _format_limited_values as scheduler_format_limited_values,
@@ -178,7 +180,8 @@ class SchedulerStatusMixin:
         if not info.changed:
             return info
 
-        groups = config_get(self.config, "tweet_groups", []) or []
+        edit = PushConfigEdit(self.config)
+        groups = config_get(edit.draft, "tweet_groups", []) or []
         if isinstance(groups, dict):
             groups = [groups]
         elif not isinstance(groups, list):
@@ -191,23 +194,14 @@ class SchedulerStatusMixin:
                 == GLOBAL_GROUP_ID
             ):
                 group["watch_users"] = info.users
-                config_set(self.config, "tweet_groups", groups)
+                config_set(edit.draft, "tweet_groups", groups)
                 break
         else:
             info.save_error = "未找到默认分组配置"
             return info
 
-        save_config = getattr(self.config, "save_config", None)
-        if not callable(save_config):
-            info.save_error = "当前配置对象不支持 save_config()"
-            return info
-
-        try:
-            save_config()
-            info.saved = True
-        except Exception as exc:
-            info.save_error = str(exc)
-            logger.warning(f"[NitterTweets] 保存去重后的关注账号失败: {exc}")
+        info.save_error = edit.save()
+        info.saved = not info.save_error
         return info
 
     def watch_users_info(self) -> WatchUsersInfo:

@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import json
 import unittest
+from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
 from astrbot.core.config.astrbot_config import AstrBotConfig
 
 import tests.scheduler_test_helpers as base
@@ -16,6 +18,57 @@ from scheduler.config import SchedulerConfigReader
 from storage import SQLiteStorage, StorageAdapter
 
 _ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "action,username,expected",
+    [("add", "SpaceX", ["NASA", "SpaceX"]), ("remove", "nasa", [])],
+)
+@pytest.mark.parametrize("fail", [False, True])
+async def test_blacklist_command_preserves_unrelated_raw_entries_and_rolls_back(
+    make_config,
+    make_subscription_plugin,
+    command_event,
+    action,
+    username,
+    expected,
+    fail,
+):
+    target = "telegram:FriendMessage:1"
+    other = "telegram:FriendMessage:2"
+    entries = [
+        {"target_umo": other, "blocked_users": ["@user", "user", "bad name"]},
+        {"target_umo": "not-a-target", "blocked_users": ["broken user"]},
+        {"target_umo": target, "blocked_users": ["@NASA"]},
+        {"target_umo": other, "blocked_users": ["other"]},
+        {"target_umo": target, "blocked_users": ["nasa"]},
+    ]
+    config = make_config(
+        push={"target_blocked_users": entries, "send_target_interval": 2},
+        save_error=OSError("disk full") if fail else None,
+    )
+    plugin = make_subscription_plugin(config)
+    before = deepcopy(dict(config))
+    command = getattr(plugin, f"_cmd_target_blacklist_{action}_impl")
+    await command(command_event, f"{target} {username}")
+    command_event.stop_event.assert_called_once()
+    message = command_event.send.await_args.args[0]
+    assert config.save_calls == 1
+    if fail:
+        assert "保存失败" in message
+        assert config == before and config["push"]["target_blocked_users"] is entries
+        return
+    assert "保存失败" not in message
+    stored = config["push"]["target_blocked_users"]
+    assert [item for item in stored if item["target_umo"] != target] == [
+        entries[1],
+        entries[0],
+        entries[3],
+    ]
+    assert [
+        item["blocked_users"] for item in stored if item["target_umo"] == target
+    ] == ([expected] if expected else [])
 
 
 class _WebAPITargetBlacklist(WebAPITargetBlacklistMixin):
