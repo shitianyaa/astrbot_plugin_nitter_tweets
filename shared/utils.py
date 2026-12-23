@@ -7,12 +7,8 @@ import re
 from dataclasses import dataclass, field
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
-
-if TYPE_CHECKING:
-    from media_support.xdown import XdownMediaCandidate
 
 try:
     CN_TZ = ZoneInfo("Asia/Shanghai")
@@ -30,6 +26,18 @@ _NITTER_TITLE_RE = re.compile(
 # ──────────────────────────────────────────────────────────────────────
 # 数据模型
 # ──────────────────────────────────────────────────────────────────────
+
+
+@dataclass(slots=True)
+class XdownMediaCandidate:
+    kind: str
+    url: str
+    label: str = ""
+    resolution: int | None = None
+    duration_seconds: float | None = None
+    fallback_url: str = ""
+    size_bytes: int | None = None
+    bitrate: int | None = None
 
 
 @dataclass(slots=True)

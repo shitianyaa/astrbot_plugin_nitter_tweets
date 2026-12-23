@@ -2,9 +2,34 @@
 
 from __future__ import annotations
 
+import ast
+from pathlib import Path
+
+import shared
+from media_support import xdown
 from media_support.network import BUILTIN_USER_AGENT
 from media_support.service import MediaService, _safe_text, _safe_url
 from shared.utils import generate_file_name
+
+
+def test_shared_and_storage_do_not_import_media_support():
+    root = Path(__file__).resolve().parents[1]
+    for package in ("shared", "storage"):
+        for path in (root / package).rglob("*.py"):
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            for node in ast.walk(tree):
+                if not isinstance(node, (ast.Import, ast.ImportFrom)):
+                    continue
+                names = [alias.name for alias in node.names]
+                if isinstance(node, ast.ImportFrom) and node.module:
+                    names.append(node.module)
+                assert not any("media_support" in name.split(".") for name in names), (
+                    f"{path.relative_to(root)}:{node.lineno} imports media_support"
+                )
+
+
+def test_xdown_reexports_shared_media_candidate():
+    assert xdown.XdownMediaCandidate is shared.XdownMediaCandidate
 
 
 def _service() -> MediaService:

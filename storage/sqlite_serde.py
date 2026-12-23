@@ -10,13 +10,23 @@ import sqlite3
 from dataclasses import asdict
 
 try:
-    from ..media_support.xdown import XdownMediaCandidate
-    from ..shared import TweetItem, TweetMedia, TweetQuote, strip_external_links
+    from ..shared import (
+        TweetItem,
+        TweetMedia,
+        TweetQuote,
+        XdownMediaCandidate,
+        strip_external_links,
+    )
     from .records import PushHistoryRecord
     from .sqlite_schema import PUSH_HISTORY_V6_COLUMN_ADD_STATEMENTS
 except ImportError:
-    from media_support.xdown import XdownMediaCandidate
-    from shared import TweetItem, TweetMedia, TweetQuote, strip_external_links
+    from shared import (
+        TweetItem,
+        TweetMedia,
+        TweetQuote,
+        XdownMediaCandidate,
+        strip_external_links,
+    )
     from storage.records import PushHistoryRecord
     from storage.sqlite_schema import PUSH_HISTORY_V6_COLUMN_ADD_STATEMENTS
 
