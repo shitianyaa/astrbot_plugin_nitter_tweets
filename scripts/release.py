@@ -40,6 +40,7 @@ PACKAGE_ITEMS = (
     "shared",
     "storage",
 )
+_EXCLUDED_PACKAGE_PREFIXES = ("pages/dashboard/fonts/",)
 _HEADING = re.compile(r"^## \[(\d+\.\d+\.\d+)\](?: - (\d{4}-\d{2}-\d{2}))?$")
 _FORBIDDEN = {
     "__pycache__",
@@ -157,6 +158,8 @@ def _package_files(root: Path, ref: str | None) -> dict[str, bytes]:
         if not any(
             name == item or name.startswith(item + "/") for item in PACKAGE_ITEMS
         ):
+            continue
+        if name.startswith(_EXCLUDED_PACKAGE_PREFIXES):
             continue
         path = PurePosixPath(name)
         if (

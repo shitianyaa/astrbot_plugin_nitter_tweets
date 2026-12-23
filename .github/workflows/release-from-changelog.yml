@@ -2,7 +2,7 @@ name: Quality Gate and Release
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, refactor/v3]
   push:
     branches: [main]
   workflow_dispatch:

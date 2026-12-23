@@ -15,6 +15,7 @@ import yaml
 from scripts.check import runtime_contracts
 from scripts import reuse_pr_gate
 from scripts.release import (
+    PLUGIN,
     GitHub,
     ReleaseInfo,
     build_archive,
@@ -227,6 +228,25 @@ def test_package_is_deterministic_and_excludes_untracked_cache(tmp_path, monkeyp
             for name in names
         )
     package_smoke(first, first.parent)
+
+
+@pytest.mark.parametrize("ref", [None, "HEAD"])
+def test_package_excludes_dashboard_fonts_and_keeps_assets(tmp_path, ref):
+    archive = build_archive(ROOT, tmp_path, ref=ref)
+    with zipfile.ZipFile(archive) as source:
+        names = {name.removeprefix(f"{PLUGIN}/") for name in source.namelist()}
+    assert not any(name.startswith("pages/dashboard/fonts/") for name in names)
+    assert {
+        "pages/dashboard/index.html",
+        "pages/dashboard/boot.js",
+        "pages/dashboard/style.css",
+        "rendering/assets/tweet_help.png",
+    } <= names
+
+
+def test_source_archive_excludes_dashboard_fonts():
+    attributes = (ROOT / ".gitattributes").read_text(encoding="utf-8")
+    assert "pages/dashboard/fonts/ export-ignore" in attributes.splitlines()
 
 
 def test_packaged_tree_uses_ref_not_dirty_working_bytes(tmp_path):
@@ -671,7 +691,7 @@ def test_release_workflow_is_fail_closed_and_pr_safe():
     workflow = yaml.safe_load(text)
     # PyYAML's YAML 1.1 loader treats the unquoted GitHub key `on` as True.
     events = workflow.get("on", workflow.get(True))
-    assert events["pull_request"]["branches"] == ["main"]
+    assert events["pull_request"]["branches"] == ["main", "refactor/v3"]
     assert events["push"]["branches"] == ["main"]
     assert "pull_request_target" not in events
     dispatch = events["workflow_dispatch"]
@@ -686,8 +706,9 @@ def test_release_workflow_is_fail_closed_and_pr_safe():
         "pull-requests": "read",
     }
     assert release["needs"] == "check"
-    assert "refs/heads/main" in release["if"]
-    assert "should_release" in release["if"]
+    assert release["if"] == (
+        "github.ref == 'refs/heads/main' && needs.check.outputs.should_release == 'true'"
+    )
     assert release["permissions"] == {"contents": "write"}
     gate = next(
         step for step in check["steps"] if "scripts/check.py" in step.get("run", "")
