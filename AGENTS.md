@@ -78,7 +78,7 @@ AstrBot 插件 `astrbot_plugin_nitter_tweets`：Nitter RSS / HTML 搜索获取�
 - 配置：`auto_parse_tweet_links_enabled`（**默认 false**）。
 - 入口：`@filter.regex` → `LinkPreviewMixin`；**无新命令**。
 - 忽略 Bot 自身消息；合法 status 链才 `stop_event`。
-- 解析：FxTwitter → VxTwitter → Syndication（`status_resolve`）；URL 白名单在 `status_link`。
+- 解析：FxTwitter → VxTwitter（`status_resolve`）；URL 白名单在 `status_link`。
 - 仲裁：`link_preview_arbiter_enabled`（**默认 true**），仅 OneBot 群聊：表情 289 占坑、124 胜出确认，`msg_time` 60s 时间片确定性轮转；表情 API 不可用退化为无仲裁，不阻塞解析。
 - 翻译跟全局 `translate_*`；原文显隐只跟全局 `show_original_when_translated`（无分组 hide）。
 - 媒体：`force_all_media` / send `force_media`（无视全局图视频开关与 `max_media_per_tweet`，仍受大小/时长/超时）。

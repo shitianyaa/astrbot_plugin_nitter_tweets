@@ -88,7 +88,7 @@
           "FxTwitter",
           "VxTwitter"
         ],
-        "hint": "仅影响聊天中的推文链接预览。FxTwitter 通常提供更多视频画质，VxTwitter 在部分推文中能获取更完整的引用。优先来源不可用时尝试另一来源，最后尝试 Syndication。"
+        "hint": "仅影响聊天中的推文链接预览。FxTwitter 通常提供更多视频画质，VxTwitter 在部分推文中能获取更完整的引用。优先来源不可用时自动回退到另一来源。"
       },
       "link_preview_arbiter_enabled": {
         "description": "防止多个机器人重复解析",

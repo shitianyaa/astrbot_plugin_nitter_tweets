@@ -139,11 +139,36 @@ def test_html_request_uses_builtin_headers():
     assert _request_header(captured[0], "User-Agent") == network.BUILTIN_USER_AGENT
 
 
-def test_status_json_request_uses_builtin_headers(monkeypatch):
+def test_safe_urlopen_respects_explicit_user_agent(monkeypatch):
     captured: list[Request] = []
 
-    def fake_open(request: Request, *, timeout: float, proxy_url=None):
-        captured.append(request)
+    class _Opener:
+        def open(self, outgoing: Request, timeout: float):
+            captured.append(outgoing)
+            return _Response(url=outgoing.full_url)
+
+    monkeypatch.setattr(network, "build_http_opener", lambda **_: _Opener())
+
+    network.safe_urlopen(
+        Request("https://api.vxtwitter.com/u/status/1"),
+        1.0,
+        user_agent=network.API_USER_AGENT,
+    )
+
+    assert _request_header(captured[0], "User-Agent") == network.API_USER_AGENT
+
+
+def test_status_json_request_uses_api_user_agent(monkeypatch):
+    captured: list[tuple[Request, str | None]] = []
+
+    def fake_open(
+        request: Request,
+        *,
+        timeout: float,
+        proxy_url=None,
+        user_agent: str | None = None,
+    ):
+        captured.append((request, user_agent))
         return _Response(json.dumps({"ok": True}).encode())
 
     monkeypatch.setattr(status_resolve, "safe_urlopen", fake_open)
@@ -151,7 +176,8 @@ def test_status_json_request_uses_builtin_headers(monkeypatch):
     assert status_resolve._fetch_json("https://example.com/status", timeout=1) == {
         "ok": True
     }
-    assert _request_header(captured[0], "User-Agent") == network.BUILTIN_USER_AGENT
+    assert _request_header(captured[0][0], "User-Agent") == network.API_USER_AGENT
+    assert captured[0][1] == network.API_USER_AGENT
 
 
 def test_xdown_search_uses_builtin_headers(monkeypatch):

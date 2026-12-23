@@ -181,7 +181,6 @@ def test_proxy_route_survives_no_proxy_redirect_and_connect_rejection(monkeypatc
         f"CONNECT {origin.removeprefix('http://')}",
         "CONNECT api.fxtwitter.com:443",
         "CONNECT api.vxtwitter.com:443",
-        "CONNECT cdn.syndication.twimg.com:443",
     ]
 
 

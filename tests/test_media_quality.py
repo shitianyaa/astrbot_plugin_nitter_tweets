@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -343,3 +345,69 @@ def test_fxtwitter_candidates_filters_oversized_duration():
         _service("high", 25 * MB)._filter_video_duration_candidates(TWEET, candidates)
         == []
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["media_candidates", "tweet_media_video"])
+async def test_normalize_media_candidates_runs_off_event_loop_thread(
+    tmp_path, monkeypatch, source
+):
+    monkeypatch.setattr("media_support.service._plugin_data_dir", lambda: tmp_path)
+    service = MediaService({"send_video_attachments": True})
+    monkeypatch.setattr(
+        service, "_download_media_path", AsyncMock(return_value=tmp_path / "video.mp4")
+    )
+
+    loop_thread = threading.get_ident()
+    probe_threads: list[int] = []
+    probe_started = threading.Event()
+    allow_probe_finish = threading.Event()
+    sibling_ran = False
+
+    def fake_probe(_url: str, *, need_duration: bool = True) -> dict:
+        probe_threads.append(threading.get_ident())
+        probe_started.set()
+        assert allow_probe_finish.wait(timeout=2.0), (
+            "event loop was blocked during probe"
+        )
+        return {"duration": 12.0 if need_duration else None, "size_bytes": 1024}
+
+    monkeypatch.setattr(service, "_probe_remote_media", fake_probe)
+
+    video_url = "https://video.twimg.com/ext_tw_video/1/pu/vid/720x1280/demo.mp4"
+    tweet = TweetItem(
+        text="video",
+        link="https://x.com/nasa/status/1",
+        published="",
+    )
+    if source == "media_candidates":
+        tweet.media_candidates = [
+            XdownMediaCandidate(
+                kind="video",
+                url=video_url,
+                resolution=720,
+                duration_seconds=None,
+            )
+        ]
+    else:
+        tweet.media = [TweetMedia(kind="video", url=video_url, duration_seconds=None)]
+
+    async def sibling_task() -> None:
+        nonlocal sibling_ran
+        while not probe_started.is_set():
+            await asyncio.sleep(0.01)
+        sibling_ran = True
+        allow_probe_finish.set()
+
+    unblock_task = asyncio.create_task(sibling_task())
+    try:
+        media, status = await service._resolve_and_download_with_status(tweet)
+    finally:
+        allow_probe_finish.set()
+        await unblock_task
+
+    assert status == "ready"
+    assert len(media) == 1
+    assert sibling_ran is True
+    assert probe_threads
+    assert all(tid != loop_thread for tid in probe_threads)

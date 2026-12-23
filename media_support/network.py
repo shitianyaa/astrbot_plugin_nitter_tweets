@@ -24,6 +24,7 @@ BUILTIN_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 )
+API_USER_AGENT = "astrbot_plugin_nitter_tweets"
 BUILTIN_ACCEPT_LANGUAGE = "en-US,en;q=0.9,zh-CN;q=0.8"
 
 
@@ -32,10 +33,11 @@ def build_request_headers(
     accept: str | None = None,
     referer: str | None = None,
     extra: dict[str, str] | None = None,
+    user_agent: str | None = None,
 ) -> dict[str, str]:
-    """Build a fresh header mapping with the plugin's fixed browser identity."""
+    """Build a fresh header mapping with the plugin's fixed identity."""
     headers = dict(extra or {})
-    headers["User-Agent"] = BUILTIN_USER_AGENT
+    headers["User-Agent"] = user_agent or BUILTIN_USER_AGENT
     headers["Accept-Language"] = BUILTIN_ACCEPT_LANGUAGE
     if accept:
         headers["Accept"] = accept
@@ -155,12 +157,16 @@ def build_http_opener(*handlers: BaseHandler, proxy_url: str | None = None):
 
 
 def safe_urlopen(
-    request: Request | str, timeout: float, *, proxy_url: str | None = None
+    request: Request | str,
+    timeout: float,
+    *,
+    proxy_url: str | None = None,
+    user_agent: str | None = None,
 ):
     """Open a syntactically valid HTTP(S) URL with redirect validation."""
     if not isinstance(request, Request):
         request = Request(str(getattr(request, "full_url", request)))
-    for key, value in build_request_headers().items():
+    for key, value in build_request_headers(user_agent=user_agent).items():
         request.add_header(key, value)
 
     target = validate_http_url(request.full_url)
