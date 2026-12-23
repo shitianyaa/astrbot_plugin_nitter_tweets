@@ -23,7 +23,7 @@ AstrBot WebUI 的 `tweet_groups` 添加时先选 **博主分组**（`blogger`）
 | 配置键 | 用途 | 说明 |
 | --- | --- | --- |
 | `fetch_backend`（`basic`） | 推文抓取后端策略 | 可选 `mix`（默认）、`nitter`、`fx`。控制博主与标签推文优先从 FxTwitter 还是自建 Nitter 拉取。 |
-| `link_preview_preferred_source`（`basic`） | 自动解析优先来源 | 可选 `FxTwitter`（默认）或 `VxTwitter`。仅聊天链接预览按此顺序尝试两者，最后尝试 Syndication。媒体补全仍先用 FxTwitter。 |
+| `link_preview_preferred_source`（`basic`） | 自动解析优先来源 | 可选 `FxTwitter`（默认）或 `VxTwitter`。仅聊天链接预览按此顺序尝试两者。媒体补全仍先用 FxTwitter。 |
 | `filter_manual_and_preview_sensitive_enabled`（`basic`） | 链接预览和手动查询过滤敏感推文 | 默认开启。发送前跳过 `possibly_sensitive: true` 的结果。适用于链接预览、手动博主查询和搜索，包括搜图。链接预览还会独立隐藏有敏感标记的引用。 |
 | `instances`（`basic`） | RSS、HTML 搜索、List RSS | 仅填写自建 Nitter，可配多个；无默认公共实例 |
 

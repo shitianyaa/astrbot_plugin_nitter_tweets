@@ -145,7 +145,7 @@ AstrBot 设置界面分为「抓取与查询」「订阅与发送」「媒体与
 | `default_limit` | 手动 `/推文` 和 `/镜像测试` 未填写数量时的默认获取条数；填写数量时不额外截断。 |
 | `cooldown_seconds` | 同一会话同一用户的命令冷却时间。 |
 | `filter_reposts_enabled` | 手动 `/推文`、`/推图` 的转推过滤开关，默认开启。带评论的引用推文仍会保留。订阅推送由各分组独立设置。 |
-| `filter_manual_and_preview_sensitive_enabled` | 链接预览和手动查询共用的敏感过滤开关，默认开启。覆盖自动解析链接、`/推文`、`/推图`、`/推文搜索`、`/推文搜图`。只有 `possibly_sensitive: true` 会被过滤，命中条数写入任务日志。仅 Nitter 时手动查询的新结果缺少标记；链接预览使用独立来源，可识别 FxTwitter、VxTwitter 和 Syndication 返回的标记。 |
+| `filter_manual_and_preview_sensitive_enabled` | 链接预览和手动查询共用的敏感过滤开关，默认开启。覆盖自动解析链接、`/推文`、`/推图`、`/推文搜索`、`/推文搜图`。只有 `possibly_sensitive: true` 会被过滤，命中条数写入任务日志。仅 Nitter 时手动查询的新结果缺少标记；链接预览使用独立来源，可识别 FxTwitter 和 VxTwitter 返回的标记。 |
 | `auto_parse_tweet_links_enabled` | 是否被动解析聊天中的公开 X/Twitter status 链接，默认关闭。开启后无需命令；忽略 Bot 自身消息；翻译与「有译文时显示原文」跟随全局；不写 seen/push history；不受订阅、冷却和全局图/视频开关限制。同会话同帖约 60 秒防抖，单条消息最多 3 个不同链接。勿与同类链接解析插件同时开启以免重复回复。 |
 | `link_preview_group_mode` | 群聊解析范围。默认「不限制」忽略名单。「黑名单」排除名单内的群，「白名单」仅允许名单内的群。两种模式共用一份名单，切换时保留内容。 |
 | `link_preview_groups` | 每行书写一个群号或由 `/sid` 获得的完整群聊 UMO。群号跨平台匹配，完整 UMO 精确匹配。空名单配合黑名单允许全部群，配合白名单拒绝全部群。被排除的群静默跳过，不拦截消息、不参与仲裁。私聊仍跟随自动解析开关，与订阅作者黑名单相互独立。 |
@@ -162,7 +162,7 @@ AstrBot 设置界面分为「抓取与查询」「订阅与发送」「媒体与
 | --- | --- |
 | `off` 关闭（默认） | 沿用原有网络设置，包括系统或环境代理 |
 | `all` 全部抓取请求 | 推文解析 API、Nitter、xdown、媒体大小与时长探测、媒体下载 |
-| `api` 仅推文解析 API | FxTwitter、VxTwitter、Syndication，包括为补全媒体而发起的推文查询 |
+| `api` 仅推文解析 API | FxTwitter、VxTwitter，包括为补全媒体而发起的推文查询 |
 | `nitter` 仅 Nitter | 博主和 List RSS、HTML 时间线、搜索及实例诊断；媒体下载按媒体请求处理，包括 Nitter 的 `/pic/` |
 
 匹配范围的请求在重定向和重试时继续使用此代理，`NO_PROXY` 不会绕过它。代理失败或地址无效时，相应请求失败；既有的来源切换仍按各来源的配置路由。比如 `api` 下 FxTwitter 失败后，`mix` 模式仍可查询 Nitter。未匹配的请求沿用原有路由。
@@ -314,7 +314,7 @@ Dashboard 分组的「最近检查」分别显示恢复扫描观察到的推文�
 
 - 配置 `auto_parse_tweet_links_enabled=true` 后，插件会自动解析消息中的 `x.com`、`twitter.com` 和 FxEmbed 分享链接（`fxtwitter.com`、`fixupx.com`、`twittpr.com`）。同一条推文的不同域名链接按推文 ID 去重。
 - 忽略 Bot 自己发送的消息；开关关闭或未识别到合法链接时不 `stop_event`。
-- 「自动解析优先来源」默认按 FxTwitter → VxTwitter → Syndication 解析。选择 VxTwitter 后，按 VxTwitter → FxTwitter → Syndication 解析。每次只请求一个来源，得到可用内容就停止。即使缺少引用信息也不会再请求其他来源补齐。任务摘要显示生效来源和实际回退顺序。
+- 「自动解析优先来源」默认按 FxTwitter → VxTwitter 解析。选择 VxTwitter 后，按 VxTwitter → FxTwitter 解析。每次只请求一个来源，得到可用内容就停止。即使缺少引用信息也不会再请求其他来源补齐。任务摘要显示生效来源和实际回退顺序。
 - FxTwitter 通常提供更多视频画质。VxTwitter 可以识别部分 FxTwitter 未返回的引用，但视频可能只有一种画质，部分长文也可能不完整。只有引用链接时，预览不会额外抓取被引用的推文。订阅、手动查询和媒体补全的来源顺序不受此设置影响。媒体直链优先，缺失时 xdown 兜底。
 - 开启「链接预览和手动查询过滤敏感推文」后，外层推文或转推原帖明确标记为敏感时跳过预览。只有引用带敏感标记时，隐藏这段引用并保留外层内容。如果隐藏后没有正文或媒体，则不发送。标记缺失时不推断敏感性。
 - 强制准备图片/视频（无视全局图视频开关与 `max_media_per_tweet`），仍受大小、时长、超时限制。

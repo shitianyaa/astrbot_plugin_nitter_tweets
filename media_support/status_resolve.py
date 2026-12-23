@@ -1,10 +1,11 @@
-"""Resolve a single public status into TweetItem via Fx/Vx/Syndication."""
+"""Resolve a single public status into TweetItem via FxTwitter and VxTwitter."""
 
 from __future__ import annotations
 
 import json
 import re
 from typing import Any
+from urllib.error import HTTPError
 from urllib.request import Request
 
 try:
@@ -16,7 +17,12 @@ try:
         normalize_username,
     )
     from .html_backend.parser import prefer_pbs_quality
-    from .network import HttpProxyConfigError, build_request_headers, safe_urlopen
+    from .network import (
+        API_USER_AGENT,
+        HttpProxyConfigError,
+        build_request_headers,
+        safe_urlopen,
+    )
     from .status_link import StatusLink, parse_status_link
     from .video_probe import (
         coerce_duration_seconds,
@@ -27,6 +33,7 @@ try:
 except ImportError:
     from media_support.html_backend.parser import prefer_pbs_quality
     from media_support.network import (
+        API_USER_AGENT,
         HttpProxyConfigError,
         build_request_headers,
         safe_urlopen,
@@ -462,127 +469,23 @@ def _candidates_from_vxtwitter(payload: dict[str, Any]) -> list[XdownMediaCandid
     return result
 
 
-def _media_from_syndication(payload: dict[str, Any]) -> list[TweetMedia]:
-    result: list[TweetMedia] = []
-    photos = payload.get("photos") or []
-    if isinstance(photos, list):
-        for item in photos:
-            if isinstance(item, dict):
-                _append_media(
-                    result,
-                    kind="image",
-                    url=str(item.get("url") or item.get("src") or ""),
-                )
-            else:
-                _append_media(result, kind="image", url=str(item))
-    video = payload.get("video")
-    if isinstance(video, dict):
-        duration = duration_from_mapping(video)
-        variants = video.get("variants") or []
-        best = ""
-        best_bitrate = -1
-        if isinstance(variants, list):
-            for variant in variants:
-                if not isinstance(variant, dict):
-                    continue
-                vurl = str(variant.get("src") or variant.get("url") or "").strip()
-                if not vurl:
-                    continue
-                try:
-                    bitrate = int(variant.get("bitrate") or 0)
-                except (TypeError, ValueError):
-                    bitrate = 0
-                if bitrate >= best_bitrate:
-                    best_bitrate = bitrate
-                    best = vurl
-        if best:
-            kind = "dynamic" if "tweet_video_thumb" in str(video) else "video"
-            vtype = str(video.get("video_type") or video.get("type") or "").lower()
-            if "gif" in vtype:
-                kind = "dynamic"
-            _append_media(result, kind=kind, url=best, duration_seconds=duration)
-    return result
-
-
-def _candidates_from_syndication(
-    payload: dict[str, Any],
-) -> list[XdownMediaCandidate]:
-    result: list[XdownMediaCandidate] = []
-    photos = payload.get("photos") or []
-    if isinstance(photos, list):
-        for item in photos:
-            if isinstance(item, dict):
-                url = str(item.get("url") or item.get("src") or "").strip()
-            else:
-                url = str(item).strip()
-            if url:
-                result.append(XdownMediaCandidate(kind="image", url=url))
-    video = payload.get("video")
-    if isinstance(video, dict):
-        duration = duration_from_mapping(video)
-        kind = "dynamic" if "tweet_video_thumb" in str(video) else "video"
-        vtype = str(video.get("video_type") or video.get("type") or "").lower()
-        if "gif" in vtype:
-            kind = "dynamic"
-        variants = video.get("variants") or []
-        variant_candidates: list[XdownMediaCandidate] = []
-        if isinstance(variants, list):
-            for variant in variants:
-                if not isinstance(variant, dict):
-                    continue
-                vurl = str(variant.get("src") or variant.get("url") or "").strip()
-                if not vurl:
-                    continue
-                content_type = str(variant.get("content_type") or "").lower()
-                if (
-                    "mpegurl" in content_type
-                    or vurl.endswith(".m3u8")
-                    or ".m3u8?" in vurl
-                ):
-                    continue
-                try:
-                    bitrate = int(variant.get("bitrate") or 0)
-                except (TypeError, ValueError):
-                    bitrate = 0
-                res = extract_video_resolution("", vurl)
-                label = f"下载 MP4 ({res}p)" if res else "下载 MP4"
-                variant_candidates.append(
-                    XdownMediaCandidate(
-                        kind=kind,
-                        url=vurl,
-                        label=label,
-                        resolution=res,
-                        duration_seconds=duration,
-                        bitrate=bitrate,
-                    )
-                )
-        if variant_candidates:
-            result.extend(variant_candidates)
-        else:
-            url = str(video.get("url") or video.get("src") or "").strip()
-            if url:
-                res = extract_video_resolution("", url)
-                result.append(
-                    XdownMediaCandidate(
-                        kind=kind,
-                        url=url,
-                        label=f"下载 MP4 ({res}p)" if res else "下载 MP4",
-                        resolution=res,
-                        duration_seconds=duration,
-                    )
-                )
-    return result
-
-
 def _fetch_json(
     url: str, *, timeout: float, proxy_url: str | None = None
 ) -> dict[str, Any]:
     request = Request(
         url,
-        headers=build_request_headers(accept="application/json,text/plain,*/*"),
+        headers=build_request_headers(
+            accept="application/json,text/plain,*/*",
+            user_agent=API_USER_AGENT,
+        ),
         method="GET",
     )
-    with safe_urlopen(request, timeout=timeout, proxy_url=proxy_url) as response:
+    with safe_urlopen(
+        request,
+        timeout=timeout,
+        proxy_url=proxy_url,
+        user_agent=API_USER_AGENT,
+    ) as response:
         status = int(getattr(response, "status", 0) or 0)
         if status and status >= 400:
             raise StatusResolveError(f"http {status}")
@@ -713,37 +616,8 @@ def _tweet_from_vx(link: StatusLink, data: dict[str, Any]) -> TweetItem | None:
     )
 
 
-def _tweet_from_syndication(link: StatusLink, data: dict[str, Any]) -> TweetItem | None:
-    media = _media_from_syndication(data)
-    candidates = _candidates_from_syndication(data)
-    text = _preview_text(data, bool(media))
-    username = _fx_username(data.get("user")) or link.username
-    published = format_tweet_published(str(data.get("created_at") or "").strip())
-    quoted = data.get("quoted_tweet") or data.get("quoted_status")
-    quote = None
-    if isinstance(quoted, dict):
-        quote = _quote_from_payload(
-            quoted,
-            _fx_username(quoted.get("user")),
-            _preview_text(quoted, bool(quoted.get("photos") or quoted.get("video"))),
-        )
-    if not text and not media and not candidates and not quote:
-        return None
-    return TweetItem(
-        text=text,
-        link=f"https://x.com/{username}/status/{link.status_id}"
-        if username
-        else link.canonical_url,
-        published=published,
-        media=media,
-        media_candidates=candidates,
-        quote=quote,
-        possibly_sensitive=_sensitivity(data),
-    )
-
-
 def _apply_image_quality(tweet: TweetItem, quality: str) -> None:
-    """Align Fx/Vx/Syndication image URLs with the configured quality tier.
+    """Align FxTwitter/VxTwitter image URLs with the configured quality tier.
 
     These backends hand back pbs.twimg.com links at whatever tier they chose
     (usually ``name=orig``), so without this the media_quality setting had no
@@ -784,11 +658,6 @@ def resolve_status_tweet(
             f"https://api.vxtwitter.com/{user}/status/{sid}",
             _tweet_from_vx,
         ),
-        (
-            "Syndication",
-            f"https://cdn.syndication.twimg.com/tweet-result?id={sid}&token=x",
-            _tweet_from_syndication,
-        ),
     ]
     if str(preferred_source).strip().casefold() == "vxtwitter":
         sources[0], sources[1] = sources[1], sources[0]
@@ -806,6 +675,8 @@ def resolve_status_tweet(
             return tweet
         except HttpProxyConfigError as exc:
             raise StatusResolveError(str(exc.reason)) from exc
+        except HTTPError as exc:
+            errors.append(f"{name.lower()}: HTTPError({exc.code})")
         except Exception as exc:
             errors.append(f"{name.lower()}: {type(exc).__name__}")
     raise StatusResolveError("; ".join(errors) or "resolve failed")

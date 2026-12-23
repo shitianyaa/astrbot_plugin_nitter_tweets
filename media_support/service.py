@@ -248,7 +248,9 @@ class MediaService(MediaCacheMixin):
 
         if tweet_cands:
             candidates_found = True
-            media_urls = self._normalize_media_candidates(tweet, tweet_cands)
+            media_urls = await asyncio.to_thread(
+                self._normalize_media_candidates, tweet, tweet_cands
+            )
         elif tweet_media:
             video_items = [m for m in tweet_media if getattr(m, "is_video", False)]
             if video_items:
@@ -264,7 +266,9 @@ class MediaService(MediaCacheMixin):
                     if getattr(m, "url", None)
                 ]
                 candidates_found = bool(candidates)
-                media_urls = self._normalize_media_candidates(tweet, candidates)
+                media_urls = await asyncio.to_thread(
+                    self._normalize_media_candidates, tweet, candidates
+                )
             else:
                 candidates_found = True
                 media_urls = [

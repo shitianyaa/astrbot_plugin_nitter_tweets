@@ -250,24 +250,26 @@ def test_fx_payload_maps_photo_tweet():
     assert "📎 图片 1 张" in rendered
 
 
-@pytest.mark.parametrize("syndication_succeeds", [True, False])
+@pytest.mark.parametrize("vx_succeeds", [True, False])
 def test_resolve_falls_back_across_sources_without_attempt_logs(
-    monkeypatch, caplog, syndication_succeeds
+    monkeypatch, caplog, vx_succeeds
 ):
+    from urllib.error import HTTPError
+
     link = StatusLink("u", "9", "https://x.com/u/status/9")
     calls: list[str] = []
 
     def fake_fetch(url: str, *, timeout: float, proxy_url=None):
         calls.append(url)
         if "fxtwitter" in url:
-            raise TimeoutError("fx down")
-        if "vxtwitter" in url or not syndication_succeeds:
-            return {}
+            raise HTTPError(url, 404, "Not Found", {}, None)
+        if not vx_succeeds:
+            raise TimeoutError("vx down")
         return {
-            "text": "hello from syn",
-            "user": {"screen_name": "u"},
-            "created_at": "t",
-            "photos": [{"url": "https://pbs.twimg.com/media/x.jpg"}],
+            "text": "hello from vx",
+            "user_screen_name": "u",
+            "date": "t",
+            "mediaURLs": ["https://pbs.twimg.com/media/x.jpg"],
         }
 
     monkeypatch.setattr("media_support.status_resolve._fetch_json", fake_fetch)
@@ -276,18 +278,18 @@ def test_resolve_falls_back_across_sources_without_attempt_logs(
     host_logger.addHandler(caplog.handler)
     try:
         with caplog.at_level(logging.DEBUG, logger="astrbot"):
-            if syndication_succeeds:
-                assert resolve_status_tweet(link, timeout=1).text == "hello from syn"
+            if vx_succeeds:
+                assert resolve_status_tweet(link, timeout=1).text == "hello from vx"
             else:
                 with pytest.raises(StatusResolveError) as error:
                     resolve_status_tweet(link, timeout=1)
                 assert str(error.value) == (
-                    "fxtwitter: TimeoutError; vxtwitter: empty; syndication: empty"
+                    "fxtwitter: HTTPError(404); vxtwitter: TimeoutError"
                 )
     finally:
         host_logger.removeHandler(caplog.handler)
-    assert len(calls) == 3
-    assert "syndication" in calls[-1]
+    assert len(calls) == 2
+    assert "vxtwitter" in calls[-1]
     assert not caplog.records
 
 
@@ -527,7 +529,7 @@ def _mock_preview_sources(monkeypatch, responses):
         (False, True, True),
     ],
 )
-async def test_handler_applies_global_sensitive_filter_after_syndication_fallback(
+async def test_handler_applies_global_sensitive_filter_after_vx_fallback(
     monkeypatch, setting, marker, sent
 ):
     plugin = _FakePlugin()
@@ -535,19 +537,19 @@ async def test_handler_applies_global_sensitive_filter_after_syndication_fallbac
     if setting is not None:
         plugin.config["basic"]["filter_manual_and_preview_sensitive_enabled"] = setting
     url = "https://x.com/u/status/77"
-    payload = {"text": "test", "user": {"screen_name": "u"}}
+    payload = {"text": "test", "user_screen_name": "u"}
     if marker is not None:
         payload["possibly_sensitive"] = marker
     fetch, log = _mock_preview_sources(
-        monkeypatch, [TimeoutError("FxTwitter"), TimeoutError("VxTwitter"), payload]
+        monkeypatch, [TimeoutError("FxTwitter"), payload]
     )
 
     event = _make_event(text=url)
 
     await plugin._cmd_link_preview_impl(event)
 
-    assert fetch.call_count == 3
-    assert "syndication.twimg.com/tweet-result" in fetch.call_args.args[0]
+    assert fetch.call_count == 2
+    assert "api.vxtwitter.com" in fetch.call_args.args[0]
     assert plugin.sender.send.await_count == int(sent)
     assert plugin.translator.attach_translations.await_count == int(sent)
     assert plugin.media.attach_media_with_results.await_count == int(sent)
@@ -678,24 +680,28 @@ async def test_preview_debounces_only_after_success(monkeypatch, failure):
 async def test_preview_source_order_and_summary(monkeypatch, source, first, second):
     plugin = _FakePlugin()
     plugin.config["basic"] = {"link_preview_preferred_source": source}
+    fallback_payload = (
+        {"tweet": {"text": "fallback", "author": {"screen_name": "u"}}}
+        if second == "FxTwitter"
+        else {"text": "fallback", "user_screen_name": "u"}
+    )
     fetch, log = _mock_preview_sources(
         monkeypatch,
-        [TimeoutError(), {}, {"text": "fallback", "user": {"screen_name": "u"}}],
+        [TimeoutError(), fallback_payload],
     )
 
     await plugin._cmd_link_preview_impl(_make_event(text="https://x.com/u/status/9"))
     assert [call.args[0].split("/")[2] for call in fetch.call_args_list] == [
         f"api.{first.lower()}.com",
         f"api.{second.lower()}.com",
-        "cdn.syndication.twimg.com",
     ]
-    assert log.call_args.kwargs["instance"] == "Syndication"
-    assert log.call_args.kwargs["failover_trace"] == f"{first} → {second} → Syndication"
+    assert log.call_args.kwargs["instance"] == second
+    assert log.call_args.kwargs["failover_trace"] == f"{first} → {second}"
     plugin.sender.send.assert_awaited_once()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("source", ["FxTwitter", "VxTwitter", "Syndication"])
+@pytest.mark.parametrize("source", ["FxTwitter", "VxTwitter"])
 @pytest.mark.parametrize("enabled", [True, False])
 async def test_quote_sensitivity_independent_of_outer_post(
     monkeypatch, source, enabled
@@ -715,24 +721,13 @@ async def test_quote_sensitivity_independent_of_outer_post(
                 }
             }
         ]
-    elif source == "VxTwitter":
+    else:
         responses = [
             {
                 "text": "comment",
                 "qrt": dict(quoted, user_screen_name="quoted", tweetID="8"),
                 "qrtURL": "https://twitter.com/i/status/8",
             }
-        ]
-    else:
-        responses = [
-            {},
-            {},
-            {
-                "text": "comment",
-                "quoted_tweet": dict(
-                    quoted, user={"screen_name": "quoted"}, id_str="8"
-                ),
-            },
         ]
     fetch, _ = _mock_preview_sources(monkeypatch, responses)
     await plugin._cmd_link_preview_impl(_make_event(text="https://x.com/u/status/9"))
@@ -844,7 +839,7 @@ def test_vx_quote_url_only_is_validated(url, expected):
 
 
 def test_media_short_links_preserve_real_external_links():
-    from media_support.status_resolve import _tweet_from_vx, _tweet_from_syndication
+    from media_support.status_resolve import _tweet_from_vx
 
     link = parse_status_link("https://x.com/u/status/1")
     short = "https://t.co/abc"
@@ -855,20 +850,6 @@ def test_media_short_links_preserve_real_external_links():
         _tweet_from_vx(link, {"text": "go " + short, "mediaURLs": [photo]}).text
         == "go " + short
     )
-    assert (
-        _tweet_from_syndication(
-            link,
-            {"text": short, "photos": [photo], "entities": {"urls": [{"url": short}]}},
-        ).text
-        == short
-    )
-    quoted = {
-        "text": "title " + short,
-        "photos": [photo],
-        "entities": {"media": [{"url": short}]},
-    }
-    tweet = _tweet_from_syndication(link, {"quoted_tweet": quoted})
-    assert tweet.quote.text == "title" and not tweet.media
 
 
 @pytest.mark.parametrize(
