@@ -1,7 +1,7 @@
 """SQLite 建表、版本迁移与历史数据回填。
 
 `SQLiteStorage` 的 mixin：只通过 `self` 协作，不 import 宿主类。
-加锁仍由 `sqlite.py` 末尾统一的 `_locked_sqlite_method` 包装列表施加。
+初始化与运行时写入共用宿主的事务管理。
 """
 
 from __future__ import annotations
@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
+from contextlib import closing
 
 from astrbot.api import logger
 
@@ -38,11 +39,8 @@ class SQLiteSchemaMixin:
 
     def _init_schema(self) -> None:
         """初始化数据库表结构."""
-        with self._conn_lock:
-            assert self.conn is not None
-
-            cursor = self.conn.cursor()
-
+        # Start before any DDL so a failed v9 table swap restores the v8 layout.
+        with self._transaction() as conn, closing(conn.cursor()) as cursor:
             # 检查数据库完整性
             result = cursor.execute("PRAGMA integrity_check").fetchone()
             if result[0] != "ok":
@@ -150,9 +148,7 @@ class SQLiteSchemaMixin:
 
             self._create_push_history_table(cursor)
 
-            self.conn.commit()
-            cursor.close()
-            logger.info(f"[NitterTweets] SQLite 存储已初始化: {self.db_path}")
+        logger.info(f"[NitterTweets] SQLite 存储已初始化: {self.db_path}")
 
     def _migrate_schema(self, cursor: sqlite3.Cursor, stored_version: int) -> None:
         if stored_version < 2:
@@ -514,14 +510,14 @@ class SQLiteSchemaMixin:
                 key_column=keys,
             )
         if self._table_exists(cursor, "meta"):
-            cursor.execute(
-                "INSERT OR IGNORE INTO meta (key, value, updated_at) "
-                "SELECT ?, value, updated_at FROM meta WHERE key = ?",
-                (f"push_pause:{default_id}", f"push_pause:{legacy_id}"),
-            )
-            cursor.execute(
-                "DELETE FROM meta WHERE key = ?", (f"push_pause:{legacy_id}",)
-            )
+            for prefix in ("push_pause", "group_baseline_reset"):
+                legacy_key = f"{prefix}:{legacy_id}"
+                cursor.execute(
+                    "INSERT OR IGNORE INTO meta (key, value, updated_at) "
+                    "SELECT ?, value, updated_at FROM meta WHERE key = ?",
+                    (f"{prefix}:{default_id}", legacy_key),
+                )
+                cursor.execute("DELETE FROM meta WHERE key = ?", (legacy_key,))
         if self._table_exists(cursor, "push_history"):
             cursor.execute(
                 "UPDATE push_history SET group_id = ? WHERE group_id = ?",

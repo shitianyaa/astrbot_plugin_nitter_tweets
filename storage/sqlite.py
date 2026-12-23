@@ -8,9 +8,11 @@ import json
 import sqlite3
 import threading
 import time
+from collections.abc import Coroutine, Iterator
+from contextlib import closing, contextmanager
 from functools import wraps
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from astrbot.api import logger
 
@@ -21,6 +23,7 @@ try:
         LEGACY_GLOBAL_GROUP_ID,
         normalize_stable_group_id,
     )
+    from ..shared.observability import safe_log
     from .records import PushHistoryGroupSummary, PushHistoryRecord, history_author
     from .seen import SEEN_LIMIT_PER_USER
     from .sqlite_schedule import SQLiteScheduleMixin
@@ -39,6 +42,7 @@ except ImportError:
         LEGACY_GLOBAL_GROUP_ID,
         normalize_stable_group_id,
     )
+    from shared.observability import safe_log
     from storage.records import (
         PushHistoryGroupSummary,
         PushHistoryRecord,
@@ -56,24 +60,29 @@ except ImportError:
     from storage.sqlite_serde import SQLiteSerdeMixin
 
 ORPHAN_SEEN_RETENTION_DAYS = 30
+_T = TypeVar("_T")
 
 
-def _locked_sqlite_method(method):
+async def wait_for_sqlite(operation: Coroutine[Any, Any, _T]) -> _T:
+    """Keep the worker alive until its transaction settles, even on repeated cancellation."""
+    work = asyncio.create_task(operation)
+    cancelled = None
+    while not work.done():
+        try:
+            # Cancelling wait() never cancels the task it is watching.
+            await asyncio.wait({work})
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+    if cancelled is not None:
+        raise cancelled from work.exception()
+    return work.result()
+
+
+def _locked_sqlite_method(method, *, write: bool):
     @wraps(method)
     def wrapper(self, *args, **kwargs):
-        with self._conn_lock:
-            try:
-                result = method(self, *args, **kwargs)
-                if self.conn is not None:
-                    self.conn.commit()
-                return result
-            except Exception:
-                if self.conn is not None:
-                    try:
-                        self.conn.rollback()
-                    except sqlite3.Error:
-                        pass
-                raise
+        with self._transaction() if write else self._conn_lock:
+            return method(self, *args, **kwargs)
 
     return wrapper
 
@@ -86,6 +95,21 @@ class SQLiteStorage(SQLiteSchemaMixin, SQLiteSerdeMixin, SQLiteScheduleMixin):
         self.conn: sqlite3.Connection | None = None
         self._lock = asyncio.Lock()
         self._conn_lock = threading.RLock()
+
+    @contextmanager
+    def _transaction(self) -> Iterator[sqlite3.Connection]:
+        """Only the owner of BEGIN may commit or roll back the connection."""
+        with self._conn_lock:
+            conn = self.conn
+            assert conn is not None
+            if conn.in_transaction:
+                yield conn
+                return
+
+            # sqlite3 does not implicitly begin a transaction for SELECT or DDL.
+            with conn:
+                conn.execute("BEGIN")
+                yield conn
 
     async def connect(self) -> None:
         """打开数据库连接并初始化表结构."""
@@ -104,7 +128,7 @@ class SQLiteStorage(SQLiteSchemaMixin, SQLiteSerdeMixin, SQLiteScheduleMixin):
             )
             self.conn = connection
             try:
-                await asyncio.to_thread(self._init_schema)
+                await wait_for_sqlite(asyncio.to_thread(self._init_schema))
             except BaseException:
                 # Schema checks/migrations can fail before the first usable
                 # connection is established.  Drop the failed handle so a
@@ -112,10 +136,6 @@ class SQLiteStorage(SQLiteSchemaMixin, SQLiteSerdeMixin, SQLiteScheduleMixin):
                 # treating the half-initialized one as healthy.
                 with self._conn_lock:
                     if self.conn is connection:
-                        try:
-                            connection.rollback()
-                        except sqlite3.Error:
-                            pass
                         try:
                             connection.close()
                         finally:
@@ -599,6 +619,12 @@ class SQLiteStorage(SQLiteSchemaMixin, SQLiteSerdeMixin, SQLiteScheduleMixin):
         """添加已见推文 ID（批量）."""
         self._add_seen_ids_unlocked(group_id, username, status_ids, handled=handled)
 
+    def put_group_seen_map(self, group_id: str, seen_map: dict[str, list[str]]) -> None:
+        """Persist every account in one transaction, preserving per-account limits."""
+        for username, status_ids in seen_map.items():
+            if status_ids:
+                self._add_seen_ids_unlocked(group_id, username, status_ids)
+
     def set_scan_watermark(
         self,
         group_id: str,
@@ -1041,10 +1067,8 @@ class SQLiteStorage(SQLiteSchemaMixin, SQLiteSerdeMixin, SQLiteScheduleMixin):
 
         logger.info("[NitterTweets] 开始迁移 KV seen 数据...")
 
+        cursor = self.conn.cursor()
         try:
-            cursor = self.conn.cursor()
-            cursor.execute("BEGIN")
-
             total_users = 0
             total_ids = 0
             now = int(time.time())
@@ -1089,19 +1113,16 @@ class SQLiteStorage(SQLiteSchemaMixin, SQLiteSerdeMixin, SQLiteScheduleMixin):
                 ("kv_seen_migrated_at", str(now), now),
             )
 
-            cursor.execute("COMMIT")
-            cursor.close()
-
             logger.info(
                 f"[NitterTweets] KV seen 数据迁移完成: "
                 f"{total_users} users, {total_ids} status IDs"
             )
 
         except Exception as exc:
-            if self.conn:
-                self.conn.execute("ROLLBACK")
-            logger.error(f"[NitterTweets] KV seen 数据迁移失败: {exc}")
+            safe_log("error", "KV seen 数据迁移失败", error=exc)
             raise
+        finally:
+            cursor.close()
 
     def sync_config_groups(self, schedule_groups: list) -> None:
         """从配置同步分组到数据库."""
@@ -1115,7 +1136,8 @@ class SQLiteStorage(SQLiteSchemaMixin, SQLiteSerdeMixin, SQLiteScheduleMixin):
             DEFAULT_GROUP_ID in configured_group_ids
             and LEGACY_GLOBAL_GROUP_ID not in configured_group_ids
         ):
-            self._migrate_global_group_to_default(self.conn.cursor())
+            with closing(self.conn.cursor()) as cursor:
+                self._migrate_global_group_to_default(cursor)
 
         fingerprint_data = []
         for group in schedule_groups:
@@ -1208,34 +1230,42 @@ class SQLiteStorage(SQLiteSchemaMixin, SQLiteSerdeMixin, SQLiteScheduleMixin):
         logger.info(f"[NitterTweets] 已同步 {len(schedule_groups)} 个分组到数据库")
 
 
-for _method_name in (
-    "set_meta",
+_READ_METHODS = (
     "get_meta",
-    "upsert_group",
-    "apply_baseline_reset",
-    "set_group_users",
     "get_group_users",
-    "set_group_targets",
     "get_group_targets",
     "get_all_groups",
     "get_seen_ids",
-    "add_seen_ids",
+    "count_seen_tweets_by_group",
     "get_group_seen_map",
     "get_group_handled_seen_map",
     "get_group_scan_watermarks",
     "get_pending_baselines",
     "get_push_pauses",
-    "set_push_pause",
-    "reset_push_baselines",
     "get_schedule_sources",
-    "record_source_success",
-    "expire_source_baseline",
     "get_schedule_tweet_states",
     "get_source_recovery_ids",
-    "mark_schedule_tweets",
     "get_prepare_retries",
-    "record_prepare_retry",
     "get_schedule_deliveries",
+    "get_push_history",
+    "count_push_history",
+    "get_push_history_group_summaries",
+    "get_push_history_record",
+)
+_WRITE_METHODS = (
+    "set_meta",
+    "upsert_group",
+    "apply_baseline_reset",
+    "set_group_users",
+    "set_group_targets",
+    "add_seen_ids",
+    "put_group_seen_map",
+    "set_push_pause",
+    "reset_push_baselines",
+    "record_source_success",
+    "expire_source_baseline",
+    "mark_schedule_tweets",
+    "record_prepare_retry",
     "begin_schedule_delivery",
     "recover_schedule_deliveries",
     "settle_schedule_delivery",
@@ -1244,17 +1274,17 @@ for _method_name in (
     "clear_seen_tweets",
     "delete_group_runtime_data",
     "record_push_history",
-    "get_push_history",
-    "count_push_history",
-    "get_push_history_group_summaries",
-    "get_push_history_record",
     "cleanup_orphan_seen_tweets",
     "_migrate_global_group_to_default",
     "migrate_kv_seen_data",
     "sync_config_groups",
-):
+)
+
+for _method_name in (*_READ_METHODS, *_WRITE_METHODS):
     setattr(
         SQLiteStorage,
         _method_name,
-        _locked_sqlite_method(getattr(SQLiteStorage, _method_name)),
+        _locked_sqlite_method(
+            getattr(SQLiteStorage, _method_name), write=_method_name in _WRITE_METHODS
+        ),
     )
