@@ -242,7 +242,7 @@ python scripts/test_video_download.py https://x.com/user/status/123 --media-qual
 将示例链接换成允许测试的公开推文。先检查解析候选，再按需下载。
 如要复现插件上限，请显式传入相同的 `--max-size-mb` 和 `--timeout`，脚本的默认值可能不同。
 
-### 静态帮助图与字体
+### 静态帮助图
 
 `/推文帮助` 直接读取 `rendering/assets/tweet_help.png`。
 文案和命令分组在 `scripts/render_tweet_help.py` 的 `POSTER`、`GROUPS` 中维护。
@@ -253,10 +253,7 @@ python scripts/render_tweet_help.py --output-dir Temp/tweet-help
 ```
 
 检查 `tweet_help.html`、256 色 `tweet_help.png` 及 `evidence.json`，核对命令、权限、长行和裁切情况。
-确认后再更新运行时帮助图。源字体和许可在 `pages/dashboard/fonts/`，见[第三方字体说明](../README.md#许可证与第三方字体)。
-
-Dashboard 使用系统字体。离线帮助图生成所需的字体目录由 [.gitattributes](../.gitattributes) 标记 `export-ignore`，
-发布工具还用 `_EXCLUDED_PACKAGE_PREFIXES` 显式排除该目录。维护两条归档路径时需同时检查。
+确认后再更新运行时帮助图。Dashboard 与帮助图脚本均使用系统无衬线字体，仓库不再附带离线字体文件。
 
 ## 发布契约
 

@@ -255,6 +255,7 @@ def test_package_excludes_dashboard_fonts_and_keeps_assets(tmp_path, ref):
 
 
 def test_source_archive_excludes_dashboard_fonts():
+    assert not (ROOT / "pages/dashboard/fonts").exists()
     attributes = (ROOT / ".gitattributes").read_text(encoding="utf-8")
     assert "pages/dashboard/fonts/ export-ignore" in attributes.splitlines()
 
@@ -1127,8 +1128,8 @@ def test_help_html_preserves_literal_parameter_brackets(help_source):
     assert reader.usages == expected
     assert "&lt;用户名&gt;" in document
     assert "<用户名>" not in document
-    assert "MiSans" in document
-    assert "data:font/woff2;base64," in document
+    assert "sans-serif" in document
+    assert "data:font/woff2" not in document
     assert "data:image/png;base64," in document
 
 

@@ -204,15 +204,10 @@ bash nitter.sh
 访问计数由 [count.getloli.com](https://count.getloli.com/) 提供。
 图标风格参考 [PeeGayhub 表情包](https://t.me/addstickers/PeeGayhub)，素材由 GPT 生成。
 
-## 许可证与第三方字体
+## 许可证
 
 本项目采用 [GNU Affero General Public License v3.0](./LICENSE)（AGPL-3.0）。
 分发、修改及通过网络向用户提供修改版服务时，请遵守协议中的版权声明和对应源代码提供要求。
-
-仓库中供离线生成帮助图使用的字体各自独立授权。Dashboard 使用设备字体。
-
-- `pages/dashboard/fonts/MiSans-Regular.woff2` 和 `MiSans-Bold.woff2` 遵循[小米官方许可](https://hyperos.mi.com/font/)，见[仓库许可说明](./pages/dashboard/fonts/LICENSE-MiSans.txt)。
-- `pages/dashboard/fonts/JetBrainsMono-Regular.woff2` 遵循 SIL Open Font License 1.1，见[许可全文](./pages/dashboard/fonts/JetBrainsMono-OFL.txt)。
 
 ## 免责声明
 
