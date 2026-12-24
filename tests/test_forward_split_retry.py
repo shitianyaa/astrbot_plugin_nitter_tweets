@@ -25,6 +25,7 @@ from shared.push_control import (
     platform_tweet_ids,
 )
 from shared.utils import TweetItem, TweetMedia
+from tests.conftest import make_sender
 
 
 class _FakeActionFailed(Exception):
@@ -51,9 +52,7 @@ def _event_sender(monkeypatch) -> TweetSender:
     import delivery.sender as sender_mod
 
     monkeypatch.setattr(sender_mod, "ActionFailed", _FakeActionFailed)
-    sender = TweetSender.__new__(TweetSender)
-    sender.FORWARD_SPLIT_MIN_TWEETS = 1
-    sender.renderer = MagicMock()
+    sender = make_sender(FORWARD_SPLIT_MIN_TWEETS=1, renderer=MagicMock())
     sender.renderer.build_nodes = MagicMock(return_value="nodes")
     sender.renderer.build_onebot_nodes = MagicMock(return_value=[{"n": 1}])
     sender._is_uncertain_delivery_error = MagicMock(return_value=False)
@@ -174,8 +173,7 @@ def test_is_forward_payload_rejected_error_allows_transport_retry_on_enoent_1200
 
 
 def test_split_tweets_for_forward_retry_halves():
-    sender = TweetSender.__new__(TweetSender)
-    sender.FORWARD_SPLIT_MIN_TWEETS = 1
+    sender = make_sender(FORWARD_SPLIT_MIN_TWEETS=1)
     parts = sender._split_tweets_for_forward_retry(_tweets(5))
     assert parts is not None
     assert len(parts) == 2
@@ -305,8 +303,7 @@ async def test_event_forward_recursive_failure_skips_delivered_child_prefix(
 
 @pytest.mark.asyncio
 async def test_send_reports_chunk_prefix_before_later_chunk_cancelled():
-    sender = TweetSender.__new__(TweetSender)
-    sender.FORWARD_TWEET_CHUNK_SIZE = 2
+    sender = make_sender(FORWARD_TWEET_CHUNK_SIZE=2)
     adapter = MagicMock()
     adapter.name = "onebot"
     adapter.supports_merged_forward = True
@@ -349,9 +346,7 @@ async def test_send_reports_chunk_prefix_before_later_chunk_cancelled():
 
 @pytest.mark.asyncio
 async def test_umo_forward_skips_split_on_non_reject_error():
-    sender = TweetSender.__new__(TweetSender)
-    sender.FORWARD_SPLIT_MIN_TWEETS = 1
-    sender.renderer = MagicMock()
+    sender = make_sender(FORWARD_SPLIT_MIN_TWEETS=1, renderer=MagicMock())
     sender.renderer.format_plain = MagicMock(return_value="plain text")
     sender.renderer.build_nodes_for_uin = MagicMock(return_value="nodes")
 
@@ -383,9 +378,7 @@ async def test_umo_forward_skips_split_on_non_reject_error():
 
 @pytest.mark.asyncio
 async def test_umo_media_only_plain_fallback_does_not_complete_delivery():
-    sender = TweetSender.__new__(TweetSender)
-    sender.FORWARD_SPLIT_MIN_TWEETS = 1
-    sender.renderer = MagicMock()
+    sender = make_sender(FORWARD_SPLIT_MIN_TWEETS=1, renderer=MagicMock())
     sender.renderer.format_plain = MagicMock(return_value="@u")
     sender.renderer.build_nodes_for_uin = MagicMock(return_value="nodes")
     sender._send_context_message = AsyncMock(
@@ -415,8 +408,7 @@ async def test_umo_media_only_plain_fallback_does_not_complete_delivery():
 
 @pytest.mark.asyncio
 async def test_umo_media_only_skips_no_video_retry():
-    sender = TweetSender.__new__(TweetSender)
-    sender.renderer = MagicMock()
+    sender = make_sender(renderer=MagicMock())
     sender.renderer.build_nodes_for_uin = MagicMock(return_value="nodes")
     tweets = _tweets(1)
     tweets[0].media = [MagicMock(path="video.mp4", is_video=True)]
@@ -449,8 +441,7 @@ async def test_umo_media_only_skips_no_video_retry():
 
 @pytest.mark.asyncio
 async def test_merged_media_only_plain_fallback_does_not_complete_delivery():
-    sender = TweetSender.__new__(TweetSender)
-    sender.renderer = MagicMock()
+    sender = make_sender(renderer=MagicMock())
     sender.renderer.build_merged_nodes_for_uin = MagicMock(return_value="nodes")
     sender.renderer.format_merged_plain = MagicMock(return_value="@u")
     sender._count_attached_videos = MagicMock(return_value=0)
@@ -477,8 +468,7 @@ async def test_merged_media_only_plain_fallback_does_not_complete_delivery():
 
 @pytest.mark.asyncio
 async def test_merged_media_only_no_video_uncertain_does_not_complete_delivery():
-    sender = TweetSender.__new__(TweetSender)
-    sender.renderer = MagicMock()
+    sender = make_sender(renderer=MagicMock())
     sender.renderer.build_merged_onebot_nodes_for_uin = MagicMock(return_value=[])
     sender._count_attached_videos = MagicMock(return_value=1)
     sender._merged_forward_has_video = MagicMock(return_value=True)
@@ -507,8 +497,7 @@ async def test_merged_media_only_no_video_uncertain_does_not_complete_delivery()
 
 @pytest.mark.asyncio
 async def test_merged_direct_media_only_no_video_uncertain_stays_failed():
-    sender = TweetSender.__new__(TweetSender)
-    sender.renderer = MagicMock()
+    sender = make_sender(renderer=MagicMock())
     sender.renderer.build_merged_direct_components = MagicMock(return_value=[])
     sender._count_attached_videos = MagicMock(return_value=1)
     sender._send_context_message = AsyncMock(
@@ -535,9 +524,11 @@ async def test_merged_direct_media_only_no_video_uncertain_stays_failed():
 
 @pytest.mark.asyncio
 async def test_send_merged_to_umo_splits_and_falls_back_only_undelivered_suffix():
-    sender = TweetSender.__new__(TweetSender)
-    sender.forward_reject_plain_fallback_enabled = True
-    sender.FORWARD_SPLIT_MIN_TWEETS = 1
+    sender = make_sender(
+        forward_reject_plain_fallback_enabled=True,
+        FORWARD_SPLIT_MIN_TWEETS=1,
+        renderer=MagicMock(),
+    )
     adapter = MagicMock()
     adapter.name = "onebot"
     adapter.supports_merged_forward = True
@@ -546,7 +537,6 @@ async def test_send_merged_to_umo_splits_and_falls_back_only_undelivered_suffix(
     sender._should_chunk_forward_tweets = MagicMock(return_value=False)
     sender._count_attached_videos = MagicMock(return_value=0)
     sender._merged_forward_has_video = MagicMock(return_value=False)
-    sender.renderer = MagicMock()
     sender.renderer.build_merged_nodes_for_uin = MagicMock(return_value="nodes")
 
     fallback_payloads: list[list[str]] = []
@@ -603,9 +593,7 @@ async def test_send_merged_to_umo_splits_and_falls_back_only_undelivered_suffix(
 
 @pytest.mark.asyncio
 async def test_umo_forward_remainder_only_after_partial_split():
-    sender = TweetSender.__new__(TweetSender)
-    sender.FORWARD_SPLIT_MIN_TWEETS = 1
-    sender.renderer = MagicMock()
+    sender = make_sender(FORWARD_SPLIT_MIN_TWEETS=1, renderer=MagicMock())
     sender.renderer.format_plain = MagicMock(return_value="plain")
     sender.renderer.build_nodes_for_uin = MagicMock(return_value="nodes")
     err_1200 = "ActionFailed: retcode=1200 发送转发消息（res_id：x 失败"
@@ -649,12 +637,11 @@ async def test_umo_forward_remainder_only_after_partial_split():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("merged", [False, True])
 async def test_recursive_forward_preserves_left_receipt_when_right_stops(merged):
-    sender = TweetSender.__new__(TweetSender)
-    sender.FORWARD_SPLIT_MIN_TWEETS = 1
-    sender.renderer = MagicMock()
+    sender = make_sender(
+        send_video_attachments=False, FORWARD_SPLIT_MIN_TWEETS=1, renderer=MagicMock()
+    )
     sender.renderer.build_nodes_for_uin.return_value = "nodes"
     sender.renderer.build_merged_nodes_for_uin.return_value = "nodes"
-    sender.send_video_attachments = False
     first, second = _tweets(2)
     rejected = SendAttempt(
         success=False,
@@ -819,9 +806,11 @@ async def test_split_retains_both_child_warnings(merged):
 
 @pytest.mark.asyncio
 async def test_send_merged_to_umo_reject_omits_plain_fallback_and_marks_seen_when_disabled():
-    sender = TweetSender.__new__(TweetSender)
-    sender.forward_reject_plain_fallback_enabled = False
-    sender.FORWARD_SPLIT_MIN_TWEETS = 1
+    sender = make_sender(
+        forward_reject_plain_fallback_enabled=False,
+        FORWARD_SPLIT_MIN_TWEETS=1,
+        renderer=MagicMock(),
+    )
     adapter = MagicMock()
     adapter.name = "onebot"
     adapter.supports_merged_forward = True
@@ -830,7 +819,6 @@ async def test_send_merged_to_umo_reject_omits_plain_fallback_and_marks_seen_whe
     sender._should_chunk_forward_tweets = MagicMock(return_value=False)
     sender._count_attached_videos = MagicMock(return_value=0)
     sender._merged_forward_has_video = MagicMock(return_value=False)
-    sender.renderer = MagicMock()
     sender.renderer.build_merged_nodes_for_uin = MagicMock(return_value="nodes")
     sender.renderer.format_merged_plain = MagicMock()
 
@@ -867,10 +855,11 @@ async def test_send_merged_to_umo_reject_omits_plain_fallback_and_marks_seen_whe
 
 @pytest.mark.asyncio
 async def test_send_forward_chunk_to_umo_reject_omits_plain_fallback_and_marks_seen_when_disabled():
-    sender = TweetSender.__new__(TweetSender)
-    sender.forward_reject_plain_fallback_enabled = False
-    sender.FORWARD_SPLIT_MIN_TWEETS = 1
-    sender.renderer = MagicMock()
+    sender = make_sender(
+        forward_reject_plain_fallback_enabled=False,
+        FORWARD_SPLIT_MIN_TWEETS=1,
+        renderer=MagicMock(),
+    )
     sender.renderer.format_plain = MagicMock()
     sender.renderer.build_nodes_for_uin = MagicMock(return_value="nodes")
     sender._count_attached_videos = MagicMock(return_value=0)

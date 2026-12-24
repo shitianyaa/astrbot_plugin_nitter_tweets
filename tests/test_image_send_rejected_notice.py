@@ -54,8 +54,8 @@ def test_ordinary_failure_is_not_content_rejected():
     assert not TweetSender._is_content_rejected_error(None)
 
 
-def test_rejected_attempt_stops_same_byte_retry_but_keeps_degradation():
-    sender = TweetSender.__new__(TweetSender)
+def test_rejected_attempt_stops_same_byte_retry_but_keeps_degradation(make_sender):
+    sender = make_sender()
     attempt = sender._send_exception_attempt(
         _FakeActionFailed(1200, NTEVENT_TIMEOUT), "img", "group:1"
     )
@@ -68,8 +68,8 @@ def test_rejected_attempt_stops_same_byte_retry_but_keeps_degradation():
     assert attempt.retryable is True
 
 
-def test_plain_failure_stays_retryable():
-    sender = TweetSender.__new__(TweetSender)
+def test_plain_failure_stays_retryable(make_sender):
+    sender = make_sender()
     attempt = sender._send_exception_attempt(Exception("boom"), "img", "group:1")
     assert attempt.rejected is False
     assert attempt.retryable is True

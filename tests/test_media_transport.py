@@ -262,9 +262,9 @@ def test_onebot_adapter_uses_sender_policy(tmp_path):
     )
 
 
-def test_onebot_adapter_without_policy_falls_back_to_path_only(tmp_path):
-    """绕过 __init__ 构造的 sender 没有策略，行为与改动前一致。"""
-    sender = TweetSender.__new__(TweetSender)
+def test_onebot_adapter_without_policy_falls_back_to_path_only(tmp_path, make_sender):
+    """显式禁用传输策略时只使用路径。"""
+    sender = make_sender(transport_policy=None)
     adapter = OneBotDeliveryAdapter(sender, _onebot_profile())
     assert adapter.media_transport_ladder(_image(tmp_path)) == (MediaEncoding.PATH,)
 
@@ -618,9 +618,9 @@ async def test_forward_retry_rebuilds_nodes_with_base64(tmp_path, error):
 
 
 @pytest.mark.asyncio
-async def test_forward_retry_is_inert_without_policy(tmp_path):
-    """绕过 __init__ 构造的 sender 不解析适配器，行为与改动前一致。"""
-    sender = TweetSender.__new__(TweetSender)
+async def test_forward_retry_is_inert_without_policy(tmp_path, make_sender):
+    """显式禁用传输策略时不解析适配器，也不重建节点。"""
+    sender = make_sender(transport_policy=None)
     adapter_factory = MagicMock()
     rebuild_and_send = AsyncMock(return_value=True)
 

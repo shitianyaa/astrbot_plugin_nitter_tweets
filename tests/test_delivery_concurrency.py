@@ -1,12 +1,15 @@
 """共享 TweetSender 的调用隔离和定时拆包回执。"""
 
+import ast
 import asyncio
 from contextlib import asynccontextmanager
 from inspect import signature
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from astrbot.api.all import Image, Plain
 
 from command_handlers.link_preview import LinkPreviewMixin
 from command_handlers.manual import ManualCommandMixin
@@ -63,6 +66,132 @@ def _event(*effects):
 
 def _rejection():
     return RuntimeError("retcode=1200 res_id failed")
+
+
+def test_sender_tests_always_run_the_constructor():
+    violations = []
+    root = Path(__file__).parent
+    for path in root.rglob("*.py"):
+        source = path.read_text(encoding="utf-8-sig")
+        if "__new__" not in source:
+            continue
+        for node in ast.walk(ast.parse(source, filename=str(path))):
+            if not isinstance(node, ast.Call) or not isinstance(
+                node.func, ast.Attribute
+            ):
+                continue
+            if node.func.attr != "__new__":
+                continue
+            owner = ast.unparse(node.func.value).split(".")[-1]
+            target = ast.unparse(node.args[0]).split(".")[-1] if node.args else ""
+            if owner == "TweetSender" or (
+                owner == "object" and target == "TweetSender"
+            ):
+                violations.append(f"{path.relative_to(root)}:{node.lineno}")
+    assert not violations, f"Use make_sender() at {violations}"
+
+
+def test_sender_factory_and_copy_bindings(make_sender):
+    config = {"media": {"send_image_attachments": True}}
+    sender = make_sender(
+        config, send_image_attachments=False, send_video_attachments=False
+    )
+    other = make_sender(config)
+    assert TweetSender.__bases__ == (object,)
+    assert other.renderer.send_image_attachments
+    assert sender._send_rejection is not other._send_rejection
+    for attr in (
+        "renderer",
+        "platform_resolver",
+        "delivery_registry",
+        "transport_policy",
+        "transport_memo",
+    ):
+        assert getattr(sender, attr) is not getattr(other, attr)
+
+    def check_bindings(current):
+        for coordinator in (
+            current._direct,
+            current._forward,
+            current._merged,
+            current._transport,
+        ):
+            assert coordinator.sender is current
+        assert current._delivery_adapter_for_event(_event()).sender is current
+        assert (
+            current._delivery_adapter_for_umo(None, "discord:FriendMessage:1").sender
+            is current
+        )
+
+    # 先访问原实例，确保浅复制不会继承预先绑定的协作者。
+    check_bindings(sender)
+    forced = sender._sender_for_media(True)
+    check_bindings(forced)
+    hidden = forced.without_media_text()
+    check_bindings(hidden)
+    assert sender.renderer is not forced.renderer
+    assert forced.renderer is not hidden.renderer
+    assert (
+        not sender.renderer.send_image_attachments
+        and not sender.renderer.send_video_attachments
+    )
+    assert (
+        hidden.renderer.send_image_attachments
+        and hidden.renderer.send_video_attachments
+    )
+    assert (
+        forced.renderer.send_batch_summary_enabled
+        and not forced.renderer.hide_media_text
+    )
+    assert (
+        hidden.renderer.hide_media_text
+        and not hidden.renderer.send_batch_summary_enabled
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["direct", "forward", "merged"])
+async def test_copied_senders_render_their_own_media_during_parallel_sends(
+    route, make_sender, tmp_path
+):
+    sender = make_sender(send_image_attachments=False, merge_tweet_threshold=1)
+    forced = sender._sender_for_media(True)
+    hidden = forced.without_media_text()
+    image = tmp_path / "image.jpg"
+    image.write_bytes(b"image")
+    tweet = _tweet()
+    tweet.media = [TweetMedia("image", "https://example.test/image.jpg", image)]
+    target = (
+        "discord:FriendMessage:1" if route == "direct" else "aiocqhttp:GroupMessage:1"
+    )
+    pause = _Pause()
+
+    async def render(current):
+        async def send_message(umo, chain):
+            if current is hidden:
+                await pause.wait()
+            return True
+
+        context = SimpleNamespace(send_message=AsyncMock(side_effect=send_message))
+        if route == "merged":
+            result = await current.send_merged_to_umo_with_outcome(
+                context, target, [("u", "", [tweet])], media_only=True
+            )
+        else:
+            result = await current.send_to_umo_with_outcome(
+                context, target, "u", "", [tweet], media_only=True
+            )
+        assert result.success
+        context.send_message.assert_awaited_once()
+        components = context.send_message.await_args.args[1].chain
+        if route != "direct":
+            components = components[0].nodes[-1].content
+        return [type(component) for component in components]
+
+    async with pause.during(render(hidden)) as task:
+        assert await render(sender) == [Plain]
+        assert await render(forced) == [Plain, Image]
+    assert task.result() == [Image]
 
 
 @pytest.mark.parametrize("method", ["send", "send_to_target", "send_to_umo"])

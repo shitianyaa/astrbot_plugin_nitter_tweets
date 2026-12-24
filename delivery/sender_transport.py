@@ -6,18 +6,21 @@
 
 ``uncertain``（超时）**不推进梯度**：沿用既有「可能已送达」语义，推进会造成重复投递。
 
-模块导出两个 mixin，各自落在协作者所在的层：
-
-- ``AdapterTransportMixin``：单个附件的梯度，混入 ``DeliveryAdapter``；
-- ``SenderTransportMixin``：整份合并转发 payload 的梯度，混入 ``TweetSender``。
-
-两者都只通过 ``self`` 协作，不 import 宿主类。
+单个附件由 AdapterTransportMixin 处理，整份合并转发由 TransportDeliveryCoordinator 处理。
 """
 
 from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    try:
+        from .sender import TweetSender
+    except ImportError:
+        from delivery.sender import TweetSender
+
 
 try:
     from ..shared.delivery_trace import record_recovery
@@ -204,16 +207,16 @@ class AdapterTransportMixin:
         return await component_send() if encoding == MediaEncoding.PATH else None
 
 
-class SenderTransportMixin:
-    """整份合并转发 payload 的编码梯度。混入 ``TweetSender``。"""
+@dataclass(frozen=True, slots=True)
+class TransportDeliveryCoordinator:
+    """整份合并转发 payload 的编码梯度。"""
 
-    # ------------------------------------------------------------------
-    # 合并转发：整份节点数组按编码重建重试
-    # ------------------------------------------------------------------
+    sender: TweetSender
 
-    def _forward_transport_ladder(self, adapter, tweets) -> tuple[str, ...]:
+    def forward_ladder(self, adapter, tweets) -> tuple[str, ...]:
         """整份 payload 值得重试的编码档（不含已经试过的 path）。"""
-        policy = getattr(self, "transport_policy", None)
+        sender = self.sender
+        policy = sender.transport_policy
         if policy is None:
             return ()
         medias = [
@@ -240,8 +243,9 @@ class SenderTransportMixin:
                     steps.append(encoding)
         return tuple(steps)
 
-    async def _forward_segment_builder(self, tweets, encoding: str):
+    async def segment_builder(self, tweets, encoding: str):
         """构造一个同步 segment builder 交给渲染层；不适用时返回 ``None``。"""
+        sender = self.sender
         if encoding == MediaEncoding.URL:
             # 梯度是整份 payload 共用的：只要有一个媒体的 URL 在白名单内，URL 档
             # 就会进入梯度。但 payload 里可能混着不在白名单的地址（例如 xdown
@@ -256,7 +260,7 @@ class SenderTransportMixin:
         if encoding != MediaEncoding.BASE64:
             return None
 
-        payloads = await self._collect_base64_payloads(tweets)
+        payloads = await sender._collect_base64_payloads(tweets)
         if not payloads:
             return None
 
@@ -268,8 +272,9 @@ class SenderTransportMixin:
 
         return builder
 
-    async def _collect_base64_payloads(self, tweets) -> dict[str, str]:
+    async def collect_base64_payloads(self, tweets) -> dict[str, str]:
         """一次线程内读完整份 payload 的媒体，避免逐个 media 反复切线程。"""
+        sender = self.sender
         paths = []
         for tweet in tweets or ():
             for media in getattr(tweet, "media", ()) or ():
@@ -277,7 +282,7 @@ class SenderTransportMixin:
                 if (
                     path
                     and str(path) not in paths
-                    and self.transport_policy.base64_allowed(media)
+                    and sender.transport_policy.base64_allowed(media)
                 ):
                     paths.append(str(path))
         if not paths:
@@ -294,7 +299,7 @@ class SenderTransportMixin:
 
         return await asyncio.to_thread(read_all)
 
-    async def _retry_forward_with_transport(
+    async def retry_forward(
         self,
         adapter_factory,
         tweets,
@@ -310,25 +315,25 @@ class SenderTransportMixin:
         机制；但 NapCat 因本地文件读不到而回的 1200（ENOENT copyfile）不属于
         此类，由 `_is_forward_payload_rejected_error` 放行走这里的无损重试。
 
-        ``adapter_factory`` 是惰性的：没有配置传输策略时（例如绕过 ``__init__``
-        构造的 sender）根本不去解析适配器，行为与改动前完全一致。
+        仅当策略启用且允许重试时，才通过 adapter_factory 解析适配器。
         """
-        if getattr(self, "transport_policy", None) is None:
+        sender = self.sender
+        if sender.transport_policy is None:
             return None
         if last_attempt is not None and (
             getattr(last_attempt, "rejected", False)
-            or self._attempt_forward_rejected(last_attempt)
+            or sender._attempt_forward_rejected(last_attempt)
         ):
             return None
-        if last_error is not None and self._is_rejected_send_error(last_error):
+        if last_error is not None and sender._is_rejected_send_error(last_error):
             return None
 
         attempted = [MediaEncoding.PATH]
-        ladder = self._forward_transport_ladder(adapter_factory(), tweets)
+        ladder = sender._forward_transport_ladder(adapter_factory(), tweets)
         if ladder:
             _log_transport("forward", "path", "payload", "retryable", "merged forward")
         for encoding in ladder:
-            builder = await self._forward_segment_builder(tweets, encoding)
+            builder = await sender._forward_segment_builder(tweets, encoding)
             if builder is None:
                 _log_transport(
                     "forward", encoding, "payload", "unavailable", "merged forward"

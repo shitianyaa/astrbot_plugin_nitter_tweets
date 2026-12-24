@@ -26,6 +26,7 @@ from shared.push_control import (
 )
 from shared import TweetItem, TweetMedia, log_buffer
 from storage import SQLiteStorage, StorageAdapter
+from tests.conftest import make_sender
 from tests.scheduler_test_helpers import (
     _BlockingMedia,
     _FailOnceStatusSender,
@@ -158,11 +159,12 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_forward_split_failure_reports_delivered_status_ids(self):
-        sender = TweetSender.__new__(TweetSender)
-        sender.FORWARD_SPLIT_MIN_TWEETS = 1
-        sender.renderer = types.SimpleNamespace(
-            build_nodes_for_uin=lambda *args, **kwargs: "nodes",
-            format_plain=lambda *args, **kwargs: "plain",
+        sender = make_sender(
+            FORWARD_SPLIT_MIN_TWEETS=1,
+            renderer=types.SimpleNamespace(
+                build_nodes_for_uin=lambda *args, **kwargs: "nodes",
+                format_plain=lambda *args, **kwargs: "plain",
+            ),
         )
         tweets = [self._make_tweet("NASA", str(status_id)) for status_id in range(4)]
         reject_error = "retcode=1200 res_id failed"
@@ -235,8 +237,7 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(direct_calls, [["3"]])
 
     async def test_forward_chunks_preserve_partial_delivery_ids_on_failure(self):
-        sender = TweetSender.__new__(TweetSender)
-        sender.FORWARD_TWEET_CHUNK_SIZE = 2
+        sender = make_sender(FORWARD_TWEET_CHUNK_SIZE=2)
         tweets = [self._make_tweet("NASA", str(status_id)) for status_id in range(4)]
         calls = []
 
