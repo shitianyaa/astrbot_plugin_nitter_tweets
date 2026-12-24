@@ -9,17 +9,12 @@ from astrbot.api import logger
 
 try:
     from ..ai import translation_task
-    from ..shared import (
-        TweetItem,
-        format_subscription_source,
-        normalize_seen_account_key,
-        redact_instance_urls,
-        safe_block_log,
-    )
+    from ..shared import format_subscription_source, safe_block_log
     from ..shared.delivery_trace import delivery_reason, trace_delivery_task
     from ..shared.group_ids import GLOBAL_GROUP_ID
     from ..shared.utils import CN_TZ
     from ..storage import PushHistoryRecord, StorageAdapter
+    from .candidates import CandidateStage
     from .config import (
         ScheduleGroup,
         SchedulerConfigReader,
@@ -44,6 +39,7 @@ try:
     from .timing import SchedulePlan, ScheduleTimingTracker
 except ImportError:
     from ai import translation_task
+    from scheduler.candidates import CandidateStage
     from scheduler.config import (
         ScheduleGroup,
         SchedulerConfigReader,
@@ -51,7 +47,7 @@ except ImportError:
     )
     from scheduler.models import (
         BatchSummaryTracker,
-        PendingBaselineRebuild,
+        PendingBaselineRebuild,  # noqa: F401  保留原模块导出
         PendingTweetBatch,
         PreparedBatchResult,  # noqa: F401  拆分前定义于此，保留再导出
         ScheduledCheckResult,
@@ -66,13 +62,7 @@ except ImportError:
     from scheduler.runner_send import SchedulerSendMixin
     from scheduler.runner_status import SchedulerStatusMixin
     from scheduler.timing import SchedulePlan, ScheduleTimingTracker
-    from shared import (
-        TweetItem,
-        format_subscription_source,
-        normalize_seen_account_key,
-        redact_instance_urls,
-        safe_block_log,
-    )
+    from shared import format_subscription_source, safe_block_log
     from shared.delivery_trace import delivery_reason, trace_delivery_task
     from shared.group_ids import GLOBAL_GROUP_ID
     from shared.utils import CN_TZ
@@ -930,37 +920,15 @@ class NitterTweetScheduler(
         result: ScheduledCheckResult,
         outcome_note: str,
     ) -> bool:
-        """Rewrite the scan baseline of a source that never reached its old
-        watermark, recording the outcome on `result`.
-
-        Shared by the two rebuild points — before delivery when no per-check
-        limit is set, and after delivery when one is — so both report failures
-        the same way.  Returns False when the write failed, in which case the
-        old watermark is left in place for the next round to retry.
-        """
-        try:
-            rebuilt_count = await self._rebuild_scan_baseline(
-                group.group_id,
-                username,
-                seen_map,
-                baseline_ids,
-            )
-        except Exception as exc:
-            result.source_statuses[username] = SourceStatus.BASELINE_REBUILD_FAILED
-            result.baseline_rebuild_failed_users[username] = (
-                f"写入新基准失败，保留旧水位: {exc}"
-            )
-            logger.warning(
-                f"[NitterTweets] 定时抓取 {source_label} 扫描未完整，"
-                f"自动重建基准未完成: {exc}"
-            )
-            return False
-        result.baseline_rebuilt_users[username] = rebuilt_count
-        result.source_statuses[username] = SourceStatus.BASELINE_REBUILT
-        logger.warning(
-            f"[NitterTweets] 定时抓取 {source_label} 扫描未完整，{outcome_note}"
+        return await CandidateStage(self).commit_baseline_rebuild(
+            group=group,
+            username=username,
+            source_label=source_label,
+            seen_map=seen_map,
+            baseline_ids=baseline_ids,
+            result=result,
+            outcome_note=outcome_note,
         )
-        return True
 
     async def _limit_group_candidates(
         self,
@@ -969,104 +937,9 @@ class NitterTweetScheduler(
         seen_map: dict[str, list[str]],
         result: ScheduledCheckResult,
     ) -> dict[str, str]:
-        # Baselines stay source-scoped. Terminal handling can repair copies
-        # left by an interrupted check without delivering the post again.
-        handled_getter = getattr(self.storage, "get_group_handled_seen_map", None)
-        handled_map = (
-            await handled_getter(group.group_id) if callable(handled_getter) else {}
+        return await CandidateStage(self).limit_group_candidates(
+            group, batches, seen_map, result
         )
-        handled_ids = {
-            status_id
-            for username in group.account_keys
-            for status_id in handled_map.get(username, [])
-        }
-        for batch in batches:
-            durable = await self.storage.get_schedule_tweet_states(
-                group.group_id, [tweet.status_id for tweet in batch.tweets]
-            )
-            handled_copies = [
-                tweet.status_id
-                for tweet in batch.tweets
-                if tweet.status_id in handled_ids
-                or durable.get(tweet.status_id, "retry") != "retry"
-            ]
-            await self._store_incremental_seen_ids(
-                group.group_id, batch.username, handled_copies, seen_map, handled=True
-            )
-            handled_set = set(handled_copies)
-            batch.tweets = [
-                tweet for tweet in batch.tweets if tweet.status_id not in handled_set
-            ]
-        sensitive_ids = (
-            {
-                tweet.status_id
-                for batch in batches
-                for tweet in batch.tweets
-                if tweet.possibly_sensitive is True
-            }
-            if group.filter_sensitive_enabled
-            else set()
-        )
-        for batch in batches:
-            filtered = [
-                tweet.status_id
-                for tweet in batch.tweets
-                if tweet.status_id in sensitive_ids
-            ]
-            if not filtered:
-                continue
-            await self.storage.mark_schedule_tweets(
-                group.group_id, batch.username, filtered, "sensitive_filtered"
-            )
-            await self._store_incremental_seen_ids(
-                group.group_id, batch.username, filtered, seen_map, handled=True
-            )
-            batch.tweets = [
-                tweet for tweet in batch.tweets if tweet.status_id not in sensitive_ids
-            ]
-            if not batch.tweets:
-                result.filtered_empty_users.append(batch.username)
-                result.source_statuses[batch.username] = SourceStatus.FILTERED_EMPTY
-        result.sensitive_filtered = len(sensitive_ids)
-        # The first source owns delivery. Other sources commit their copy only
-        # after the owner's selected tweet reaches a terminal send outcome.
-        candidates: dict[str, tuple[PendingTweetBatch, int, TweetItem]] = {}
-        for batch in batches:
-            for index, tweet in enumerate(batch.tweets):
-                candidates.setdefault(tweet.status_id, (batch, index, tweet))
-        ranked = sorted(
-            candidates.values(),
-            key=lambda item: self._parse_numeric_status_id(item[2].status_id) or 0,
-            reverse=True,
-        )
-        limit = group.max_tweets_per_check
-        selected_entries = ranked[:limit] if limit > 0 else ranked
-        owners = {
-            tweet.status_id: batch.username for batch, _, tweet in selected_entries
-        }
-        selected = {(id(batch), index) for batch, index, _ in selected_entries}
-        for batch in batches:
-            dropped = [
-                tweet.status_id
-                for tweet in batch.tweets
-                if tweet.status_id not in owners
-            ]
-            if dropped:
-                await self.storage.mark_schedule_tweets(
-                    group.group_id, batch.username, dropped, "limit_skipped"
-                )
-            await self._store_incremental_seen_ids(
-                group.group_id, batch.username, dropped, seen_map, handled=True
-            )
-            batch.tweets = [
-                tweet
-                for index, tweet in enumerate(batch.tweets)
-                if (id(batch), index) in selected
-            ]
-        batches[:] = [batch for batch in batches if batch.tweets]
-        result.selected_tweet_count = len(owners)
-        result.limit_skipped_count = len(candidates) - len(owners)
-        return owners
 
     async def _run_check_unlocked(
         self,
@@ -1109,401 +982,17 @@ class NitterTweetScheduler(
             run_host_skip_started = True
         self._target_blocked_users_cache = None
         try:
-            seen_map = await self._get_seen_map(group.group_id)
-            group_id = group.group_id
-            checked_at = int(time.time())
-            source_states = await self.storage.get_schedule_sources(group_id)
-            stale_threshold = self._source_interruption_threshold(group)
-            for key in users:
-                username = normalize_seen_account_key(key)
-                last_success, _ = source_states.get(username, (0, 0))
-                if last_success and checked_at - last_success > stale_threshold:
-                    await self.storage.expire_source_baseline(group_id, username)
-            scan_watermarks = await self._get_scan_watermarks(group.group_id, seen_map)
-            recovering = await self.storage.get_pending_baselines(group_id)
-            retries = await self.storage.get_prepare_retries(group_id)
-            fetch_limit = 20
-            result.fetch_limit = fetch_limit
             target_interval = group.send_target_interval
             user_interval = group.send_user_interval
             group_label = self._push_group_label(group)
-            filter_plain_text_enabled = bool(group.filter_plain_text_enabled)
-            media_only_effective = self._media_only_effective(group)
-            if group.media_only_enabled and not media_only_effective:
-                reason_text = self._media_only_unavailable_reason(group)
-                logger.info(
-                    "[NitterTweets] 分组仅媒体未生效，已回退完整内容: "
-                    f"group={group.group_id}, reason={reason_text or 'unknown'}"
-                )
-            skip_plain_text = filter_plain_text_enabled or media_only_effective
-            self._log_verbose_info(
-                "[NitterTweets] 定时检查开始: "
-                f"group={group.group_id}, reason={reason}, "
-                f"users={len(users)}, targets={len(targets)}, "
-                f"invalid_targets={len(result.invalid_targets)}, "
-                f"首屏扫描={fetch_limit}, qq_merge_threshold={merge_threshold}, "
-                f"skip_plain_text={skip_plain_text}, "
-                f"实例数={len(getattr(self.nitter, 'instances', []))}"
-            )
-            discovered_batches: list[PendingTweetBatch] = []
-            group_plain_text_filtered_total = 0
-            fetch_results = await self._interruptible_push_step(
-                lambda: self._fetch_group_users(
-                    group, fetch_limit, skip_plain_text, scan_watermarks
-                )
-            )
-            watermark_candidates: dict[str, tuple[list[str], set[str]]] = {}
-            incomplete_baseline_candidates: dict[str, PendingBaselineRebuild] = {}
-            for fetch_result in fetch_results:
-                self._push_checkpoint()
-                username = fetch_result.username
-                source_key = normalize_seen_account_key(username)
-                source_label = format_subscription_source(username, group.group_type)
-                if fetch_result.host_attempts:
-                    result.source_attempts[username] = list(fetch_result.host_attempts)
-                elif fetch_result.instance:
-                    result.source_attempts[username] = ["Nitter=成功"]
-                if fetch_result.error:
-                    result.source_statuses[username] = SourceStatus.FAILED
-                    result.failed_users[username] = redact_instance_urls(
-                        fetch_result.error.message
-                    )
-                    safe_block_log(
-                        "debug",
-                        f"[NitterTweets] 定时抓取 {source_label} 失败: "
-                        f"group={group.group_id}, {fetch_result.error.message}",
-                    )
-                    continue
-
-                instance = fetch_result.instance
-                instances = getattr(self.nitter, "instances", ())
-                if (
-                    instance
-                    and isinstance(instances, (tuple, list))
-                    and instance in instances
-                ):
-                    result.source_instance_numbers[username] = (
-                        instances.index(instance) + 1
-                    )
-                tweets = fetch_result.tweets
-                result.retweet_filtered += fetch_result.retweet_filtered
-                result.source_statuses[username] = fetch_result.fetch_status or (
-                    SourceStatus.SUCCESS if tweets else SourceStatus.EMPTY
-                )
-                scanned_status_ids = list(
-                    dict.fromkeys(
-                        str(item)
-                        for item in fetch_result.scanned_status_ids
-                        if str(item)
-                    )
-                )
-                full_scanned_status_ids = (
-                    fetch_result.anchor_status_ids
-                    if fetch_result.anchor_status_ids
-                    else scanned_status_ids
-                )
-                if source_key in recovering:
-                    await self._recover_source(
-                        group,
-                        fetch_result,
-                        seen_map,
-                        result,
-                        full_scanned_status_ids,
-                        checked_at,
-                    )
-                    continue
-                if fetch_result.scan_complete:
-                    await self.storage.record_source_success(
-                        group_id, source_key, checked_at
-                    )
-                watermark = scan_watermarks.get(username)
-                source_retries = retries.get(source_key, [])
-                # Checked before the incomplete-scan branch below on purpose: a
-                # mirror that parsed nothing at all cannot supply first-page IDs
-                # to rebuild a baseline from, so reporting "empty" and keeping
-                # the current watermark beats a rebuild failure it could never
-                # satisfy.  `fetch_status` already folds scan_complete in.
-                if (
-                    fetch_result.fetch_status == SourceStatus.EMPTY
-                    and username in scan_watermarks
-                    and not source_retries
-                ):
-                    result.empty_users.append(username)
-                    result.source_statuses[username] = SourceStatus.EMPTY
-                    self._log_verbose_info(
-                        f"[NitterTweets] 定时检查 {source_label} 返回空结果，保留当前水位"
-                    )
-                    continue
-                if watermark and scanned_status_ids:
-                    boundary_ids = set(watermark)
-                    boundary_index = next(
-                        (
-                            index
-                            for index, status_id in enumerate(scanned_status_ids)
-                            if status_id in boundary_ids
-                        ),
-                        None,
-                    )
-                    if boundary_index is not None:
-                        scanned_status_ids = scanned_status_ids[: boundary_index + 1]
-                        allowed_status_ids = set(scanned_status_ids)
-                        tweets = [
-                            tweet
-                            for tweet in tweets
-                            if str(tweet.status_id or "") in allowed_status_ids
-                        ]
-                incomplete_scan = not fetch_result.scan_complete
-                if incomplete_scan:
-                    if (
-                        not (group.is_tag_group or group.is_list_group)
-                        or username not in scan_watermarks
-                    ):
-                        result.source_statuses[username] = SourceStatus.INCOMPLETE
-                        rebuild_error = "扫描未完整且没有可用旧扫描基准，保留旧水位"
-                        result.baseline_rebuild_failed_users[username] = rebuild_error
-                        logger.warning(
-                            f"[NitterTweets] 定时抓取 {source_label} {rebuild_error}"
-                        )
-                        continue
-
-                    baseline_ids = self._normalize_scan_baseline_ids(
-                        fetch_result.anchor_status_ids
-                    )
-                    if not baseline_ids:
-                        result.source_statuses[username] = (
-                            SourceStatus.BASELINE_REBUILD_FAILED
-                        )
-                        rebuild_error = (
-                            "扫描未完整且当前第一页没有有效状态 ID，保留旧水位"
-                        )
-                        result.baseline_rebuild_failed_users[username] = rebuild_error
-                        logger.warning(
-                            f"[NitterTweets] 定时抓取 {source_label} {rebuild_error}"
-                        )
-                        continue
-
-                    if group.max_tweets_per_check == 0:
-                        await self._commit_baseline_rebuild(
-                            group=group,
-                            username=username,
-                            source_label=source_label,
-                            seen_map=seen_map,
-                            baseline_ids=baseline_ids,
-                            result=result,
-                            outcome_note=(
-                                "未配置单轮推送上限，已自动重建基准并跳过本轮推送，"
-                                "旧积压可能被跳过"
-                            ),
-                        )
-                        continue
-
-                    incomplete_baseline_candidates[username] = PendingBaselineRebuild(
-                        baseline_ids
-                    )
-                plain_text_filtered = fetch_result.plain_text_filtered
-                if skip_plain_text and plain_text_filtered > 0:
-                    group_plain_text_filtered_total += plain_text_filtered
-                    self._log_verbose_info(
-                        f"[NitterTweets] 定时检查 {source_label}: "
-                        f"已过滤 {plain_text_filtered} 条纯文本推文（无作者上传媒体）"
-                    )
-
-                tweets = [tweet for tweet in tweets if tweet.status_id]
-                seen_ids = seen_map.get(username)
-
-                if username not in scan_watermarks:
-                    seed_ids = scanned_status_ids or [
-                        tweet.status_id for tweet in tweets if tweet.status_id
-                    ]
-                    # Tag/search HTML is single-page.  A result that contained
-                    # rows but had every row filtered (pure RT/text/media-only)
-                    # must be marked initialized with an explicit empty
-                    # watermark: leaving it uninitialized would make the next
-                    # eligible tweet look like historical seed data and drop
-                    # the notification.  A genuinely empty response remains
-                    # uninitialized so a transient empty search does not seal
-                    # a whole page as history.
-                    if not seed_ids and (group.is_tag_group or group.is_list_group):
-                        source_kind_label = (
-                            "搜索订阅" if group.is_tag_group else "List 订阅"
-                        )
-                        if (
-                            fetch_result.plain_text_filtered > 0
-                            or fetch_result.retweet_filtered > 0
-                            or fetch_result.html_raw_item_count > 0
-                        ):
-                            await self._set_scan_watermark(
-                                group.group_id,
-                                username,
-                                [],
-                            )
-                            result.initialized_users[username] = 0
-                            result.source_statuses[username] = (
-                                SourceStatus.FILTERED_EMPTY
-                            )
-                            self._log_verbose_info(
-                                f"[NitterTweets] {source_kind_label}首轮结果全部被过滤，"
-                                "已记录空扫描水位: "
-                                f"group={group.group_id}, source={source_label}"
-                            )
-                            continue
-                        result.empty_users.append(username)
-                        result.source_statuses[username] = SourceStatus.EMPTY
-                        logger.warning(
-                            f"[NitterTweets] {source_kind_label}首次抓取为空，未建立订阅源基线: "
-                            f"group={group.group_id}, source={source_label}"
-                        )
-                        continue
-                    await self._rebuild_scan_baseline(
-                        group.group_id,
-                        username,
-                        seen_map,
-                        self._normalize_scan_baseline_ids(full_scanned_status_ids),
-                    )
-                    result.initialized_users[username] = len(seed_ids)
-                    result.source_statuses[username] = SourceStatus.INITIALIZED
-                    self._log_verbose_info(
-                        "[NitterTweets] 首次订阅源已初始化: "
-                        f"group={group.group_id}, source={source_label}, "
-                        f"seen={len(seed_ids)}"
-                    )
-                    continue
-
-                if not isinstance(seen_ids, list):
-                    seen_ids = []
-                retry_ids = {tweet.status_id for _, tweet in source_retries}
-                retry_markers = {
-                    tweet.status_id: tweet.possibly_sensitive
-                    for _, tweet in source_retries
-                }
-                for tweet in tweets:
-                    if tweet.possibly_sensitive is None:
-                        tweet.possibly_sensitive = retry_markers.get(tweet.status_id)
-                tweet_ids = {tweet.status_id for tweet in tweets}
-                tweets = [
-                    *tweets,
-                    *(
-                        tweet
-                        for _, tweet in source_retries
-                        if tweet.status_id not in tweet_ids
-                    ),
-                ]
-                history_cutoff = source_states.get(source_key, (0, 0))[1]
-                recovery_ids = (
-                    await self.storage.get_source_recovery_ids(
-                        group_id, source_key, [tweet.status_id for tweet in tweets]
-                    )
-                    if history_cutoff
-                    else set()
-                )
-                new_tweets, historical_unseen_ids = (
-                    self._select_new_tweets_after_scan_watermark(
-                        tweets,
-                        [*seen_ids, *recovery_ids],
-                        watermark,
-                        history_cutoff=history_cutoff,
-                        retry_ids=retry_ids,
-                    )
-                )
-                if historical_unseen_ids:
-                    result.historical_skipped += len(historical_unseen_ids)
-                    seen_ids = self._merge_seen_ids(historical_unseen_ids, seen_ids)
-                    seen_map[username] = seen_ids
-                    await self.storage.add_seen_ids(
-                        group_id, username, historical_unseen_ids
-                    )
-                    self._log_verbose_info(
-                        "[NitterTweets] 定时检查忽略基准前历史推文: "
-                        f"group={group.group_id}, source={source_label}, "
-                        f"ignored={len(historical_unseen_ids)}"
-                    )
-
-                if new_tweets:
-                    selected_ids = {
-                        tweet.status_id for tweet in new_tweets if tweet.status_id
-                    }
-                    if incomplete_scan:
-                        incomplete_baseline_candidates[username].selected_ids.update(
-                            selected_ids
-                        )
-                    else:
-                        result.source_statuses[username] = SourceStatus.UPDATED
-                        watermark_candidates[username] = (
-                            full_scanned_status_ids,
-                            selected_ids,
-                        )
-                    discovered_batches.append(
-                        PendingTweetBatch(
-                            username=username,
-                            instance=instance,
-                            tweets=new_tweets,
-                            fetched_ids=scanned_status_ids,
-                            seen_ids=seen_ids,
-                            media_only=media_only_effective,
-                            hide_media_text=group.hide_media_text,
-                            omit_status_url=bool(
-                                getattr(group, "omit_status_url", True)
-                            ),
-                            hide_original_when_translated=bool(
-                                getattr(group, "hide_original_when_translated", False)
-                            ),
-                            tweet_index=len(new_tweets),
-                            tweet_total=len(new_tweets),
-                        )
-                    )
-                else:
-                    if incomplete_scan:
-                        result.source_statuses[username] = SourceStatus.INCOMPLETE
-                        self._log_verbose_info(
-                            f"[NitterTweets] 定时检查 {source_label} 扫描未完整，"
-                            "本轮没有可推送候选，等待基准重建"
-                        )
-                        continue
-                    if fetch_result.fetch_status == SourceStatus.EMPTY:
-                        result.empty_users.append(username)
-                        result.source_statuses[username] = SourceStatus.EMPTY
-                        self._log_verbose_info(
-                            f"[NitterTweets] 定时检查 {source_label} 返回空结果，保留当前水位"
-                        )
-                        continue
-                    if fetch_result.fetch_status == SourceStatus.FILTERED_EMPTY:
-                        result.filtered_empty_users.append(username)
-                        result.source_statuses[username] = SourceStatus.FILTERED_EMPTY
-                        self._log_verbose_info(
-                            f"[NitterTweets] 定时检查 {source_label} 的结果全部被过滤，"
-                            "保留当前水位"
-                        )
-                        continue
-                    result.no_new_users.append(username)
-                    result.source_statuses[username] = SourceStatus.NO_NEW
-                    self._log_verbose_info(
-                        f"[NitterTweets] 定时检查无新推文: group={group.group_id}, "
-                        f"source={source_label}"
-                    )
-                    seen_map[username] = self._merge_seen_ids(
-                        scanned_status_ids, seen_ids
-                    )
-                    await self._put_seen_map(group.group_id, seen_map)
-                    if scanned_status_ids:
-                        await self._set_scan_watermark(
-                            group.group_id, username, full_scanned_status_ids
-                        )
-
-            if skip_plain_text and group_plain_text_filtered_total > 0:
-                result.plain_text_filtered = group_plain_text_filtered_total
-                self._log_verbose_info(
-                    "[NitterTweets] 定时检查已过滤纯文本推文: "
-                    f"group={group.group_id}, "
-                    f"filtered={group_plain_text_filtered_total}"
-                )
-
-            candidate_sources = {
-                batch.username: {tweet.status_id for tweet in batch.tweets}
-                for batch in discovered_batches
-            }
-            selected_owners = await self._limit_group_candidates(
-                group, discovered_batches, seen_map, result
-            )
+            candidates = await CandidateStage(self).collect(group, result)
+            discovered_batches = candidates.batches
+            seen_map = candidates.seen_map
+            candidate_sources = candidates.candidate_sources
+            selected_owners = candidates.owners
+            incomplete_baseline_candidates = candidates.incomplete_baseline_candidates
+            watermark_candidates = candidates.watermark_candidates
+            recovering = candidates.recovering
 
             fetch_failures = dict(result.failed_users)
             check_batch_summary = self._format_push_batch_summary(
