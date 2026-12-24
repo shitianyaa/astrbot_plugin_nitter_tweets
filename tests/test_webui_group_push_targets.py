@@ -1,6 +1,6 @@
 """WebUI 分组保存对无效推送目标 / 无效订阅源的回写契约。
 
-前端 draft 会把有效条目与后端隔离的无效条目合并后整体提交；
+前端只提交改过的字段。目标和博主列表变更时合并仍保留的无效项；
 `update_group` 不做 UMO 校验、原样落盘：
 - 提交里包含无效条目 = 显式保留（原文不动，去重/去空仍生效）；
 - 提交里缺失无效条目 = 显式删除。
@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import asyncio
 from copy import deepcopy
-from pathlib import Path
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -26,7 +26,7 @@ from plugin_api.groups import WebUIGroupEditor
 from scheduler.config import SchedulerConfigReader
 from scheduler.subscriptions import sync_import_config_groups
 
-ROOT = Path(__file__).resolve().parents[1]
+from tests.dashboard_node import run_node
 
 
 def test_content_mode_survives_partial_updates_and_can_switch_back():
@@ -957,6 +957,41 @@ def test_dashboard_update_preserves_inactive_mixed_legacy_watch_lists():
     }
     assert groups["mixed_blogger"]["watch_queries"] == ["#space"]
     assert groups["mixed_tag"]["watch_users"] == ["legacy_user"]
+
+
+@pytest.mark.parametrize(
+    "group_type, field, invalid",
+    [("tag", "watch_queries", "[object Object]"), ("list", "watch_lists", "bad-id")],
+)
+@pytest.mark.asyncio
+async def test_dashboard_rename_preserves_invalid_sources_and_times(
+    group_type, field, invalid
+):
+    api, config, _ = _make_group_api(group_type)
+    raw = _group_raw(config)
+    raw[field].append(invalid)
+    raw["daily_check_times"] = ["08:00", "25:00"]
+    original = deepcopy(raw)
+    group = api._serialize_group(api.scheduler.config_reader.schedule_groups()[0])
+    assert group[f"invalid_{field}"]
+    assert group["omit_status_url"] is True
+    payload = json.loads(
+        run_node(
+            "const group = "
+            + json.dumps(group)
+            + """
+        const draft = snapshotGroup(group);
+        draft.name = 'renamed';
+        console.log(JSON.stringify(buildGroupPayload(draft, group)));
+        """
+        )
+    )
+    assert payload == {"group_id": "g", "name": "renamed"}
+    response = await api.update_group(payload)
+    assert response["success"], response
+    assert response["group"]["name"] == "renamed"
+    assert _group_raw(config)[field] == original[field]
+    assert _group_raw(config)["daily_check_times"] == original["daily_check_times"]
 
 
 def test_dashboard_group_serialization_preserves_hide_original_toggle():

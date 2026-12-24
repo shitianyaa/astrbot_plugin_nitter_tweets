@@ -11,6 +11,7 @@ const EDITABLE_FIELDS = [
   "omit_status_url","hide_original_when_translated","max_tweets_per_check",
   "push_targets","watch_users","watch_queries","watch_lists",
 ];
+const INVALID_GROUP_FIELDS = ["invalid_push_targets", "invalid_watch_users", "invalid_watch_queries", "invalid_watch_lists"];
 
 function snapshotGroup(group) {
   if (!group) return null;
@@ -35,10 +36,9 @@ function snapshotGroup(group) {
     } else { snap[f] = group[f] || ""; }
   }
   snap.group_id = group.group_id; snap.group_type = group.group_type;
-  // 服务器隔离的无效条目：随 draft 一起回写（update_group 原样落盘），
-  // 否则保存任意字段都会把配置里的无效条目静默清除
-  snap.invalid_push_targets = Array.isArray(group.invalid_push_targets) ? [...group.invalid_push_targets] : [];
-  snap.invalid_watch_users = Array.isArray(group.invalid_watch_users) ? [...group.invalid_watch_users] : [];
+  for (const field of INVALID_GROUP_FIELDS) {
+    snap[field] = Array.isArray(group[field]) ? [...group[field]] : [];
+  }
   return snap;
 }
 
@@ -56,14 +56,23 @@ function flashInputError(input, errNode, message) {
   }
 }
 
-/* 保存 payload：无效条目按原文随有效列表一起回写（update_group 不做 UMO 校验、
-   原样落盘），落实"完整重建、保留畸形条目"的写回语义；显式删除 = 从列表移除 */
-function buildGroupPayload(d) {
-  return {
-    ...d,
-    push_targets: [...(d.push_targets || []), ...(d.invalid_push_targets || [])],
-    watch_users: [...(d.watch_users || []), ...(d.invalid_watch_users || [])],
-  };
+// 只有目标和博主列表接受原样写回的无效项。搜索词和 List 由后端严格校验。
+function buildGroupPayload(d, serverGroup) {
+  const base = snapshotGroup(serverGroup);
+  const payload = base ? { group_id: d.group_id } : { ...d };
+  const changed = field => !base || JSON.stringify(d[field]) !== JSON.stringify(base[field]);
+  for (const field of EDITABLE_FIELDS) {
+    if (field === "push_targets" || field === "watch_users") {
+      const invalid = `invalid_${field}`;
+      if (changed(field) || changed(invalid)) payload[field] = [...(d[field] || []), ...(d[invalid] || [])];
+    } else if (base && changed(field)) payload[field] = d[field];
+  }
+  return payload;
+}
+
+function dailyTimesError(times) {
+  return times.some(t => !/^([01]\d|2[0-3]):[0-5]\d$/.test(t))
+    ? "每日检查时间无效，请按 HH:MM 填写，多个时间用逗号分隔。" : "";
 }
 
 function syncGroupDrafts() {
@@ -88,7 +97,7 @@ function draftJson(d) {
   return json;
 }
 
-function isGroupDirty(groupId) {
+function hasGroupDraftChanges(groupId) {
   const g = state.groups.find(x => x.group_id === groupId);
   const d = state.groupDrafts[groupId];
   if (!g || !d) return false;
@@ -97,7 +106,11 @@ function isGroupDirty(groupId) {
     snapJson = JSON.stringify(snapshotGroup(g));
     groupSnapJsonCache.set(g, snapJson);
   }
-  return snapJson !== draftJson(d) || hasPendingBlacklist(groupId);
+  return snapJson !== draftJson(d);
+}
+
+function isGroupDirty(groupId) {
+  return hasGroupDraftChanges(groupId) || hasPendingBlacklist(groupId);
 }
 
 let groupListRenderPending = false;
@@ -123,11 +136,14 @@ function updateDraft(groupId, field, val) {
 /* --------------------------------------------------------------------------
    Group List（含健康徽标：服务端 attention_items + 无效条目计数）
    -------------------------------------------------------------------------- */
-function groupHealthInfo(g) {
+function groupHealthInfo(g, draft = g) {
   const attention = Array.isArray(g.attention_items) ? g.attention_items : [];
-  const invalidCount = (g.invalid_push_targets?.length || 0) + (g.invalid_watch_users?.length || 0);
-  const count = attention.length + invalidCount;
-  const titles = attention.map(i => i.title || "").filter(Boolean);
+  // 服务端的无效条目提醒与草稿隔离区是同一批问题，只按条目计一次。
+  const other = attention.filter(i => !INVALID_GROUP_FIELDS.includes(i.key));
+  const invalidCount = INVALID_GROUP_FIELDS.reduce((n, key) => n + (draft[key]?.length || 0), 0);
+  const count = other.length + invalidCount;
+  const titles = other.map(i => i.title || "").filter(Boolean);
+  if (invalidCount) titles.unshift(`${invalidCount} 个无效条目`);
   return {
     count,
     title: count
@@ -161,7 +177,7 @@ function groupCard(g, expandedChecks) {
   else if (!control) pushStatus = "推送状态暂不可用";
   else if (!scheduler.running) pushStatus = "调度器未启动";
 
-  const dirty = isGroupDirty(g.group_id);
+  const dirtyLabel = hasGroupDraftChanges(g.group_id) ? "未保存" : hasPendingBlacklist(g.group_id) ? "黑名单未保存" : "";
   const isTag = g.group_type === "tag";
   const isList = g.group_type === "list";
   const typeLabel = isTag ? "关键词搜索" : isList ? "List 列表" : "博主订阅";
@@ -178,7 +194,7 @@ function groupCard(g, expandedChecks) {
   const sensitiveFilter = g.filter_sensitive_available === false
     ? "仅 Nitter 对新推文不生效"
     : (d.filter_sensitive_enabled ? "已开启" : "已关闭");
-  const health = groupHealthInfo(g);
+  const health = groupHealthInfo(g, d);
   const preview = sources.slice(0, 8);
   // 无效条目隔离区：tag/list 分组的无效项由后端放在 invalid_watch_queries/lists，
   // 旧代码只处理了 invalid_watch_users，这里按分组类型补齐。
@@ -188,12 +204,12 @@ function groupCard(g, expandedChecks) {
       ? (d.invalid_watch_lists || [])
       : (d.invalid_watch_users || []);
 
-  return h("div", { class: `group-card${dirty ? " dirty" : ""}` }, [
+  return h("div", { class: `group-card${dirtyLabel ? " dirty" : ""}` }, [
     h("div", { class: "gc-header" }, [
       h("div", { class: "gc-title" }, [
         h("span", { class: "gc-title-text", text: d.name || g.name }),
         h("span", { class: "gc-type-tag", text: typeLabel }),
-        dirty ? h("span", { class: "badge badge-warn", text: "未保存" }) : null,
+        dirtyLabel ? h("span", { class: "badge badge-warn", text: dirtyLabel }) : null,
       ]),
       h("span", {
         class: "gc-badge " + (pushStatus === "运行中" ? "active" : "disabled"),
@@ -224,7 +240,7 @@ function groupCard(g, expandedChecks) {
         ]),
       ]),
       h("div", { class: "gc-chips", style: { marginTop: "6px" } },
-        preview.length
+        preview.length || invalidSources.length
           ? [
               ...preview.map(v => h("span", { class: "chip-entity", title: v }, [
                 h("span", { text: isTag ? v : (isList ? `List:${v}` : `@${v}`) }),
@@ -476,20 +492,21 @@ function openGroupSheet(gid) {
         h("label", { class: "field" }, [
           h("span", { text: "每日检查时间" }),
           h("input", {
-            type: "text", placeholder: "08:00, 20:00",
+            type: "text", placeholder: "08:00, 20:00", "aria-describedby": "dailyTimesHint",
             value: (d.daily_check_times || []).join(", "),
             onInput: e => {
-              const tokens = e.target.value.split(/[,，\s]+/).filter(Boolean);
-              const valid = tokens
-                .filter(t => /^([01]?\d|2[0-3]):[0-5]\d$/.test(t))
-                .map(t => (t.length === 4 ? "0" + t : t));
+              // 保留非法输入供保存前校验，只有主动留空才关闭每日检查。
+              const raw = e.target.value.trim();
+              const times = raw.split(/[,，\s]+/).filter(Boolean)
+                .map(t => t.replace("：", ":").replace(/^(\d):/, "0$1:"));
+              if (raw && !times.length) times.push(raw);
+              const error = dailyTimesError(times);
               const hint = document.getElementById("dailyTimesHint");
               if (hint) {
-                const dropped = tokens.length !== valid.length;
-                hint.textContent = dropped ? "已忽略无效时间，请按 HH:MM 填写" : "";
-                hint.style.display = dropped ? "" : "none";
+                hint.textContent = error;
+                hint.style.display = error ? "" : "none";
               }
-              updateDraft(gid, "daily_check_times", valid);
+              updateDraft(gid, "daily_check_times", times);
             },
           }),
           h("span", { class: "hint-line", text: "多个时间用逗号分隔，留空关闭。" }),
@@ -531,7 +548,7 @@ function openGroupSheet(gid) {
         contentSelect,
         h("span", { class: "hint-line", text: "选「仅媒体」时不发正文和译文；「不含文字」连作者名、链接和提示也不发，没可用媒体就不发。QQ 合并转发设置仍生效。" }),
       ]),
-      toggleRow(d.omit_status_url, "去除推文链接", v => updateDraft(gid, "omit_status_url", v)),
+      toggleRow(!d.omit_status_url, "附带推文链接", v => updateDraft(gid, "omit_status_url", !v)),
     ]),
     h("section", { class: "vstack group-editor-section" }, [
       h("h3", { class: "section-head", text: "翻译" }),
@@ -585,8 +602,8 @@ function refreshSheetSaveState() {
   if (!btn) return;
   const dirty = sheetHasDraftChanges();
   btn.disabled = !dirty || state.actionBusy;
-  btn.textContent = dirty ? "保存" : "已保存";
   const gid = state.selectedGroupId;
+  btn.textContent = !dirty ? "已保存" : hasGroupDraftChanges(gid) ? "保存" : "保存黑名单";
   const g = state.groups.find(x => x.group_id === gid);
   const d = state.groupDrafts[gid];
   if (els.sheetTitle && g) {
@@ -1029,19 +1046,28 @@ function renderTargetBlacklist(group, draft) {
   return box;
 }
 
-/* 页脚保存的收尾步骤：把该分组抽屉里累计的黑名单增删按 target 合并落库。
-   任一 target 失败即抛错（withAction 统一提示），pending 保留供重试。 */
+/* 每个目标独立落库。成功后立即更新本地基线，失败时只留下未完成的目标。 */
 async function flushPendingBlacklists(gid) {
   const rec = state.pendingBlacklists[gid];
   if (!rec) return;
+  let saved = 0;
   for (const [target, p] of Object.entries(rec)) {
-    if (!p.adds.length && !p.removes.length) continue;
+    if (!p.adds.length && !p.removes.length) { delete rec[target]; continue; }
     const serverUsers = [...((state.targetBlacklists.find(r => r.target_umo === target) || {}).blocked_users || [])];
     const removes = new Set(p.removes);
     const merged = [...serverUsers.filter(u => !removes.has(u)), ...p.adds];
-    await apiPost("web/target-blacklists/update", { target_umo: target, blocked_users: merged });
+    let result;
+    try {
+      result = await apiPost("web/target-blacklists/update", { target_umo: target, blocked_users: merged });
+    } catch (err) {
+      const progress = saved ? `已保存 ${saved} 个目标的黑名单。` : "";
+      throw new Error(`${progress}目标 ${target} 的黑名单保存失败（${err.message || "请求失败"}）。再次保存只重试未完成的目标。`, { cause: err });
+    }
+    delete rec[target];
+    saved++;
+    const users = result?.blocked_users ?? merged;
     const rest = state.targetBlacklists.filter(r => r.target_umo !== target);
-    if (merged.length) rest.push({ target_umo: target, blocked_users: merged });
+    if (users.length) rest.push({ target_umo: target, blocked_users: users });
     state.targetBlacklists = rest.sort((a, b) => a.target_umo.localeCompare(b.target_umo));
   }
   delete state.pendingBlacklists[gid];
@@ -1132,45 +1158,57 @@ async function submitCreateGroup() {
 }
 
 async function saveGroup(gid, successText = "分组已保存") {
-  const d = state.groupDrafts[gid]; if (!d) return;
+  const d = state.groupDrafts[gid]; if (!d || state.actionBusy) return;
   const interval = els.sheetBody?.querySelector("#groupInterval");
   if (interval && !interval.reportValidity()) return;
+  if (!hasGroupDraftChanges(gid) && hasPendingBlacklist(gid)) successText = "黑名单已保存";
   await withAction(async () => {
     const editor = els.sheetBody?.querySelector(".group-editor");
     if (editor) editor.inert = true;
+    refreshSheetSaveState();
     try {
       await persistGroupDraft(gid, d);
     } finally {
       if (editor) editor.inert = false;
     }
-  }, successText, {
-    reload: false,
-    rerender: () => {
-      markData("groups");
-      markData("overview");
-      refreshGroupSheet(gid);
-    },
-  });
+  }, successText, { reload: false });
+  // withAction 在异常时跳过 rerender，且必须等 actionBusy 复位后才能重新启用保存。
+  markData("groups");
+  refreshGroupSheet(gid);
 }
 
 async function persistGroupDraft(gid, d) {
-  const res = await apiPost("web/groups/update", buildGroupPayload(d));
-  // 黑名单增删随本次保存落库；失败则抛错走统一提示，pending 保留可重试
-  await flushPendingBlacklists(gid);
-  delete state.groupDrafts[gid];
-  delete state.targetProbeResults[gid];
-  if (res?.group) {
-    // update 响应自带最新分组（与 web/groups 同一序列化），原位替换省一次拉取
-    state.groups = state.groups.map(g => (g.group_id === res.group.group_id ? res.group : g));
-    try {
-      await reloadOverviewData();
-    } catch (err) {
-      await reloadGroupState();
-    }
-  } else {
-    await reloadGroupState();
+  const serverGroup = state.groups.find(g => g.group_id === gid);
+  const payload = buildGroupPayload(d, serverGroup);
+  if (payload.daily_check_times) {
+    const error = dailyTimesError(payload.daily_check_times);
+    if (error) throw new Error(error);
   }
-  syncGroupDrafts();
+  const saveFields = Object.keys(payload).some(key => key !== "group_id");
+  let needsReload = false;
+  if (saveFields) {
+    const res = await apiPost("web/groups/update", payload);
+    // 在黑名单请求之前确认分组。旧响应缺少 group 时先用已提交草稿，再拉取权威值。
+    const saved = res?.group || { ...serverGroup, ...d };
+    needsReload = !res?.group;
+    state.groups = state.groups.map(g => g.group_id === gid ? saved : g);
+    state.groupDrafts[gid] = snapshotGroup(saved);
+    delete state.targetProbeResults[gid];
+  }
+  try {
+    await flushPendingBlacklists(gid);
+  } catch (err) {
+    if (!saveFields) throw err;
+    throw new Error(`分组已保存。${err.message}`, { cause: err });
+  } finally {
+    // 概览刷新失败不应掩盖逐目标保存结果。
+    try {
+      if (needsReload) await reloadGroupState();
+      else await reloadOverviewData();
+    } catch {
+      showAlert("保存后的数据刷新失败，请稍后刷新。", "warn");
+    }
+  }
 }
 
 function confirmDeleteGroup(gid) {

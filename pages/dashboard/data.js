@@ -78,7 +78,7 @@ async function reloadGroupState() {
   // 重建：不然服务器侧的变更被旧快照锁死——草稿与新数据永久对不上，假 dirty
   // 常驻，分组页自动刷新失效，保存还会把旧值写回。编辑过的草稿原样保留。
   const cleanGids = new Set(
-    state.groups.filter(g => !isGroupDirty(g.group_id)).map(g => g.group_id),
+    state.groups.filter(g => !hasGroupDraftChanges(g.group_id)).map(g => g.group_id),
   );
   state.groups = groups.groups || [];
   state.targetBlacklists = blacklists.target_blacklists || [];

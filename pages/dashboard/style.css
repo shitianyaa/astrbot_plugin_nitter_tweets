@@ -935,6 +935,13 @@ a:hover { text-decoration: underline; }
 .config-fields { display: flex; flex-direction: column; gap: 10px; }
 /* 字段项实际挂在新滚动容器里，卡片间隔跟容器走（所有断点） */
 .config-fields-scroll { display: flex; flex-direction: column; gap: 10px; }
+.config-section { display: flex; flex: none; flex-direction: column; gap: 10px; }
+.config-section + .config-section { margin-top: 12px; }
+.config-section > h4 {
+  display: flex; align-items: center; gap: 12px;
+  margin: 0; font-size: 14px; font-weight: 600;
+}
+.config-section > h4::after { content: ""; flex: 1; border-top: 1px solid var(--border); }
 
 /* 桌面端：配置页改「框架固定 + 仅字段列表滚动」——操作条/侧栏/分组标题
    全部不动，页级不再滚动，消除滚动时的整体抖动。高度 = 视口 - 顶栏

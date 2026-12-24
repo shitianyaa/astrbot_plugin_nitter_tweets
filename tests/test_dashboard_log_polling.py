@@ -1,30 +1,15 @@
 """Execute the real dashboard polling code against delayed fake API replies."""
 
-from pathlib import Path
-import shutil
-import subprocess
-
-import pytest
-
-
-ROOT = Path(__file__).resolve().parents[1]
+from tests.dashboard_node import run_node
 
 
 def test_log_channels_ignore_late_success_failure_and_cleanup():
-    node = shutil.which("node")
-    if not node:
-        pytest.skip("Node is required for dashboard behavior checks")
-    source = (ROOT / "pages/dashboard/ui.js").read_text(encoding="utf-8")
-    polling = source[
-        source.index("let logsInFlight = null;") : source.index("function initTheme()")
-    ]
-    harness = r"""
-const assert = require("node:assert/strict");
+    run_node(
+        r"""
 const state = { logs: [], logsLevel: "main", logsAfterSeq: 0, logsMax: 0, logsTimer: 0, logsSession: "" };
 const pending = [];
 const timers = new Map();
 let timerId = 0;
-const LOG_POLL_MS = 3000;
 function apiGet(path, params) {
   assert.equal(path, "web/logs");
   return new Promise((resolve, reject) => pending.push({ params, resolve, reject }));
@@ -35,8 +20,6 @@ function setInterval(fn) { timers.set(++timerId, fn); return timerId; }
 function clearInterval(id) { timers.delete(id); }
 const response = (level, seq, session = "session") => ({ level, session_id: session, next_seq: seq + 1, max_entries: 2, entries: [{ seq, level: level === "debug" ? "debug" : "info", lines: [level] }] });
 const tick = () => new Promise(resolve => setImmediate(resolve));
-"""
-    scenarios = r"""
 (async () => {
   const main = reloadLogs({ reset: true });
   const debug = setLogsLevel("debug");
@@ -109,16 +92,7 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
   startLogPolling();
   assert.notEqual(state.logsTimer, timer);
   stopLogPolling();
-  console.log("log polling behavior passed");
-})().catch(error => { console.error(error); process.exitCode = 1; });
-"""
-    result = subprocess.run(
-        [node],
-        input=harness + polling + scenarios,
-        text=True,
-        capture_output=True,
-        timeout=15,
-        cwd=ROOT,
+})()
+""",
+        ("ui.js",),
     )
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "log polling behavior passed" in result.stdout
