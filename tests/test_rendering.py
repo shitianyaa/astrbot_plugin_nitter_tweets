@@ -1,21 +1,32 @@
-"""Tweet message layout: TG author link, URL policy, empty body, block order."""
+"""推文排版、渲染接口与作者显示。"""
 
 from __future__ import annotations
 
+import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from rendering.tweets import TweetMessageRenderer as R
+import rendering
+from media_support.html_backend.parser import parse_timeline_html
+from rendering import (
+    TweetMessageRenderer,
+    components,
+    formatting,
+    forward_nodes,
+    tweets,
+)
+from shared import TweetItem, TweetMedia, TweetQuote, file_uri
 from shared.utils import (
-    TweetItem,
-    TweetQuote,
     normalize_external_links,
     restore_nitter_links,
     strip_external_links,
 )
 from storage.sqlite_serde import SQLiteSerdeMixin
+from tests.scheduler_test_helpers import make_tweet
+
+# 推文排版与链接
 
 
 def _tw(**kw):
@@ -37,7 +48,7 @@ def _tw(**kw):
 
 
 def test_telegram_footer_has_explicit_status_link():
-    out = R.format_tweet(
+    out = TweetMessageRenderer.format_tweet(
         0,
         "nasa",
         _tw(),
@@ -52,7 +63,7 @@ def test_telegram_footer_has_explicit_status_link():
 
 
 def test_telegram_header_escapes_author_markdown():
-    out = R.format_tweet(
+    out = TweetMessageRenderer.format_tweet(
         0,
         "ignored",
         _tw(
@@ -74,15 +85,17 @@ def test_telegram_author_is_escaped_without_a_status_entry(with_status_url):
     )
     kwargs = {"omit_status_url": with_status_url, "link_style": "telegram_md"}
 
-    text = R.format_tweet(0, "ignored", tweet, **kwargs)
-    components = R().build_media_only_components("ignored", tweet, **kwargs)
+    text = TweetMessageRenderer.format_tweet(0, "ignored", tweet, **kwargs)
+    components = TweetMessageRenderer().build_media_only_components(
+        "ignored", tweet, **kwargs
+    )
 
     assert text.splitlines()[0] == r"**@real\_user\_name**"
     assert components[0].text == r"@real\_user\_name"
 
 
 def test_omit_false_keeps_inline_urls_and_footer_link():
-    out = R.format_tweet(
+    out = TweetMessageRenderer.format_tweet(
         0,
         "nasa",
         _tw(
@@ -98,7 +111,7 @@ def test_omit_false_keeps_inline_urls_and_footer_link():
 
 
 def test_omit_false_restores_current_nitter_short_links():
-    out = R.format_tweet(
+    out = TweetMessageRenderer.format_tweet(
         0,
         "nasa",
         _tw(
@@ -124,10 +137,10 @@ def test_omit_status_url_only_hides_generated_status_link(link_style):
         translation="Guide: https://example.net/start.",
     )
 
-    shown = R.format_tweet(
+    shown = TweetMessageRenderer.format_tweet(
         1, "nasa", tweet, link_style=link_style, omit_status_url=False
     )
-    hidden = R.format_tweet(
+    hidden = TweetMessageRenderer.format_tweet(
         1, "nasa", tweet, link_style=link_style, omit_status_url=True
     )
 
@@ -141,10 +154,10 @@ def test_omit_status_url_only_hides_generated_status_link(link_style):
 def test_media_warning_keeps_only_one_generated_status_link(link_style):
     warning = "视频/GIF 下载失败"
     tweet = _tw(media_warnings=[warning])
-    shown = R.format_tweet(
+    shown = TweetMessageRenderer.format_tweet(
         0, "nasa", tweet, omit_status_url=False, link_style=link_style
     )
-    hidden = R.format_tweet(
+    hidden = TweetMessageRenderer.format_tweet(
         0, "nasa", tweet, omit_status_url=True, link_style=link_style
     )
 
@@ -168,7 +181,7 @@ def test_quote_layout_and_platform_links(link_style, omit_status_url):
             "https://x.com/quoted/status/2",
         ),
     )
-    text = R.format_tweet(
+    text = TweetMessageRenderer.format_tweet(
         0, "nasa", tweet, omit_status_url=omit_status_url, link_style=link_style
     )
     if link_style == "plain":
@@ -207,7 +220,7 @@ def test_onebot_direct_and_raw_merged_messages_use_same_translated_repost_layout
         SQLiteSerdeMixin._serialize_tweet(tweet)
     )
     assert restored == tweet
-    renderer = R(send_batch_summary_enabled=False)
+    renderer = TweetMessageRenderer(send_batch_summary_enabled=False)
     direct = renderer.build_direct_tweet_components(
         0, "reader", restored, omit_status_url=omit_status_url
     )[0].text
@@ -229,7 +242,10 @@ def test_old_history_without_repost_author_and_quote_metadata_remains_sendable()
     tweet = SQLiteSerdeMixin._deserialize_tweet(
         '{"text":"Original text","link":"https://x.com/author/status/1","is_retweet":true}'
     )
-    assert R.format_tweet(0, "author", tweet) == "🔁 转推\n@author\n\nOriginal text"
+    assert (
+        TweetMessageRenderer.format_tweet(0, "author", tweet)
+        == "🔁 转推\n@author\n\nOriginal text"
+    )
 
 
 @pytest.mark.parametrize("link_style", ["plain", "telegram_md", "qq_official_md"])
@@ -243,7 +259,7 @@ def test_repost_header_and_footer(link_style, omit_status_url):
         published="2026-12-06 07:30:18",
         text="hello",
     )
-    text = R.format_tweet(
+    text = TweetMessageRenderer.format_tweet(
         0, "Boss_rabbit", tweet, omit_status_url=omit_status_url, link_style=link_style
     )
     if link_style == "plain":
@@ -263,7 +279,7 @@ def test_passive_preview_keeps_links_and_adjacent_text_in_onebot_node():
     next_line = "Three.js 和 https://en.wikipedia.org/wiki/Primer_(film)"
     tweet = _tw(text=f"{body}\n{next_line}")
 
-    nodes = R().build_nodes_for_uin(
+    nodes = TweetMessageRenderer().build_nodes_for_uin(
         uin="10001", username="nasa", instance="status-link", tweets=[tweet]
     )
     text = "".join(
@@ -281,19 +297,21 @@ def test_passive_preview_keeps_links_and_adjacent_text_in_onebot_node():
 )
 def test_empty_body_omits_placeholder(link_style, heading):
     tweet = _tw(text="   ", translation="")
-    out = R.format_tweet(0, "nasa", tweet, omit_status_url=True, link_style=link_style)
+    out = TweetMessageRenderer.format_tweet(
+        0, "nasa", tweet, omit_status_url=True, link_style=link_style
+    )
     assert out == f"{heading} · 2026-07-23 12:00"
 
 
 def test_plain_translation_preserves_original_paragraphs():
     tweet = _tw(text="Hello\n\n#space https://t.co/abc world", translation="你好世界")
-    assert R.format_tweet(0, "nasa", tweet) == (
+    assert TweetMessageRenderer.format_tweet(0, "nasa", tweet) == (
         "@nasa · 2026-07-23 12:00 · 译文\n\n你好世界\n\n原文\n" + tweet.text
     )
 
 
 def test_plain_hide_original_only_translation_body():
-    out = R.format_tweet(
+    out = TweetMessageRenderer.format_tweet(
         0,
         "nasa",
         _tw(translation="你好世界"),
@@ -310,7 +328,7 @@ def test_plain_hide_original_only_translation_body():
 
 
 def test_hide_original_without_translation_keeps_body():
-    out = R.format_tweet(
+    out = TweetMessageRenderer.format_tweet(
         0,
         "nasa",
         _tw(),
@@ -326,7 +344,7 @@ def test_hide_original_without_translation_keeps_body():
 @pytest.mark.parametrize("hidden", [False, True])
 def test_identical_translation_shows_body_once(link_style, hidden):
     tweet = _tw(text="Hello", translation="Hello", published="")
-    text = R.format_tweet(
+    text = TweetMessageRenderer.format_tweet(
         0, "nasa", tweet, link_style=link_style, hide_original_when_translated=hidden
     )
     assert text == ("@nasa" if link_style == "plain" else "**@nasa**") + "\n\nHello"
@@ -342,7 +360,9 @@ def test_translated_repost_with_quote_and_missing_metadata(link_style):
         published="",
         quote=TweetQuote("", "one\n\n*two*", ""),
     )
-    out = R.format_tweet(0, "nasa", tweet, link_style=link_style, omit_status_url=False)
+    out = TweetMessageRenderer.format_tweet(
+        0, "nasa", tweet, link_style=link_style, omit_status_url=False
+    )
     assert out == (
         "🔁 **@reader** 转推  \n**@nasa** · 译文\n\n下一站\n\n**原文**\n\nNext stop\n\n"
         "**引用**\n\n> one\n>\n> \\*two\\*\n\n[查看本帖](https://x.com/nasa/status/1)"
@@ -366,7 +386,7 @@ def test_plain_media_only_no_empty_placeholder():
         x_url="https://x.com/u/status/1",
         link="https://x.com/u/status/1",
     )
-    out = R.format_tweet(
+    out = TweetMessageRenderer.format_tweet(
         0,
         "u",
         tw,
@@ -383,7 +403,7 @@ def test_plain_media_only_no_empty_placeholder():
 
 def test_telegram_translation_and_original_before_footer():
     tweet = _tw(translation="你好世界")
-    out = R.format_tweet(
+    out = TweetMessageRenderer.format_tweet(
         0, "nasa", tweet, omit_status_url=False, link_style="telegram_md"
     )
     assert out == (
@@ -396,7 +416,7 @@ def test_telegram_translation_and_original_before_footer():
 @pytest.mark.parametrize("omit_status_url", [False, True])
 def test_missing_time_leaves_no_extra_line(link_style, omit_status_url):
     tweet = _tw(published="", text="hello")
-    out = R.format_tweet(
+    out = TweetMessageRenderer.format_tweet(
         0, "nasa", tweet, link_style=link_style, omit_status_url=omit_status_url
     )
     byline = "@nasa" if link_style == "plain" else "**@nasa**"
@@ -411,7 +431,7 @@ def test_missing_time_leaves_no_extra_line(link_style, omit_status_url):
 @pytest.mark.parametrize("omit_status_url", [True, False])
 def test_media_only_telegram_header_respects_omit_status_url(omit_status_url):
     tweet = _tw()
-    r = R(send_image_attachments=True, send_video_attachments=False)
+    r = TweetMessageRenderer(send_image_attachments=True, send_video_attachments=False)
     comps = r.build_media_only_components(
         "nasa",
         tweet,
@@ -431,7 +451,7 @@ def test_build_direct_components_strips_source_instance_links():
         text="Check status at https://nitter.example.com/nasa/status/123 and extern https://example.com/page",
         media=[],
     )
-    r = R(send_image_attachments=False, send_video_attachments=False)
+    r = TweetMessageRenderer(send_image_attachments=False, send_video_attachments=False)
     comps = r.build_direct_components(
         username="nasa",
         instance="https://nitter.example.com",
@@ -450,7 +470,7 @@ def test_build_nodes_for_uin_strips_source_instance_links():
         text="Check status at https://nitter.example.com/nasa/status/123 and extern https://example.com/page",
         media=[],
     )
-    r = R(send_image_attachments=False, send_video_attachments=False)
+    r = TweetMessageRenderer(send_image_attachments=False, send_video_attachments=False)
     nodes = r.build_nodes_for_uin(
         uin="10001",
         username="nasa",
@@ -545,7 +565,7 @@ def test_pure_media_renderer_has_no_text_in_direct_or_forward_content():
 
 def test_forward_nodes_merge_images_into_tweet_node():
     tweet = _tw(media=[_img_media(), _img_media("b.jpg")])
-    r = R(send_image_attachments=True, send_video_attachments=False)
+    r = TweetMessageRenderer(send_image_attachments=True, send_video_attachments=False)
     nodes = r.build_nodes_for_uin(
         uin="10000", username="nasa", instance="", tweets=[tweet]
     )
@@ -570,7 +590,7 @@ def test_forward_node_identity_prefers_tweet_author():
             link="https://x.com/cat_b/status/2",
         ),
     ]
-    r = R(send_image_attachments=False, send_video_attachments=False)
+    r = TweetMessageRenderer(send_image_attachments=False, send_video_attachments=False)
     nodes = r.build_nodes_for_uin(
         uin="10000", username="q:cats", instance="", tweets=tweets
     )
@@ -580,7 +600,7 @@ def test_forward_node_identity_prefers_tweet_author():
 
 def test_forward_video_keeps_own_node_with_author_identity():
     tweet = _tw(media=[_img_media(), _vid_media()])
-    r = R(send_image_attachments=True, send_video_attachments=True)
+    r = TweetMessageRenderer(send_image_attachments=True, send_video_attachments=True)
     nodes = r.build_nodes_for_uin(
         uin="10000", username="nasa", instance="", tweets=[tweet]
     )
@@ -597,7 +617,7 @@ def test_forward_video_keeps_own_node_with_author_identity():
 @pytest.mark.parametrize("omit_status_url", [False, True])
 def test_forward_exclude_videos_notice_stays_in_tweet_node(omit_status_url):
     tweet = _tw(media=[_vid_media()])
-    r = R(send_image_attachments=True, send_video_attachments=True)
+    r = TweetMessageRenderer(send_image_attachments=True, send_video_attachments=True)
     nodes = r.build_nodes_for_uin(
         uin="10000",
         username="nasa",
@@ -627,7 +647,7 @@ def test_forward_exclude_videos_notice_stays_in_tweet_node(omit_status_url):
 
 def test_video_disabled_notice_keeps_disabled_wording():
     tweet = _tw(media=[_vid_media()])
-    r = R(send_image_attachments=True, send_video_attachments=False)
+    r = TweetMessageRenderer(send_image_attachments=True, send_video_attachments=False)
     nodes = r.build_nodes_for_uin(
         uin="10000",
         username="nasa",
@@ -647,7 +667,7 @@ def test_video_omitted_notice_uses_failed_wording():
         x_url="https://x.com/nasa/status/1",
         link="https://x.com/nasa/status/1",
     )
-    r = R(send_image_attachments=True, send_video_attachments=True)
+    r = TweetMessageRenderer(send_image_attachments=True, send_video_attachments=True)
     comps = r.build_video_omitted_notice_components([tweet])
     assert len(comps) == 1
     text = getattr(comps[0], "text", "")
@@ -662,7 +682,7 @@ def test_merged_onebot_nodes_merge_images_and_use_author_identity():
         link="https://x.com/cat_a/status/1",
         media=[_img_media(), _img_media("b.jpg")],
     )
-    r = R(send_image_attachments=True, send_video_attachments=False)
+    r = TweetMessageRenderer(send_image_attachments=True, send_video_attachments=False)
     nodes = r.build_merged_onebot_nodes_for_uin(10000, [("q:cats", "", [tweet])])
     # Merged builders always lead with a header node.
     assert len(nodes) == 2
@@ -674,7 +694,7 @@ def test_merged_onebot_nodes_merge_images_and_use_author_identity():
 
 def test_onebot_nodes_merge_images_and_use_author_identity():
     tweet = _tw(media=[_img_media()])
-    r = R(send_image_attachments=True, send_video_attachments=False)
+    r = TweetMessageRenderer(send_image_attachments=True, send_video_attachments=False)
     event = SimpleNamespace(get_self_id=lambda: "10001", get_sender_id=lambda: None)
     nodes = r.build_onebot_nodes(event, "nasa", "", [tweet])
     assert len(nodes) == 1
@@ -685,7 +705,7 @@ def test_onebot_nodes_merge_images_and_use_author_identity():
 
 def test_merged_nodes_media_only_single_node_with_author():
     tweet = _tw(text="", media=[_img_media()])
-    r = R(send_image_attachments=True, send_video_attachments=False)
+    r = TweetMessageRenderer(send_image_attachments=True, send_video_attachments=False)
     nodes = r.build_merged_nodes_for_uin(
         10000, [("q:cats", "", [tweet])], media_only=True
     )
@@ -697,7 +717,7 @@ def test_merged_nodes_media_only_single_node_with_author():
 
 
 def test_default_omit_preserves_original_and_translation_urls():
-    out = R.format_tweet(
+    out = TweetMessageRenderer.format_tweet(
         1,
         "nasa",
         _tw(
@@ -760,7 +780,7 @@ def test_renderer_normalizes_localhost_quote_links(source, link_style, omit_stat
         translation="Interesting!\n— http://localhost/someone/status/123#m",
         username="nasa",
     )
-    out = R.format_tweet(
+    out = TweetMessageRenderer.format_tweet(
         0,
         "nasa",
         tw,
@@ -841,7 +861,7 @@ def test_strip_external_links_preserves_legitimate_dash_lines():
 
 def test_build_image_node_has_no_repeated_caption():
     """Images ride in the tweet node; the caption text stays single and leading."""
-    renderer = R()
+    renderer = TweetMessageRenderer()
     tweet = _tw()
     tweet.media.append(_img_media())
     components = renderer.build_components(
@@ -872,8 +892,8 @@ def test_build_image_node_has_no_repeated_caption():
 
 @pytest.mark.parametrize("class_call", [False, True], ids=["instance", "class"])
 def test_video_attachment_caption_and_node_contract(class_call):
-    renderer = R()
-    formatter = R if class_call else renderer
+    renderer = TweetMessageRenderer()
+    formatter = TweetMessageRenderer if class_call else renderer
     tweet = _tw()
     caption = formatter.format_video_attachment_text(
         1,
@@ -917,9 +937,297 @@ def test_quote_translation_visibility_after_history_roundtrip(style, body, quote
     )
     assert restored == tweet
     for hide in (True, False):
-        output = R.format_tweet(
+        output = TweetMessageRenderer.format_tweet(
             0, "nasa", restored, link_style=style, hide_original_when_translated=hide
         )
         assert ("MainText" in output) == (not hide or not body)
         assert ("QuoteText" in output) == (not hide or not quoted)
         assert body in output and quoted in output
+
+
+# 渲染模块与兼容接口
+
+
+def test_rendering_reexports_share_the_original_objects():
+    assert rendering.TweetMessageRenderer is tweets.TweetMessageRenderer
+    for name in ("TweetBatch", "format_twitter_trends", "render_source_label"):
+        assert (
+            getattr(rendering, name)
+            is getattr(tweets, name)
+            is getattr(formatting, name)
+        )
+    assert TweetMessageRenderer.format_batch_summary is formatting.format_batch_summary
+    assert TweetMessageRenderer.raw_media is forward_nodes.raw_media
+    assert (
+        formatting.format_twitter_trends(
+            [{"name": " "}, {"name": "Moon", "context": "science"}]
+        )
+        == "🔥 Twitter/X 实时趋势热搜榜\n\n1. Moon (science)\n\n数据来源：FxTwitter / X"
+    )
+
+
+def test_markdown_keeps_balanced_parentheses_and_breaks_qq_link_syntax():
+    url = "https://example.org/a_(b)"
+    assert formatting.split_url_trailing_punctuation(url + ")。") == (url, ")。")
+    text = f"  # a_b [x](y)\n({url})。"
+    expected = "  \\# a\\_b [x]\u200b(y)\n(https://example.org/a_%28b%29)。"
+    assert formatting.qq_official_markdown_text(text) == expected
+    assert TweetMessageRenderer.qq_official_markdown_text(text) == expected
+    link = r"[a\_b](https://example.org/a_%28b%29)"
+    assert formatting.telegram_markdown_link("a_b", url) == link
+    assert TweetMessageRenderer.telegram_markdown_link("a_b", url) == link
+
+
+@pytest.mark.parametrize("style", ["plain", "qq_official_md", "telegram_md"])
+def test_partial_translation_quote_and_summary_overrides(style):
+    tweet = TweetItem(
+        "original https://example.org/a",
+        "https://x.com/a_b/status/7",
+        "",
+        translation="译文",
+        translation_partial=True,
+        quote=TweetQuote(
+            "other", "quoted", "https://x.com/other/status/8", translation="引用译文"
+        ),
+        media=[TweetMedia("image", "photo")],
+    )
+    args = (3, "q:moon", tweet)
+    options = dict(
+        link_style=style, omit_status_url=False, hide_original_when_translated=True
+    )
+    renderer = TweetMessageRenderer(send_batch_summary_enabled=False)
+    full = formatting.format_tweet(*args, **options)
+    short = formatting.format_tweet_with_source(
+        *args, **options, send_batch_summary_enabled=False
+    )
+    assert "译文\nhttps://example.org/a" in full
+    assert "引用译文" in full and "quoted" not in full and "original" not in full
+    assert full.replace("📎 图片 1 张\n\n", "") == short
+    assert "📎 图片 1 张" in full and tweet.x_url in short
+    assert TweetMessageRenderer.format_tweet(*args, **options) == full
+    assert (
+        renderer.format_tweet(*args, **options, send_batch_summary_enabled=True) == full
+    )
+    assert (
+        renderer.format_tweet_with_source(
+            *args, **options, send_batch_summary_enabled=None
+        )
+        == short
+    )
+    assert (
+        TweetMessageRenderer.format_video_attachment_text(
+            *args, **options, send_batch_summary_enabled=False
+        )
+        == short + "\n\n视频/GIF 附件"
+    )
+
+
+@pytest.mark.parametrize(
+    ("key", "label"),
+    [("q:#moon", "搜索「#moon」"), ("list:123", "List 123"), ("", "@unknown")],
+)
+def test_media_only_source_labels_and_hidden_text(key, label):
+    tweet = TweetItem("", "", "")
+    batch = (key, "", [tweet])
+    renderer = TweetMessageRenderer(send_batch_summary_enabled=False)
+    assert (
+        forward_nodes._source_node_name(key)
+        == formatting.render_source_label(key)
+        == label
+    )
+    assert (
+        forward_nodes._author_node_identity(key, tweet)
+        == TweetMessageRenderer._author_node_identity(key, tweet)
+        == label
+    )
+    assert (
+        formatting.format_plain(*batch, media_only=True)
+        == renderer.format_plain(*batch, media_only=True)
+        == label
+    )
+    renderer.hide_media_text = True
+    assert (
+        formatting.format_merged_plain([batch], media_only=True, hide_media_text=True)
+        == renderer.format_merged_plain([batch], media_only=True)
+        == ""
+    )
+    assert (
+        TweetMessageRenderer.format_video_attachment_text(
+            1, key, tweet, media_only=True
+        )
+        == label
+    )
+    assert renderer.format_video_attachment_text(1, key, tweet, media_only=True) == ""
+
+
+def test_group_summary_and_notice_without_summary():
+    tweet = TweetItem("body", "https://x.com/a/status/1", "")
+    batches = [("q:moon", "", [tweet]), ("q:moon", "", [tweet])]
+    renderer = TweetMessageRenderer(send_batch_summary_enabled=False)
+    summary = "📬 space · 1 个搜索订阅 · 2 条新推文"
+    assert (
+        formatting.format_merged_header(batches, "space")
+        == TweetMessageRenderer.format_merged_header(batches, "space")
+        == summary
+    )
+    assert renderer.format_merged_header(batches, batch_summary="override") == ""
+    options = dict(notices=[" ", " notice "], header_text="header")
+    assert (
+        formatting.format_plain(
+            *batches[0], **options, send_batch_summary_enabled=False
+        )
+        == renderer.format_plain(*batches[0], **options)
+        == "⚠️\n- notice\n\n@a\n\nbody"
+    )
+
+
+def test_forward_media_segments_and_component_order():
+    image = TweetMedia("image", "photo", Path("a.jpg"))
+    video = TweetMedia("dynamic", "clip", Path("b.mp4"))
+    tweet = TweetItem("body", "https://x.com/real/status/7", "", media=[image, video])
+    batch = ("list:123", "", [tweet])
+    renderer = TweetMessageRenderer(
+        send_video_attachments=True, send_batch_summary_enabled=False
+    )
+    custom = {"type": "image", "data": {"file": "custom"}}
+
+    def segment(media):
+        return custom if media is image else None
+
+    assert forward_nodes.raw_media(image, segment) is custom
+    fallback = {"type": "video", "data": {"file": file_uri(video.path)}}
+    assert forward_nodes.raw_media(video, segment) == fallback
+    raw = forward_nodes.build_merged_onebot_nodes_for_uin(
+        renderer, 1, [batch], media_segment_builder=segment
+    )
+    assert raw == renderer.build_merged_onebot_nodes_for_uin(
+        1, [batch], media_segment_builder=segment
+    )
+    assert [node["data"]["nickname"] for node in raw] == ["@real", "@real"]
+    assert [node["data"]["content"] for node in raw] == [
+        [forward_nodes.raw_text("@real\n\nbody"), custom],
+        [fallback],
+    ]
+    nodes = forward_nodes.build_nodes_for_uin(renderer, 1, *batch).nodes
+    assert [node.name for node in nodes] == ["@real", "@real"]
+    direct = components.build_direct_components(renderer, *batch)
+    assert direct[0].text == nodes[0].content[0].text == "@real\n\nbody"
+    assert [type(item) for item in direct] == [
+        components.Plain,
+        components.Image,
+        components.Video,
+    ]
+    assert [type(item) for node in nodes for item in node.content] == [
+        type(item) for item in direct
+    ]
+
+
+# 搜索结果作者名
+
+
+def test_display_username_prefers_link_author_for_query_keys():
+    tweet = TweetItem(
+        text="body text here",
+        link="https://x.com/AuthorName/status/42",
+        published="",
+    )
+    assert TweetMessageRenderer.display_username("#tagquery", tweet) == "AuthorName"
+    assert TweetMessageRenderer.display_username("q:#tagquery", tweet) == "AuthorName"
+    assert TweetMessageRenderer.display_username("AuthorName", tweet) == "AuthorName"
+    explicit_author = SimpleNamespace(username="realuser")
+    assert TweetMessageRenderer.display_username("#标签", explicit_author) == "realuser"
+    assert (
+        TweetMessageRenderer.display_username("q:#tag", explicit_author) == "realuser"
+    )
+
+
+def test_format_tweet_search_query_not_as_author():
+    tweet = TweetItem(
+        text="hello body",
+        link="https://x.com/RealUser/status/99",
+        published="",
+    )
+    text = TweetMessageRenderer.format_tweet(
+        1, "#蔚蓝档案", tweet, omit_status_url=True
+    )
+    assert "@RealUser" in text
+    assert "#蔚蓝档案" not in text.split("原文")[0]
+    assert "hello body" in text
+
+
+def test_format_tweet_telegram_header_has_explicit_link_not_query():
+    tweet = TweetItem(
+        text="visible body for link",
+        link="https://x.com/RealUser/status/99",
+        published="",
+    )
+    text = TweetMessageRenderer.format_tweet(
+        1, "#tag", tweet, link_style="telegram_md", omit_status_url=False
+    )
+    assert text.startswith("**@RealUser**\n\n")
+    assert text.endswith("\n\n[查看原帖](https://x.com/RealUser/status/99)")
+    assert "visible body for link" in text
+    assert not text.startswith("[#tag]")
+
+
+def test_parse_timeline_extracts_body_and_username():
+    html = """
+    <div class="timeline-item ">
+      <a class="tweet-link" href="/SomeUser/status/12345">x</a>
+      <div class="tweet-content media-body" dir="auto">Hello <b>world</b></div>
+    </div>
+    """
+    page = parse_timeline_html(html, "https://nitter.example")
+    assert len(page.tweets) == 1
+    assert page.tweets[0].username == "SomeUser"
+    assert "Hello world" in page.tweets[0].text
+    assert page.tweets[0].status_id == "12345"
+
+
+class MediaOnlyRenderingTest(unittest.TestCase):
+    def test_media_only_renderer_does_not_leak_body_or_link(self):
+        renderer = TweetMessageRenderer(
+            send_image_attachments=True,
+            send_video_attachments=True,
+        )
+        tweet = make_tweet("NASA", "101")
+        tweet.text = "secret body"
+        tweet.translation = "secret translation"
+        tweet.media = [
+            TweetMedia("image", "https://example.test/101.jpg", path=Path("101.jpg"))
+        ]
+
+        text = renderer.format_plain(
+            "NASA",
+            "https://nitter.test",
+            [tweet],
+            media_only=True,
+        )
+
+        self.assertIn("@NASA", text)
+        self.assertNotIn("secret body", text)
+        self.assertNotIn("secret translation", text)
+        self.assertNotIn("https://x.com", text)
+
+    def test_media_only_onebot_video_retry_does_not_leak_link(self):
+        renderer = TweetMessageRenderer(
+            send_image_attachments=True,
+            send_video_attachments=True,
+        )
+        tweet = make_tweet("NASA", "101")
+        tweet.text = "secret body"
+        tweet.media = [
+            TweetMedia("video", "https://example.test/101.mp4", path=Path("101.mp4"))
+        ]
+
+        nodes = renderer.build_merged_onebot_nodes_for_uin(
+            10000,
+            [("NASA", "https://nitter.test", [tweet])],
+            exclude_videos=True,
+            media_only=True,
+        )
+        rendered = repr(nodes)
+
+        self.assertIn("@NASA", rendered)
+        self.assertNotIn("secret body", rendered)
+        self.assertNotIn("https://x.com", rendered)

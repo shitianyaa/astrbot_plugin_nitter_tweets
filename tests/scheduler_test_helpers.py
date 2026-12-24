@@ -4,10 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import types
+import unittest
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from media_support.client import SchedulerFetchResult
+from scheduler import NitterTweetScheduler
 from shared import TweetItem, TweetMedia
+from storage import SQLiteStorage, StorageAdapter
 
 
 def make_tweet(username: str, status_id: str) -> TweetItem:
@@ -456,3 +461,49 @@ class _PartialMergedDeliverySender(_Sender):
         outcome.delivery_error = "right split failed"
         outcome.delivered_status_ids = self.delivered_status_ids
         return outcome
+
+
+class SQLiteSchedulerCase(unittest.IsolatedAsyncioTestCase):
+    """同一用例中的多个调度器共用临时数据库，便于模拟重启。"""
+
+    async def asyncSetUp(self):
+        self.temp_dir = TemporaryDirectory()
+        self.schedulers = []
+        db_path = Path(self.temp_dir.name) / "nitter_tweets.db"
+
+        self.storage_patch = patch.object(
+            StorageAdapter,
+            "_init_sqlite",
+            return_value=SQLiteStorage(db_path),
+        )
+        self.storage_patch.start()
+
+    async def asyncTearDown(self):
+        for scheduler in self.schedulers:
+            scheduler.storage.close()
+        self.storage_patch.stop()
+        self.temp_dir.cleanup()
+
+    def _create_scheduler(
+        self,
+        config,
+        *,
+        nitter=None,
+        media=None,
+        sender=None,
+        translator=None,
+    ):
+        # Tests that exercise delivery waits can opt in with explicit intervals.
+        config.setdefault("send_target_interval", 0)
+        config.setdefault("send_user_interval", 0)
+        scheduler = NitterTweetScheduler(
+            _Owner(),
+            context=None,
+            config=config,
+            nitter=nitter or _Nitter(),
+            media=media or _Media(),
+            sender=sender or _Sender(),
+            translator=translator or _Translator(),
+        )
+        self.schedulers.append(scheduler)
+        return scheduler

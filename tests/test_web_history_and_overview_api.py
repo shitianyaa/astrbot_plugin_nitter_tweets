@@ -1,15 +1,13 @@
-"""『web/history』状态筛选与『has_media』序列化测试。
+"""WebUI 推送历史、日志与总览统计。
 
-覆盖:
-1. 存储层 status 筛选 —— 基于「每目标最新送达结果」的分组级语义:
-   success=全部目标成功,failed=全部目标失败,partial_failed=存在失败/部分失败但不全是失败
-   (与 _group_history_records 徽章一致,含同一目标重推的去重场景)。
-2. 序列化层 has_media —— 来自记录 tweet 的 media 数组,零 schema 依赖。
+历史筛选按每个目标的最新送达结果汇总，与分组徽章一致。
+媒体标记从历史记录中的推文读取，不依赖额外的表字段。
 """
 
 from __future__ import annotations
 
 import asyncio
+import logging
 import types
 import unittest
 from pathlib import Path
@@ -19,9 +17,15 @@ import pytest
 from quart import Quart
 
 from plugin_api.api_history import WebAPIHistoryMixin
+from plugin_api.api_logs import WebAPILogsMixin
+from plugin_api.api_overview import WebAPIOverviewMixin
+from shared import log_buffer
+from shared.observability import safe_log, safe_task_log
 from shared.utils import TweetItem, TweetMedia
 from storage import SQLiteStorage, StorageAdapter
 from storage.records import PushHistoryRecord, history_author
+
+# 推送历史与重推
 
 GROUP = "default"
 USER = "nasa"
@@ -532,3 +536,317 @@ def test_history_group_exposes_tag_type_for_query_display():
     )
 
     assert grouped[0]["group_type"] == "tag"
+
+
+# 日志接口与脱敏
+
+
+class _LogsAPI(WebAPILogsMixin):
+    """最小宿主替身：只提供 mixin 依赖的 _ok。"""
+
+    @staticmethod
+    def _ok(**payload):
+        return {"success": True, "error": "", **payload}
+
+
+def build_logs(after_seq: int = 0):
+    return asyncio.run(_LogsAPI().build_logs(after_seq))
+
+
+class TestLogsAPI:
+    @pytest.fixture(autouse=True)
+    def _reset_buffer(self):
+        log_buffer.clear()
+        yield
+        log_buffer.clear()
+
+    def test_build_logs_can_read_debug_without_including_main(self):
+        log_buffer.append("info", ["summary"])
+        log_buffer.append("debug", ["process"])
+        payload = asyncio.run(_LogsAPI().build_logs(level="debug"))
+        assert payload["level"] == "debug"
+        assert payload["max_entries"] == log_buffer.MAX_DEBUG_ENTRIES
+        assert [e["lines"] for e in payload["entries"]] == [["process"]]
+        invalid = asyncio.run(_LogsAPI().build_logs(level="invalid"))
+        assert invalid["level"] == "main"
+        assert [e["lines"] for e in invalid["entries"]] == [["summary"]]
+
+    def test_handle_logs_forwards_channel_and_cursor(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from plugin_api.api import NitterWebAPI
+
+        api = object.__new__(NitterWebAPI)
+        captured = {}
+
+        async def build(after_seq, level):
+            captured.update(after_seq=after_seq, level=level)
+            return {"success": True}
+
+        async def response(action):
+            return await action()
+
+        api.build_logs = build
+        api._json_response = response
+        request = SimpleNamespace(args={"after_seq": "7", "level": "debug"})
+        with patch("plugin_api.api.request", request):
+            asyncio.run(api.handle_logs())
+        assert captured == {"after_seq": 7, "level": "debug"}
+
+    def test_build_logs_returns_empty_entries_when_buffer_is_empty(self):
+        payload = build_logs()
+        assert payload["success"] is True
+        assert payload["entries"] == []
+        assert payload["max_entries"] == log_buffer.MAX_ENTRIES
+
+    def test_build_logs_exposes_appended_entries(self):
+        log_buffer.append(logging.INFO, ["任务开始"])
+        log_buffer.append(logging.WARNING, ["实例超时"])
+
+        payload = build_logs()
+        assert [e["level"] for e in payload["entries"]] == ["info", "warning"]
+        assert payload["entries"][0]["lines"] == ["任务开始"]
+        assert [e["seq"] for e in payload["entries"]] == [1, 2]
+
+    def test_build_logs_after_seq_only_returns_new_entries(self):
+        log_buffer.append(logging.INFO, ["one"])
+        log_buffer.append(logging.INFO, ["two"])
+        log_buffer.append(logging.INFO, ["three"])
+
+        payload = build_logs(2)
+        assert [e["lines"][0] for e in payload["entries"]] == ["three"]
+
+    def test_safe_log_writes_sanitized_single_line(self):
+        safe_log(
+            logging.INFO, "media_transport", status="ok", unexpected_secret="hunter2"
+        )
+
+        entries = log_buffer.snapshot()
+        assert len(entries) == 1
+        assert entries[0]["level"] == "info"
+        line = entries[0]["lines"][0]
+        assert line.startswith("[NitterTweets] event=media_transport")
+        assert "status=ok" in line
+        assert "unexpected_secret" not in line
+        assert "hunter2" not in line
+
+    def test_safe_task_log_writes_multiline_block(self):
+        safe_task_log(
+            logging.INFO,
+            "定时检查",
+            group_name="测试分组",
+            group_id="g1",
+            tweet_count=2,
+            sent_count=2,
+        )
+
+        entry = log_buffer.snapshot()[0]
+        assert entry["level"] == "info"
+        assert entry["lines"][0] == "[NitterTweets] 定时检查"
+        joined = "\n".join(entry["lines"])
+        assert "分组名称: 测试分组 (g1)" in joined
+        assert "推文统计" in joined
+
+    def test_safe_task_log_redacts_instance_path(self):
+        safe_task_log(
+            logging.WARNING,
+            "定时检查",
+            instance="http://nitter.internal:8080/secret-path",
+        )
+
+        joined = "\n".join(log_buffer.snapshot()[0]["lines"])
+        assert "secret-path" not in joined
+
+    def test_safe_log_accepts_level_name_strings_including_aliases(self):
+        """字符串级别与别名归一：运行时模块禁 import logging，调用方传名字串。
+
+        "warn" 归一为 warning；未知名字与宿主侧一致降级为 info，缓冲与宿主
+        不允许出现两个不同的级别。
+        """
+        safe_log("warning", "media_transport", status="ok")
+        safe_log("warn", "media_transport", status="ok")
+        safe_log("totally-unknown-level", "media_transport", status="ok")
+
+        entries = log_buffer.snapshot()
+        assert [e["level"] for e in entries] == ["warning", "warning", "info"]
+
+    def test_emit_integer_critical_reaches_buffer_and_host_consistently(
+        self, monkeypatch
+    ):
+        """整数 50 归一为 critical：缓冲与宿主派发用同一级别名。"""
+        from unittest.mock import MagicMock
+
+        from shared.observability import _emit
+
+        mock_logger = MagicMock()
+        monkeypatch.setattr("shared.observability.logger", mock_logger)
+
+        _emit(50, " catastrophic ")
+
+        entries = log_buffer.snapshot()
+        assert [e["level"] for e in entries] == ["critical"]
+        # 宿主要真收到 critical：曾因 _emit 缺 critical 分支而降级成 info，
+        # 缓冲与宿主级别对不上
+        assert mock_logger.critical.call_count == 1
+        assert not mock_logger.info.called
+
+    def test_build_logs_exposes_next_seq_for_cursor_invalidation(self):
+        """接口得吐 next_seq：插件重启后 seq 从 1 重数，前端靠它判定游标失效。"""
+        log_buffer.clear()
+        log_buffer.append(logging.INFO, ["one"])
+        log_buffer.append(logging.INFO, ["two"])
+
+        payload = build_logs(0)
+
+        assert payload["next_seq"] == 3
+        assert payload["max_entries"] == log_buffer.MAX_ENTRIES
+        # 游标追平服务端序号时仍然可用，不该被当成失效
+        assert build_logs(2)["entries"] == []
+        assert log_buffer.next_seq() == 3
+
+    def test_build_logs_exposes_stable_session_id(self):
+        """接口得吐进程级会话标识：插件重启后 seq 从 1 重数，客户端靠它判失效。
+
+        只靠 next_seq 判不出来——重启后若已刷出比旧游标更多的条数，
+        next_seq 会大于游标，看起来完全正常，旧游标以下的日志永远拿不到。
+        """
+        first = build_logs(0)["session_id"]
+        second = build_logs(0)["session_id"]
+
+        assert first
+        assert first == second
+        assert first == log_buffer.session_id()
+
+
+# 总览统计
+
+
+class _OverviewAPI(WebAPIOverviewMixin):
+    """最小宿主替身：只提供 mixin 依赖的 _ok 与 storage。"""
+
+    def __init__(self, storage=None):
+        self.storage = storage
+
+    @staticmethod
+    def _ok(**payload):
+        return {"success": True, "error": "", **payload}
+
+
+class _Storage:
+    def __init__(self, total: int, success: int, *, boom: bool = False):
+        self._total = total
+        self._success = success
+        self._boom = boom
+        self.calls: list[tuple[str, str, str]] = []
+
+    async def count_push_history(self, group_id="", username="", status=""):
+        self.calls.append((group_id, username, status))
+        if self._boom:
+            raise RuntimeError("db locked")
+        return self._success if status == "success" else self._total
+
+
+def push_stats(storage):
+    return asyncio.run(_OverviewAPI(storage)._push_stats_snapshot())
+
+
+def test_push_stats_computes_success_rate():
+    storage = _Storage(total=200, success=150)
+    assert push_stats(storage) == {"total": 200, "success": 150, "success_rate": 0.75}
+    # 两次查询都必须是全量口径（空 group_id / username）
+    assert storage.calls == [("", "", ""), ("", "", "success")]
+
+
+def test_push_stats_rate_is_none_when_no_records():
+    stats = push_stats(_Storage(total=0, success=0))
+    assert stats == {"total": 0, "success": 0, "success_rate": None}
+
+
+def test_push_stats_returns_none_on_storage_failure():
+    assert push_stats(_Storage(total=1, success=1, boom=True)) is None
+
+
+class _Scheduler:
+    def __init__(self, last_check_at=None):
+        self.is_running = True
+        self.schedule_enabled = True
+        self.last_check_at = last_check_at
+        self.config_reader = _ConfigReader()
+
+
+class _ConfigReader:
+    @staticmethod
+    def parse_target_blocked_users():
+        return type("Blocked", (), {"blocked_users": {}})()
+
+
+def _make_overview_api(scheduler, storage=None, config=None):
+    """构造只够 build_overview 跑通的最小宿主替身。"""
+
+    class _PluginStub:
+        class nitter:
+            instances: list[str] = []
+
+        class media:
+            @staticmethod
+            def cache_stats():
+                raise RuntimeError("unused")
+
+    class _API(_OverviewAPI):
+        def __init__(self):
+            self.scheduler = scheduler
+            self.storage = storage or _Storage(0, 0)
+            self.config = config if config is not None else {}
+            self.plugin = _PluginStub()
+
+        def _schedule_groups(self):
+            return []
+
+        def _configured_instances(self):
+            return []
+
+        async def _maintenance_snapshot(self):
+            return {"cache": None, "seen": {"total": 0, "by_group": {}}}
+
+        def _terminology(self):
+            return {}
+
+        def _config_summary(self, *args, **kwargs):
+            return {}
+
+        def _overview_attention_items(self, *args, **kwargs):
+            return []
+
+    return _API()
+
+
+def test_scheduler_state_exposes_last_check_at():
+    """build_overview 把调度器的 last_check_at 透传到 scheduler 段。"""
+    payload = asyncio.run(
+        _make_overview_api(_Scheduler(last_check_at=1792888220.0)).build_overview()
+    )
+    assert payload["scheduler"]["last_check_at"] == 1792888220.0
+    assert payload["push_stats"] == {"total": 0, "success": 0, "success_rate": None}
+
+
+def test_push_control_snapshot_failure_keeps_overview_available():
+    class BrokenControl(_Scheduler):
+        async def push_control_snapshot(self):
+            raise OSError("storage busy")
+
+    payload = asyncio.run(_make_overview_api(BrokenControl()).build_overview())
+    assert payload["success"]
+    assert payload["scheduler"]["push_control"] is None
+    assert payload["counts"]["groups"] == 0
+
+
+def test_scheduler_state_last_check_at_defaults_to_none():
+    class _BareScheduler:
+        is_running = False
+        schedule_enabled = False
+        config_reader = _ConfigReader()
+        # 刻意不定义 last_check_at：老调度器实例也必须能正常出总览
+
+    payload = asyncio.run(_make_overview_api(_BareScheduler()).build_overview())
+    assert payload["scheduler"]["last_check_at"] is None

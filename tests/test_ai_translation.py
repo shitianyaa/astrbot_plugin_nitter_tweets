@@ -1,16 +1,28 @@
-import json
-from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+"""翻译服务选择、批量请求与推文翻译。"""
 
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, Mock
+
+import httpx
 import pytest
 from astrbot.core.exceptions import EmptyModelOutputError
+from astrbot.core.provider.sources.openai_source import ProviderOpenAIOfficial
 
-from ai.enrichment import TweetTranslator
+from ai.enrichment import DEFAULT_TRANSLATE_PROMPT, TweetTranslator
+from ai.provider import TranslationModel, translation_task
 from command_handlers.manual import ManualCommandMixin
 from rendering.tweets import TweetMessageRenderer
 from scheduler.runner_prepare import SchedulerPrepareMixin
 from shared import TweetItem, TweetQuote
+from shared.utils import TweetMedia
 from storage.sqlite_serde import SQLiteSerdeMixin
+
+# 批量翻译
 
 
 def tweets(n):
@@ -576,3 +588,450 @@ async def test_replay_retries_only_partial_text_even_after_another_failure(quote
         [history_roundtrip(recovered)], None, enabled=True
     )
     model.assert_awaited_once()
+
+
+# 翻译结果与提示词
+
+
+class _Context:
+    def __init__(self):
+        self.provider_calls = 0
+        self.llm_calls = 0
+
+    async def get_current_chat_provider_id(self, *, umo):
+        del umo
+        self.provider_calls += 1
+        return "provider"
+
+    async def llm_generate(self, **kwargs):
+        self.prompt = kwargs["prompt"]
+        self.llm_calls += 1
+        return SimpleNamespace(completion_text="translated")
+
+
+def _translator(context: _Context) -> TweetTranslator:
+    return TweetTranslator(
+        context,
+        {
+            "translate_enabled": True,
+        },
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", ["", "(无正文)", "（无正文）"])
+async def test_empty_tweet_body_skips_provider_and_llm(text):
+    context = _Context()
+    translator = _translator(context)
+    tweet = TweetItem(
+        text=text,
+        link="https://x.com/yureiyks/status/2082364407330341030",
+        published="2026-07-29 15:15:37",
+        media=[TweetMedia("video", "https://video.twimg.com/video.mp4")],
+    )
+
+    report = await translator.attach_translations([tweet], "telegram:GroupMessage:1")
+
+    assert context.provider_calls == 0
+    assert context.llm_calls == 0
+    assert report.translated == 0
+    assert report.skipped == 1
+    assert report.tweet_results[0].status == "skipped"
+    assert report.tweet_results[0].reason == "empty_body"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "text",
+    [
+        "#GirlsFrontline",
+        "#少女前线 #ドルフロ",
+        "＠username ＃GirlsFrontline ❤️",
+        "@username #GirlsFrontline https://example.org/hello",
+        "❤️❤️❤️❤️❤️",
+        "123456789",
+    ],
+)
+async def test_no_translatable_text_skips_model(text):
+    context = _Context()
+    tweet = TweetItem(text=text, link="", published="")
+    report = await _translator(context).attach_translations([tweet], "manual")
+    assert report.skipped == 1
+    assert not tweet.translation
+    assert context.provider_calls == context.llm_calls == 0
+
+
+def test_translation_prompt_ignores_retired_system_and_template_fields():
+    legacy = {
+        "translate_system_prompt": "Old system",
+        "translate_prompt_template": "Old {text}",
+    }
+    config = {**legacy, "ai_translation": dict(legacy)}
+    assert (
+        TweetTranslator(_Context(), config).prompt_template == DEFAULT_TRANSLATE_PROMPT
+    )
+    config["ai_translation"]["translate_prompt"] = "  "
+    assert (
+        TweetTranslator(_Context(), config).prompt_template == DEFAULT_TRANSLATE_PROMPT
+    )
+    config["ai_translation"]["translate_prompt"] = "  Custom {text}  "
+    assert TweetTranslator(_Context(), config).prompt_template == "Custom {text}"
+
+
+@pytest.mark.asyncio
+async def test_translation_preserves_tags_and_default_prompt():
+    context = _Context()
+    translator = _translator(context)
+    schema = json.loads(
+        (Path(__file__).parents[1] / "_conf_schema.json").read_text(encoding="utf8")
+    )
+    assert (
+        translator.prompt_template
+        == schema["ai_translation"]["items"]["translate_prompt"]["default"]
+    )
+    text = "#GirlsFrontline Happy birthday!"
+    tweet = TweetItem(text=text, link="", published="")
+    report = await translator.attach_translations([tweet], "manual")
+    assert context.prompt.endswith(text)
+    assert context.provider_calls == context.llm_calls == 1
+    assert tweet.translation == "translated"
+    assert report.translated == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("manual", [True, False])
+@pytest.mark.parametrize("subscription", [True, False])
+async def test_group_and_manual_translation_are_independent(manual, subscription):
+    import asyncio
+
+    context = _Context()
+    translator = TweetTranslator(context, {"translate_enabled": manual})
+    tweets = [
+        TweetItem(
+            text="a long English sentence",
+            link=f"https://x.com/user/status/{i}",
+            published="",
+        )
+        for i in (1, 2)
+    ]
+    await asyncio.gather(
+        translator.attach_translations([tweets[0]], "manual"),
+        translator.attach_translations(
+            [tweets[1]], "subscription", enabled=subscription
+        ),
+    )
+    assert [bool(tweet.translation) for tweet in tweets] == [manual, subscription]
+    assert translator.enabled is manual
+    assert context.llm_calls == int(manual) + int(subscription)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error", [TimeoutError("secret-response"), RuntimeError("secret-response")]
+)
+async def test_group_translation_failures_use_safe_logs(monkeypatch, error):
+    from unittest.mock import AsyncMock, MagicMock
+
+    host, ring = MagicMock(), MagicMock()
+    monkeypatch.setattr("shared.observability.logger", host)
+    monkeypatch.setattr("shared.observability.log_buffer.append", ring)
+    context = _Context()
+    context.llm_generate = AsyncMock(side_effect=error)
+    translator = TweetTranslator(
+        context,
+        {
+            "translate_enabled": False,
+            "translation_provider_id": "example https://secret.host/api?token=abc",
+        },
+    )
+    tweets = [
+        TweetItem(
+            text="This tweet has a long English message.",
+            link=f"https://x.com/u/status/{i}",
+            published="",
+        )
+        for i in [1, 2]
+    ]
+    report = await translator.attach_translations(tweets, enabled=True)
+    assert report.failed == 2
+    for dest in [host, ring]:
+        text = str(dest.mock_calls)
+        assert "provider=example" in text
+        assert "secret" not in text and "token=abc" not in text
+
+
+# 翻译服务选择
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reason,expected",
+    [
+        ("max_tokens", "length"),
+        ("max_output_tokens", "length"),
+        ("stop", "network"),
+        ("length_unknown", "network"),
+    ],
+)
+async def test_only_explicit_length_errors_trigger_splitting(reason, expected):
+    error = RuntimeError(
+        f"OpenAI completion has no usable output. finish_reason={reason}"
+    )
+    model = TranslationModel(
+        SimpleNamespace(llm_generate=AsyncMock(side_effect=error)), "test", False
+    )
+    assert await model.request("test", multiple=False) == (None, expected)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "keys,both_limited",
+    [(["first", "second"], False), (["first", "second"], True), (["first"], True)],
+)
+async def test_translation_rotates_rate_limited_key_within_retry_budget(
+    monkeypatch, keys, both_limited
+):
+    calls = []
+
+    async def respond(request):
+        calls.append(request.headers["authorization"])
+        if both_limited or calls[-1] == "Bearer first":
+            return httpx.Response(429, json={"error": {"message": "rate limited"}})
+        return httpx.Response(
+            200,
+            json={
+                "id": "demo",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "demo",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "已翻译"},
+                        "finish_reason": "stop",
+                    }
+                ],
+            },
+        )
+
+    monkeypatch.setattr(
+        ProviderOpenAIOfficial,
+        "_create_http_client",
+        lambda *_: httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+    )
+    monkeypatch.setattr(
+        "astrbot.core.provider.sources.openai_source.random.choice", lambda seq: seq[0]
+    )
+    provider = ProviderOpenAIOfficial(
+        {
+            "api_base": "https://example.invalid/v1",
+            "key": list(keys),
+            "model": "demo",
+        },
+        {},
+    )
+    sdk_retries = provider.client.max_retries
+    try:
+        translator = TweetTranslator(
+            SimpleNamespace(get_provider_by_id=lambda _: provider),
+            {"translation_provider_id": "test", "translate_enabled": True},
+        )
+        report = await translator.attach_translations(
+            [TweetItem("A long enough English sentence.", "", "")]
+        )
+        assert calls == ["Bearer first", f"Bearer {keys[-1]}"]
+        assert report.calls == 2
+        assert report.translated == int(not both_limited)
+        assert provider.api_keys == keys
+        assert provider.client.max_retries == sdk_retries
+    finally:
+        await provider.terminate()
+
+
+@pytest.mark.asyncio
+async def test_only_translation_disables_thinking_on_wire(monkeypatch):
+    bodies = []
+
+    async def respond(request):
+        bodies.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "id": "demo",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "running",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "译文"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 12,
+                    "completion_tokens": 3,
+                    "total_tokens": 15,
+                },
+            },
+        )
+
+    monkeypatch.setattr(
+        ProviderOpenAIOfficial,
+        "_create_http_client",
+        lambda *_: httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+    )
+    config = {
+        "api_base": "https://example.invalid/v1",
+        "key": ["test"],
+        "model": "initial",
+        "custom_extra_body": {"temperature": 0.3},
+    }
+    provider = ProviderOpenAIOfficial(config, {})
+    provider.set_model("running")
+    ctx = SimpleNamespace(get_provider_by_id=lambda pid: provider)
+    model = TranslationModel(ctx, "p", True)
+    try:
+        results = await asyncio.gather(
+            provider.text_chat(prompt="chat"),
+            model.request("translation", multiple=True),
+        )
+        assert results[1][1] == ""
+        assert results[1][0].completion_text == "译文"
+        assert model.stats.output_tokens == 3
+        await provider.text_chat(prompt="after")
+        for body in bodies:
+            assert body["model"] == "running"
+            assert body["temperature"] == 0.3
+            if body["messages"][-1]["content"] == "translation":
+                assert body["reasoning_effort"] == "none"
+            else:
+                assert "reasoning_effort" not in body
+        assert len(bodies) == 3
+        assert config["custom_extra_body"] == {"temperature": 0.3}
+    finally:
+        await provider.terminate()
+
+
+@pytest.mark.asyncio
+async def test_rejected_parameter_falls_back_once_per_task(monkeypatch):
+    warnings = Mock()
+    adapter = SimpleNamespace(
+        text_chat=AsyncMock(side_effect=ValueError("unsupported reasoning_effort")),
+        terminate=AsyncMock(),
+    )
+    monkeypatch.setattr("ai.provider.safe_block_log", warnings)
+    monkeypatch.setattr(
+        "ai.provider._isolated_provider",
+        lambda _, disable_thinking: adapter if disable_thinking else None,
+    )
+    ctx = SimpleNamespace(
+        llm_generate=AsyncMock(return_value=SimpleNamespace(completion_text="ok"))
+    )
+
+    @translation_task
+    async def run():
+        for _ in range(2):
+            model = TranslationModel(ctx, "p", True)
+            resp, err = await asyncio.create_task(model.request("demo", multiple=False))
+            assert resp.completion_text == "ok" and not err
+
+    await run()
+    await run()
+    assert adapter.text_chat.await_count == adapter.terminate.await_count == 2
+    assert ctx.llm_generate.await_count == 4
+    assert warnings.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_other_errors_and_cancellation_do_not_retry_as_default(monkeypatch):
+    adapter = SimpleNamespace(
+        text_chat=AsyncMock(
+            side_effect=[ValueError("bad request"), asyncio.CancelledError()]
+        ),
+        terminate=AsyncMock(),
+    )
+    monkeypatch.setattr(
+        "ai.provider._isolated_provider",
+        lambda _, disable_thinking: adapter if disable_thinking else None,
+    )
+    ctx = SimpleNamespace(llm_generate=AsyncMock())
+    model = TranslationModel(ctx, "p", True)
+    assert (await model.request("x", multiple=True))[1]
+    with pytest.raises(asyncio.CancelledError):
+        await model.request("x", multiple=True)
+    assert adapter.terminate.await_count == 2
+    ctx.llm_generate.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["默认", "关闭思考"])
+async def test_sdk_context_limit_splits_before_empty_message_retry(monkeypatch, mode):
+    requests = []
+
+    async def respond(request):
+        messages = json.loads(request.content)["messages"]
+        requests.append(messages)
+        if not messages or "待翻译数据" in messages[-1]["content"]:
+            message = (
+                "maximum context length exceeded"
+                if messages
+                else "messages must be non-empty"
+            )
+            return httpx.Response(
+                400,
+                json={"error": {"message": message, "type": "invalid_request_error"}},
+            )
+        return httpx.Response(
+            200,
+            json={
+                "id": "demo",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "demo",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "已翻译"},
+                        "finish_reason": "stop",
+                    }
+                ],
+            },
+        )
+
+    monkeypatch.setattr(
+        ProviderOpenAIOfficial,
+        "_create_http_client",
+        lambda *_: httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+    )
+    provider = ProviderOpenAIOfficial(
+        {"api_base": "https://example.invalid/v1", "key": ["test"], "model": "demo"}, {}
+    )
+    try:
+
+        async def generate(**kwargs):
+            return await provider.text_chat(prompt=kwargs["prompt"])
+
+        ctx = SimpleNamespace(
+            get_provider_by_id=lambda _: provider, llm_generate=generate
+        )
+        t = TweetTranslator(
+            ctx,
+            {
+                "translation_provider_id": "test",
+                "translate_enabled": True,
+                "translate_batch_enabled": True,
+                "translate_thinking_mode": mode,
+            },
+        )
+        items = [TweetItem(f"English post number {i}", "", "") for i in range(2)]
+        report = await t.attach_translations(items)
+        assert [len(m) for m in requests] == [1, 1, 1]
+        assert report.translated == 2 and report.recoveries == 2
+        assert all(
+            messages[0]["content"].endswith(item.text)
+            for messages, item in zip(requests[1:], items)
+        )
+        assert type(provider) is ProviderOpenAIOfficial
+    finally:
+        await provider.terminate()
