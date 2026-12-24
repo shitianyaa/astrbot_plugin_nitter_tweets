@@ -20,6 +20,8 @@ try:
         SchedulerConfigReader,
         WatchUsersInfo,
     )
+    from .dispatch import DispatchStage
+    from .prepare import PrepareStage
     from .models import (
         BatchSummaryTracker,
         PendingBaselineRebuild,
@@ -45,14 +47,16 @@ except ImportError:
         SchedulerConfigReader,
         WatchUsersInfo,
     )
+    from scheduler.dispatch import DispatchStage
+    from scheduler.prepare import PrepareStage
     from scheduler.models import (
-        BatchSummaryTracker,
+        BatchSummaryTracker,  # noqa: F401  保留原模块导出
         PendingBaselineRebuild,  # noqa: F401  保留原模块导出
         PendingTweetBatch,
         PreparedBatchResult,  # noqa: F401  拆分前定义于此，保留再导出
         ScheduledCheckResult,
         SchedulerTaskError,  # noqa: F401  拆分前定义于此，保留再导出
-        SourceStatus,
+        SourceStatus,  # noqa: F401  保留原模块导出
         UserFetchResult,  # noqa: F401  拆分前定义于此，保留再导出
     )
     from scheduler.runner_fetch import SchedulerFetchMixin
@@ -62,7 +66,7 @@ except ImportError:
     from scheduler.runner_send import SchedulerSendMixin
     from scheduler.runner_status import SchedulerStatusMixin
     from scheduler.timing import SchedulePlan, ScheduleTimingTracker
-    from shared import format_subscription_source, safe_block_log
+    from shared import format_subscription_source, safe_block_log  # noqa: F401  保留原模块导出
     from shared.delivery_trace import delivery_reason, trace_delivery_task
     from shared.group_ids import GLOBAL_GROUP_ID
     from shared.utils import CN_TZ
@@ -949,28 +953,20 @@ class NitterTweetScheduler(
         result: ScheduledCheckResult,
     ) -> ScheduledCheckResult:
         self._consume_schedule_slots(group, reason)
-        users = result.users
-        targets = result.targets
         check_started = time.perf_counter()
-        merge_threshold = self._merge_tweet_threshold()
-        result.merge_tweet_threshold = merge_threshold
-        pending_batches = []
+        result.merge_tweet_threshold = self._merge_tweet_threshold()
         immediate_targets, buffered_targets = self._split_immediate_targets(
-            targets, merge_threshold
+            result.targets, result.merge_tweet_threshold
         )
-        immediate_batches_sent = 0
-        if not users:
-            if group.is_tag_group:
+        if not result.users or not result.targets:
+            if result.users:
+                result.skipped_reason = "no_push_targets"
+            elif group.is_tag_group:
                 result.skipped_reason = "no_watch_queries"
             elif group.is_list_group:
                 result.skipped_reason = "no_watch_lists"
             else:
                 result.skipped_reason = "no_watch_users"
-            duration_ms = (time.perf_counter() - check_started) * 1000
-            self._log_check_result(result, duration_ms=duration_ms)
-            return result
-        if not targets:
-            result.skipped_reason = "no_push_targets"
             duration_ms = (time.perf_counter() - check_started) * 1000
             self._log_check_result(result, duration_ms=duration_ms)
             return result
@@ -982,153 +978,13 @@ class NitterTweetScheduler(
             run_host_skip_started = True
         self._target_blocked_users_cache = None
         try:
-            target_interval = group.send_target_interval
-            user_interval = group.send_user_interval
-            group_label = self._push_group_label(group)
             candidates = await CandidateStage(self).collect(group, result)
-            discovered_batches = candidates.batches
-            seen_map = candidates.seen_map
-            candidate_sources = candidates.candidate_sources
-            selected_owners = candidates.owners
-            incomplete_baseline_candidates = candidates.incomplete_baseline_candidates
-            watermark_candidates = candidates.watermark_candidates
-            recovering = candidates.recovering
-
-            fetch_failures = dict(result.failed_users)
-            check_batch_summary = self._format_push_batch_summary(
-                discovered_batches,
-                group_label,
-                action_text="本次检查发现",
-                group_type=group.group_type,
+            prepared = await PrepareStage(self).prepare(
+                group, result, candidates, immediate_targets, buffered_targets
             )
-            check_batch_summary = self._append_fetch_failure_summary(
-                check_batch_summary,
-                fetch_failures,
-                group_type=group.group_type,
+            await DispatchStage(self).finish(
+                group, result, candidates, prepared, notify_no_updates
             )
-            if group.hide_media_text:
-                check_batch_summary = ""
-            immediate_batch_summary_tracker = BatchSummaryTracker(check_batch_summary)
-            self._set_discovered_batch_progress(discovered_batches)
-            (
-                pending_batches,
-                immediate_batches_sent,
-            ) = await self._prepare_discovered_batches_serial(
-                group,
-                discovered_batches,
-                result,
-                targets[0],
-                seen_map,
-                immediate_targets,
-                buffered_targets,
-                target_interval,
-                user_interval,
-                group_label,
-                immediate_batch_summary_tracker,
-                immediate_batches_sent,
-            )
-
-            if pending_batches:
-                try:
-                    await self._send_prepared_batches(
-                        pending_batches,
-                        result,
-                        buffered_targets,
-                        target_interval,
-                        user_interval,
-                        record_merge_placeholders=not bool(immediate_targets),
-                        merge_existing_stats=bool(immediate_targets),
-                        group_label=group_label,
-                        batch_summary=check_batch_summary,
-                        history_group_id=group.group_id,
-                        history_source="scheduled",
-                    )
-                    # Buffered/merge targets are not marked as seen during prepare.
-                    # Write seen after every target reaches a terminal outcome.
-                    # Explicitly handled send failures also mark seen; preparation
-                    # failures and cancellation paths do not.
-                    for batch in pending_batches:
-                        # A group-level seen key is shared by all push targets.
-                        # Preparation/cancellation paths may still leave this
-                        # guard false even though ordinary send outcomes mark
-                        # every target terminally handled.
-                        if not self._all_targets_delivered(targets, batch):
-                            continue
-                        status_ids = [
-                            tweet.status_id for tweet in batch.tweets if tweet.status_id
-                        ]
-                        if status_ids:
-                            await self._store_incremental_seen_ids(
-                                group.group_id,
-                                batch.username,
-                                status_ids,
-                                seen_map,
-                                handled=True,
-                            )
-                finally:
-                    for batch in pending_batches:
-                        await self._cleanup_batch_media(batch)
-
-            for username, status_ids in candidate_sources.items():
-                handled_duplicates = [
-                    status_id
-                    for status_id in status_ids
-                    if status_id in selected_owners
-                    and selected_owners[status_id] != username
-                    and status_id in seen_map.get(selected_owners[status_id], [])
-                ]
-                await self._store_incremental_seen_ids(
-                    group.group_id, username, handled_duplicates, seen_map, handled=True
-                )
-
-            for username, rebuild in incomplete_baseline_candidates.items():
-                source_label = format_subscription_source(username, group.group_type)
-                current_seen = set(seen_map.get(username, []))
-                if not rebuild.selected_ids.issubset(current_seen):
-                    result.source_statuses[username] = (
-                        SourceStatus.BASELINE_REBUILD_FAILED
-                    )
-                    rebuild_error = "本轮推送仍有内容未处理，保留旧水位"
-                    result.baseline_rebuild_failed_users[username] = rebuild_error
-                    logger.warning(
-                        f"[NitterTweets] 定时抓取 {source_label} "
-                        f"扫描未完整，{rebuild_error}"
-                    )
-                    continue
-                await self._commit_baseline_rebuild(
-                    group=group,
-                    username=username,
-                    source_label=source_label,
-                    seen_map=seen_map,
-                    baseline_ids=rebuild.baseline_ids,
-                    result=result,
-                    outcome_note=(
-                        f"已按单轮推送上限 {group.max_tweets_per_check} 条处理"
-                        "并自动重建基准，旧积压可能被跳过"
-                    ),
-                )
-
-            for username, (
-                anchor_status_ids,
-                selected_ids,
-            ) in watermark_candidates.items():
-                current_seen = set(seen_map.get(username, []))
-                if selected_ids and not selected_ids.issubset(current_seen):
-                    result.source_statuses[username] = SourceStatus.DELIVERY_FAILED
-                    continue
-                await self._set_scan_watermark(
-                    group.group_id, username, anchor_status_ids
-                )
-                if username not in result.filtered_empty_users:
-                    result.source_statuses[username] = SourceStatus.UPDATED
-
-            if (
-                not recovering
-                and not group.hide_media_text
-                and self._should_notify_no_updates(result, notify_no_updates, group)
-            ):
-                self._push_stage("send")
-                await self._send_no_update_notice(result, target_interval)
             duration_ms = (time.perf_counter() - check_started) * 1000
             self._log_check_result(result, duration_ms=duration_ms)
             return result
