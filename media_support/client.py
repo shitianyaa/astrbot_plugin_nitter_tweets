@@ -1,23 +1,15 @@
 from __future__ import annotations
 
 import asyncio
-import base64
-import binascii
 import contextvars
-import re
 import ssl
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
-from functools import partial
-from html import unescape
-from html.parser import HTMLParser
-from itertools import islice
 from typing import TypeVar
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlencode, urlsplit
+from urllib.parse import quote
 from urllib.request import Request
-from xml.etree import ElementTree as ET
 
 from astrbot.api import logger
 
@@ -25,41 +17,47 @@ try:
     from ..config import config_get, fetch_proxy_url, parse_config_bool
     from ..shared import (
         TweetItem,
-        TweetQuote,
         clamp_float,
-        clean_text,
         load_instances,
-        normalize_username,
         redact_instance_urls,
-        restore_nitter_links,
         safe_block_log,
     )
 except ImportError:
     from config import config_get, fetch_proxy_url, parse_config_bool
     from shared import (
         TweetItem,
-        TweetQuote,
         clamp_float,
-        clean_text,
         load_instances,
-        normalize_username,
         redact_instance_urls,
-        restore_nitter_links,
         safe_block_log,
     )
 
 try:
+    from . import merged_rss, rss_parser
     from .fxtwitter_client import FxTwitterClient
     from .host_score import HostScoreBook
+    from .merged_rss import SchedulerFetchResult
     from .network import build_request_headers, compat_urlopen
     from .rss_run_skip import RssRunHostSkip
-    from .status_link import parse_nitter_status_link
 except ImportError:
-    from fxtwitter_client import FxTwitterClient
-    from host_score import HostScoreBook
-    from network import build_request_headers, compat_urlopen
-    from rss_run_skip import RssRunHostSkip
-    from media_support.status_link import parse_nitter_status_link
+    from media_support import merged_rss, rss_parser
+    from media_support.fxtwitter_client import FxTwitterClient
+    from media_support.host_score import HostScoreBook
+    from media_support.merged_rss import SchedulerFetchResult
+    from media_support.network import build_request_headers, compat_urlopen
+    from media_support.rss_run_skip import RssRunHostSkip
+
+
+# 旧版扩展和测试从 client 直接导入这些解析符号。
+TweetQuote = rss_parser.TweetQuote
+clean_text = rss_parser.clean_text
+normalize_username = rss_parser.normalize_username
+parse_nitter_status_link = rss_parser.parse_nitter_status_link
+restore_nitter_links = rss_parser.restore_nitter_links
+_AuthorMediaDetector = rss_parser._AuthorMediaDetector
+_has_author_media = rss_parser._has_author_media
+_is_author_image_src = rss_parser._is_author_image_src
+_split_rss_quote = rss_parser._split_rss_quote
 
 
 class TransientFetchError(RuntimeError):
@@ -73,199 +71,11 @@ class EmptyFeedError(RuntimeError):
 _ScanResult = TypeVar("_ScanResult")
 
 
-# RSS 视频有时只有缩略图。引用和 Article 封面也可能用相同路径，
-# 由 _AuthorMediaDetector 先排除对应的 HTML 容器。
-_PROXY_MEDIA_RE = re.compile(r"(?i)/pic/(?:media|[a-z0-9_]+_video_thumb)(?:/|%2f)")
-_PBS_MEDIA_RE = re.compile(
-    r"(?i)(?:media|amplify_video_thumb|ext_tw_video_thumb|tweet_video_thumb)/.+"
-)
-_ENCODED_PIC_RE = re.compile(r"/pic/enc/([A-Za-z0-9_-]{1,4096}={0,2})$")
-_ARTICLE_LINK_RE = re.compile(r"(?i)/i/article/")
-_RSS_REPOST_PREFIX_RE = re.compile(r"(?:RT by @[A-Za-z0-9_]+:\s*)+")
-_RSS_QUOTE_RE = re.compile(
-    r"<blockquote\b[^>]*>\s*<b>[^<]*\(@[A-Za-z0-9_]+\)</b>(?P<body>.*?)"
-    r"""<footer\b[^>]*>\s*—\s*<cite>\s*<a\s+href=(?:"(?P<href>[^"]+)"|'(?P<single>[^']+)')"""
-    r"[^>]*>[^<]*</a>\s*(?:</cite>\s*)?</footer>\s*</blockquote>\s*$",
-    re.DOTALL | re.IGNORECASE,
-)
-
-
-def _split_rss_quote(description: str, instance: str) -> tuple[str, TweetQuote | None]:
-    match = _RSS_QUOTE_RE.search(description)
-    if match is None:
-        return description, None
-    status = parse_nitter_status_link(
-        unescape(match["href"] or match["single"]), instance
-    )
-    if status is None:
-        return description, None
-    quote_html = re.split(
-        r"<blockquote\b", match["body"], maxsplit=1, flags=re.IGNORECASE
-    )[0]
-    quote_text = restore_nitter_links(clean_text(quote_html), instance)
-    return description[: match.start()], TweetQuote(
-        status.username, quote_text, status.canonical_url
-    )
-
-
-# ElementTree blocks external entities by default but still permits DTD-defined
-# entities; reject both declarations before parsing so the plugin needs no new
-# runtime dependency just to process untrusted RSS responses.
-_UNSAFE_XML_DECLARATION_RE = re.compile(rb"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
-_HTML_VOID_TAGS = frozenset(
-    {
-        "area",
-        "base",
-        "br",
-        "col",
-        "embed",
-        "hr",
-        "img",
-        "input",
-        "link",
-        "meta",
-        "param",
-        "source",
-        "track",
-        "wbr",
-    }
-)
-
-
-def _is_author_image_src(src: str) -> bool:
-    try:
-        url = urlsplit(src.strip())
-    except ValueError:
-        return False
-    if url.netloc.lower() == "pbs.twimg.com" and url.scheme in ("https", "http", ""):
-        return bool(_PBS_MEDIA_RE.match(url.path.removeprefix("/")))
-    if _PROXY_MEDIA_RE.search(url.path):
-        return True
-
-    # Shitter/Nitter 的 base64Media 模式会编码原始的相对媒体路径，
-    # 包括卡片和头像，因此不能仅根据 /pic/enc/ 前缀判断。
-    match = _ENCODED_PIC_RE.search(url.path)
-    if not match:
-        return False
-    encoded = match[1]
-    try:
-        raw = base64.b64decode(
-            encoded + "=" * (-len(encoded) % 4), altchars=b"-_", validate=True
-        )
-        target = raw.decode("utf-8")
-    except (binascii.Error, UnicodeDecodeError):
-        return False
-    return bool(_PBS_MEDIA_RE.match(target.removeprefix("https://pbs.twimg.com/")))
-
-
-class _AuthorMediaDetector(HTMLParser):
-    def __init__(self):
-        super().__init__(convert_charrefs=True)
-        self.has_author_media = False
-        self._ignored_stack: list[tuple[str, bool]] = []
-
-    @property
-    def _inside_ignored_container(self) -> bool:
-        return bool(self._ignored_stack and self._ignored_stack[-1][1])
-
-    def handle_starttag(self, tag: str, attrs):
-        tag = tag.lower()
-        ignored = (
-            self._inside_ignored_container
-            or tag == "blockquote"
-            or self._is_ignored_container(attrs)
-            or self._is_article_link(tag, attrs)
-        )
-        if not ignored:
-            self._detect_media(tag, attrs)
-        if tag in _HTML_VOID_TAGS:
-            return
-        self._ignored_stack.append((tag, ignored))
-
-    def handle_startendtag(self, tag: str, attrs):
-        tag = tag.lower()
-        if (
-            self._inside_ignored_container
-            or tag == "blockquote"
-            or self._is_ignored_container(attrs)
-            or self._is_article_link(tag, attrs)
-        ):
-            return
-        self._detect_media(tag, attrs)
-
-    def handle_endtag(self, tag: str):
-        tag = tag.lower()
-        if tag in _HTML_VOID_TAGS:
-            return
-        for index in range(len(self._ignored_stack) - 1, -1, -1):
-            if self._ignored_stack[index][0] == tag:
-                del self._ignored_stack[index:]
-                return
-
-    def _detect_media(self, tag: str, attrs) -> None:
-        tag = tag.lower()
-        if tag == "video":
-            self.has_author_media = True
-            return
-        if tag != "img":
-            return
-        src = self._first_attr_value(attrs, "src")
-        if _is_author_image_src(src):
-            self.has_author_media = True
-
-    @staticmethod
-    def _is_ignored_container(attrs) -> bool:
-        class_text = " ".join(_AuthorMediaDetector._attr_values(attrs, "class"))
-        classes = {item.lower() for item in class_text.replace("_", "-").split()}
-        return any("quote" in item for item in classes)
-
-    @staticmethod
-    def _is_article_link(tag: str, attrs) -> bool:
-        if tag.lower() != "a":
-            return False
-        href = _AuthorMediaDetector._first_attr_value(attrs, "href")
-        return bool(_ARTICLE_LINK_RE.search(href))
-
-    @staticmethod
-    def _first_attr_value(attrs, name: str) -> str:
-        return next(iter(_AuthorMediaDetector._attr_values(attrs, name)), "")
-
-    @staticmethod
-    def _attr_values(attrs, name: str) -> list[str]:
-        normalized_name = name.lower()
-        return [
-            str(value or "")
-            for attr_name, value in attrs
-            if str(attr_name or "").lower() == normalized_name
-        ]
-
-
-def _has_author_media(description: str) -> bool:
-    if not description:
-        return False
-    detector = _AuthorMediaDetector()
-    detector.feed(description)
-    detector.close()
-    return detector.has_author_media
-
-
 @dataclass(slots=True)
 class InstanceFetchResult:
     tweets: list[TweetItem]
     saw_items: bool = False
     plain_text_filtered: int = 0
-
-
-@dataclass(slots=True)
-class SchedulerFetchResult:
-    tweets: list[TweetItem]
-    scanned_status_ids: list[str]
-    anchor_status_ids: list[str] = field(default_factory=list)
-    latest_status_id: str = ""
-    plain_text_filtered: int = 0
-    reposts_filtered: int = 0
-    complete: bool = False
-    reached_watermark: bool = False
 
 
 @dataclass(slots=True)
@@ -308,8 +118,9 @@ class FetchAttemptBudget:
 
 class NitterClient:
     SCHEDULER_SCAN_LIMIT = 300
-    MERGED_RSS_MAX_PAGES = 3
-    RSS_RESPONSE_LIMIT = 2_000_000
+    MERGED_RSS_MAX_PAGES = merged_rss.MERGED_RSS_MAX_PAGES
+    MERGED_RSS_MAX_PATH = merged_rss.MERGED_RSS_MAX_PATH
+    RSS_RESPONSE_LIMIT = rss_parser.RSS_RESPONSE_LIMIT
 
     def __init__(self, config):
         raw_instances = config_get(config, "instances")
@@ -1182,32 +993,11 @@ class NitterClient:
         enabled: bool | None = None,
     ) -> tuple[list[TweetItem], int]:
         use = self.filter_reposts_enabled if enabled is None else bool(enabled)
-        if not use:
-            return tweets, 0
+        return rss_parser.filter_reposts(tweets, username, enabled=use)
 
-        kept: list[TweetItem] = []
-        filtered = 0
-        for tweet in tweets:
-            if self._is_repost(tweet, username):
-                filtered += 1
-                continue
-            kept.append(tweet)
-        return kept, filtered
-
-    @staticmethod
-    def _is_repost(tweet: TweetItem, username: str) -> bool:
-        return tweet.is_retweet or NitterClient._is_repost_link(tweet.link, username)
-
-    @staticmethod
-    def _rss_repost_author(username: str, path: str) -> str:
-        return "" if path.startswith("i/lists/") else username
-
-    @staticmethod
-    def _is_repost_link(link: str, username: str) -> bool:
-        watched = str(username or "").strip().lstrip("@").lower()
-        author = TweetItem(text="", link=link, published="").username
-        author = str(author or "").strip().lstrip("@").lower()
-        return bool(watched and author and author != watched)
+    _is_repost = staticmethod(rss_parser.is_repost)
+    _rss_repost_author = staticmethod(rss_parser.rss_repost_author)
+    _is_repost_link = staticmethod(rss_parser.is_repost_link)
 
     def _fetch_page_with_retries(
         self,
@@ -1322,15 +1112,7 @@ class NitterClient:
     def _is_retryable_http_status(status_code: int) -> bool:
         return status_code in {408, 429, 500, 502, 503, 504, 520, 522, 523, 524}
 
-    @staticmethod
-    def _rss_url(
-        instance: str, username: str, cursor: str = "", *, path: str = ""
-    ) -> str:
-        segment = path or quote(username)
-        rss_url = f"{instance.rstrip('/')}/{segment}/rss"
-        if cursor:
-            rss_url = f"{rss_url}?{urlencode({'cursor': cursor})}"
-        return rss_url
+    _rss_url = staticmethod(merged_rss.rss_url)
 
     @staticmethod
     def _list_rss_url(instance: str, list_id: str, cursor: str = "") -> str:
@@ -1338,43 +1120,10 @@ class NitterClient:
             instance, "", cursor, path=f"i/lists/{quote(list_id, safe='')}"
         )
 
-    @staticmethod
-    def _merged_rss_url(instance: str, usernames: list[str], cursor: str = "") -> str:
-        """Build merged multi-user RSS URL: ``/{user1,user2,...}/rss``.
-
-        Usernames are validated to contain only ``[A-Za-z0-9_]`` so raw
-        commas are safe in the path segment (no percent-encoding needed).
-        """
-        joined = ",".join(str(u).strip().lstrip("@") for u in usernames if u)
-        return NitterClient._rss_url(instance, "", cursor, path=joined)
-
-    # Safety margin below the ~280-char path-segment limit observed on
-    # self-hosted Nitter.  Exceeding it returns HTTP 404.
-    MERGED_RSS_MAX_PATH = 250
-
-    @staticmethod
-    def batch_usernames_by_path_length(
-        usernames: list[str], max_length: int = 250
-    ) -> list[list[str]]:
-        """Split usernames into batches whose comma-joined path stays safe."""
-        batches: list[list[str]] = []
-        current: list[str] = []
-        current_len = 0
-        for raw in usernames:
-            user = str(raw or "").strip().lstrip("@")
-            if not user:
-                continue
-            addition = len(user) + (1 if current else 0)  # +1 for comma
-            if current and current_len + addition > max_length:
-                batches.append(current)
-                current = [user]
-                current_len = len(user)
-            else:
-                current.append(user)
-                current_len += addition
-        if current:
-            batches.append(current)
-        return batches
+    _merged_rss_url = staticmethod(merged_rss.merged_rss_url)
+    batch_usernames_by_path_length = staticmethod(
+        merged_rss.batch_usernames_by_path_length
+    )
 
     async def fetch_merged_for_scheduler(
         self,
@@ -1385,37 +1134,14 @@ class NitterClient:
         filter_reposts: bool | None = None,
         media: bool = False,
     ) -> tuple[str, dict[str, "SchedulerFetchResult"]]:
-        """Scan a bounded merged timeline and confirm each account's own watermark."""
-        if not usernames:
-            raise ValueError("no usernames for merged fetch")
-
-        merged_path = ",".join(usernames)
-        if media:
-            merged_path = f"{merged_path}/media"
-
-        scan = partial(
-            self._scan_merged_rss_from_instance,
-            path=merged_path,
-            watermarks={username: watermarks.get(username) for username in usernames},
+        return await merged_rss.fetch_merged_for_scheduler(
+            self,
+            usernames,
+            watermarks,
             skip_plain_text=skip_plain_text,
+            filter_reposts=filter_reposts,
+            media=media,
         )
-        instance, results, attempt_index = await self._run_scheduler_scan(
-            merged_path,
-            self.instances,
-            scan,
-            self.retry_attempts,
-        )
-        if results is None:
-            return instance, {
-                username: SchedulerFetchResult([], []) for username in usernames
-            }
-        self._log_instance_fetch_success(
-            attempt_index,
-            instance,
-            merged_path,
-            sum(len(result.tweets) for result in results.values()),
-        )
-        return instance, results
 
     def _scan_merged_rss_from_instance(
         self,
@@ -1425,69 +1151,13 @@ class NitterClient:
         watermarks: dict[str, list[str] | None],
         skip_plain_text: bool,
     ) -> dict[str, SchedulerFetchResult]:
-        results = {username: SchedulerFetchResult([], []) for username in watermarks}
-        skipped_ids: dict[str, set[str]] = {username: set() for username in watermarks}
-        matched_anchors: dict[str, int] = {}
-        usernames_by_author = {username.lower(): username for username in watermarks}
-        initial_users = {
-            username for username, ids in watermarks.items() if ids is None
-        }
-        anchors = {
-            username: {
-                status_id
-                for value in (ids or [])
-                if (status_id := str(value).strip()).isdigit()
-            }
-            for username, ids in watermarks.items()
-        }
-        pages = self._iter_scheduler_pages(
-            instance, path, skip_plain_text, 1, False, path_override=path
+        return merged_rss.scan_merged_rss_from_instance(
+            self,
+            instance,
+            path=path,
+            watermarks=watermarks,
+            skip_plain_text=skip_plain_text,
         )
-        scanned_item_count = 0
-        for page_number, page in enumerate(islice(pages, self.MERGED_RSS_MAX_PAGES), 1):
-            scanned_item_count += page.raw_item_count
-            if scanned_item_count > self.SCHEDULER_SCAN_LIMIT:
-                break
-            for tweet in page.tweets:
-                # Nitter links reposts to the original author and status ID.
-                username = usernames_by_author.get(tweet.username.lower())
-                status_id = tweet.status_id
-                if username is None or not status_id:
-                    continue
-                if tweet.is_retweet:
-                    skipped_ids[username].add(status_id)
-                    continue
-                result = results[username]
-                if username in initial_users and (
-                    page_number > 1 or len(result.scanned_status_ids) >= 20
-                ):
-                    continue
-                if status_id in result.scanned_status_ids:
-                    continue
-                result.scanned_status_ids.append(status_id)
-                result.tweets.append(tweet)
-                if status_id in anchors[username] and username not in matched_anchors:
-                    matched_anchors[username] = int(status_id)
-            if all(
-                username in matched_anchors for username, ids in anchors.items() if ids
-            ):
-                break
-
-        for username, result in results.items():
-            ids = result.scanned_status_ids
-            result.anchor_status_ids = ids[:20]
-            result.latest_status_id = ids[0] if ids else ""
-            anchor = matched_anchors.get(username)
-            result.reached_watermark = anchor is not None
-            if anchor is not None:
-                # Nitter may emit only the repost row for an otherwise unseen original.
-                result.complete = not any(
-                    int(status_id) > anchor
-                    for status_id in skipped_ids[username].difference(ids)
-                )
-            else:
-                result.complete = username in initial_users and bool(ids)
-        return results
 
     @staticmethod
     def _rotate_instances(instances: list[str], start_index: int = 0) -> list[str]:
@@ -1515,18 +1185,11 @@ class NitterClient:
                 return str(headers[key]).strip()
         return ""
 
-    @staticmethod
-    def _tweet_identity(tweet: TweetItem) -> str:
-        return tweet.status_id or tweet.link or f"{tweet.published}:{tweet.text}"
-
-    @staticmethod
-    def _latest_status_id(status_ids: list[str]) -> str:
-        # RSS is newest-first; preserve that feed boundary instead of taking
-        # the numeric maximum, because repost links can reference an older ID.
-        return next(
-            (str(status_id) for status_id in status_ids if str(status_id).isdigit()),
-            "",
-        )
+    _tweet_identity = staticmethod(rss_parser.tweet_identity)
+    _latest_status_id = staticmethod(rss_parser.latest_status_id)
+    _node_text = staticmethod(rss_parser.node_text)
+    _format_pub_date = staticmethod(rss_parser.format_pub_date)
+    _normalize_link = staticmethod(rss_parser.normalize_link)
 
     def _parse_rss(
         self,
@@ -1537,88 +1200,16 @@ class NitterClient:
         username: str = "",
         filter_reposts: bool | None = None,
     ) -> tuple[list[TweetItem], int, list[str], int]:
-        if len(data) > self.RSS_RESPONSE_LIMIT:
-            raise ValueError(f"RSS 响应超过安全上限 {self.RSS_RESPONSE_LIMIT} 字节")
-        if _UNSAFE_XML_DECLARATION_RE.search(data):
-            raise ValueError("RSS XML 包含禁止的 DTD 或实体声明")
-        root = ET.fromstring(data)
-        channel = root.find("channel") if root.tag.lower().endswith("rss") else root
-        if channel is None:
-            return [], 0, [], 0
-        tweets: list[TweetItem] = []
-        scanned_status_ids: list[str] = []
-        plain_text_filtered = 0
-        use_filter_reposts = (
-            bool(getattr(self, "filter_reposts_enabled", True))
-            if filter_reposts is None
-            else bool(filter_reposts)
+        return rss_parser.parse_rss(
+            data,
+            instance,
+            limit,
+            skip_plain_text,
+            username,
+            filter_reposts=(
+                bool(getattr(self, "filter_reposts_enabled", True))
+                if filter_reposts is None
+                else bool(filter_reposts)
+            ),
+            response_limit=self.RSS_RESPONSE_LIMIT,
         )
-        items = channel.findall("item")
-        for item in items:
-            title = self._node_text(item, "title")
-            description = self._node_text(item, "description")
-            link = self._normalize_link(self._node_text(item, "link"), instance)
-            published = self._format_pub_date(self._node_text(item, "pubDate"))
-            # Nitter prepends the repost marker to the title, leaving the body intact.
-            repost_prefix = _RSS_REPOST_PREFIX_RE.match(title)
-            retweeter = ""
-            if repost_prefix and (
-                not description
-                or not " ".join(clean_text(description).split()).startswith(
-                    " ".join(repost_prefix[0].split())
-                )
-            ):
-                retweeter = repost_prefix[0].partition("@")[2].partition(":")[0]
-                title = title[repost_prefix.end() :]
-            body, quoted_tweet = _split_rss_quote(description, instance)
-            text = clean_text(body if description else title)
-            if not text and not link and quoted_tweet is None:
-                continue
-            watched = normalize_username(username)
-            is_retweet = bool(retweeter) or (
-                bool(watched) and self._is_repost_link(link, watched)
-            )
-            tweet = TweetItem(
-                text=restore_nitter_links(text, instance) or "(无正文)",
-                link=link,
-                published=published,
-                is_retweet=is_retweet,
-                reposted_by=retweeter or (watched if is_retweet else ""),
-                quote=quoted_tweet,
-            )
-            if use_filter_reposts and self._is_repost(tweet, username):
-                # Keep the row for the repost counter, but never use it as an anchor.
-                tweets.append(tweet)
-            else:
-                if tweet.status_id:
-                    scanned_status_ids.append(tweet.status_id)
-                # Inspect the raw HTML for author media, including when text is empty.
-                if skip_plain_text and not _has_author_media(description):
-                    plain_text_filtered += 1
-                    continue
-                tweets.append(tweet)
-            if limit > 0 and len(tweets) >= limit:
-                break
-        return tweets, plain_text_filtered, scanned_status_ids, len(items)
-
-    @staticmethod
-    def _node_text(node: ET.Element, name: str) -> str:
-        child = node.find(name)
-        return (child.text or "").strip() if child is not None else ""
-
-    @staticmethod
-    def _format_pub_date(raw: str) -> str:
-        try:
-            from ..shared.utils import format_tweet_published
-        except ImportError:  # pragma: no cover
-            from shared.utils import format_tweet_published
-
-        return format_tweet_published(raw)
-
-    @staticmethod
-    def _normalize_link(link: str, instance: str) -> str:
-        if not link:
-            return ""
-        if link.startswith("/"):
-            return f"{instance.rstrip('/')}{link}"
-        return link

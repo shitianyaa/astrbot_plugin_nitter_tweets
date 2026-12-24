@@ -6,25 +6,19 @@ from astrbot.api.event import AstrMessageEvent
 from astrbot.core.star.filter.command import GreedyStr
 
 try:
-    from ..config import config_get
     from ..delivery import TweetSender
+    from ..media_support.routing import resolve_fetch_backend
     from ..shared import safe_block_log
 except ImportError:
-    from config import config_get
     from delivery import TweetSender
+    from media_support.routing import resolve_fetch_backend
     from shared import safe_block_log
 
 
 class MaintenanceCommandMixin:
     @property
     def fetch_backend(self) -> str:
-        return (
-            str(
-                config_get(getattr(self, "config", {}), "fetch_backend", "mix") or "mix"
-            )
-            .strip()
-            .lower()
-        )
+        return resolve_fetch_backend(getattr(self, "config", None))
 
     async def _cmd_tweets_status_impl(self, event: AstrMessageEvent):
         """查看定时推文检查状态。"""

@@ -29,14 +29,18 @@ try:
     from ..ai import batch_plan, format_ai_tweet_summary, translation_task
     from ..config import (
         config_get,
-        fetch_proxy_url,
         parse_config_bool,
         resolve_hide_original_when_translated,
         resolve_manual_send_interval,
     )
-    from ..media_support.client import NitterClient
     from ..media_support.fxtwitter_client import FxTwitterClient
     from ..media_support.network import UnsafeUrlError, validate_http_url
+    from ..media_support.routing import (
+        backend_uses_fx,
+        backend_uses_nitter,
+        resolve_fetch_backend,
+        resolve_fxtwitter_client,
+    )
     from ..media_support.search_session_buffer import (
         MAX_FETCH_CAP,
         MAX_PAGES_PER_FILL,
@@ -50,14 +54,18 @@ except ImportError:
     from ai import batch_plan, format_ai_tweet_summary, translation_task
     from config import (
         config_get,
-        fetch_proxy_url,
         parse_config_bool,
         resolve_hide_original_when_translated,
         resolve_manual_send_interval,
     )
-    from media_support.client import NitterClient
     from media_support.fxtwitter_client import FxTwitterClient
     from media_support.network import UnsafeUrlError, validate_http_url
+    from media_support.routing import (
+        backend_uses_fx,
+        backend_uses_nitter,
+        resolve_fetch_backend,
+        resolve_fxtwitter_client,
+    )
     from media_support.search_session_buffer import (
         MAX_FETCH_CAP,
         MAX_PAGES_PER_FILL,
@@ -72,13 +80,7 @@ except ImportError:
 class ManualCommandMixin:
     @property
     def fetch_backend(self) -> str:
-        return (
-            str(
-                config_get(getattr(self, "config", {}), "fetch_backend", "mix") or "mix"
-            )
-            .strip()
-            .lower()
-        )
+        return resolve_fetch_backend(getattr(self, "config", None))
 
     @property
     def search_sort(self) -> str:
@@ -94,33 +96,12 @@ class ManualCommandMixin:
 
     @property
     def fxtwitter_client(self) -> FxTwitterClient:
-        client = getattr(self, "fxtwitter", None)
-        if client is None:
-            nitter = getattr(self, "nitter", None)
-            client = getattr(nitter, "fxtwitter", None)
-        if client is None:
-            client = FxTwitterClient(
-                proxy_url=fetch_proxy_url(getattr(self, "config", None), "api")
-            )
-            self.fxtwitter = client
+        client = resolve_fxtwitter_client(self, cache_on_host=True, source="trends")
+        assert client is not None
         return client
 
     def _get_fxtwitter_client(self) -> FxTwitterClient | None:
-        client = getattr(self, "fxtwitter", None)
-        if client is not None:
-            return client
-        nitter = getattr(self, "nitter", None)
-        client = getattr(nitter, "fxtwitter", None)
-        if client is not None:
-            return client
-        if self.fetch_backend == "fx":
-            return self.fxtwitter_client
-        if isinstance(nitter, NitterClient):
-            return self.fxtwitter_client
-        raw_backend = config_get(getattr(self, "config", {}), "fetch_backend", None)
-        if raw_backend and str(raw_backend).strip().lower() in ("mix", "fx"):
-            return self.fxtwitter_client
-        return None
+        return resolve_fxtwitter_client(self, cache_on_host=True, source="manual")
 
     @staticmethod
     def _log_manual_send_task(
@@ -277,7 +258,7 @@ class ManualCommandMixin:
         sensitive_filtered = 0
         op_name = "user_media" if is_media_only else "user_timeline"
 
-        fx = self._get_fxtwitter_client()
+        fx = self._get_fxtwitter_client() if backend_uses_fx(backend) else None
         effective_filter_reposts = bool(
             getattr(
                 self,
@@ -294,7 +275,7 @@ class ManualCommandMixin:
             or 3
         )
 
-        if backend in ("mix", "fx") and fx is not None:
+        if fx is not None:
             try:
                 fetch_kw = {
                     "count": int(limit),
@@ -320,7 +301,7 @@ class ManualCommandMixin:
                     sensitive_filtered = len(fx_tweets) - len(tweets)
             except Exception as exc:
                 fx_error = exc
-                if backend == "fx":
+                if not backend_uses_nitter(backend):
                     safe_block_log(
                         "debug",
                         f"[NitterTweets] FxTwitter 手动获取 @{username} 推文失败 (fx模式): {sanitize_sensitive_text(str(exc))}",
@@ -344,9 +325,7 @@ class ManualCommandMixin:
                     f"[NitterTweets] FxTwitter 手动获取 @{username} 异常，平滑回退自建 Nitter: {sanitize_sensitive_text(str(exc))}",
                 )
 
-        if backend == "nitter" or (
-            backend == "mix" and (fx is None or fx_error is not None)
-        ):
+        if backend_uses_nitter(backend) and (fx is None or fx_error is not None):
             if hasattr(self.nitter, "begin_run_host_skip"):
                 self.nitter.begin_run_host_skip()
             try:
@@ -577,8 +556,8 @@ class ManualCommandMixin:
         fetched = []
         fx_error: Exception | None = None
 
-        fx = self._get_fxtwitter_client()
-        if backend in ("mix", "fx") and fx is not None:
+        fx = self._get_fxtwitter_client() if backend_uses_fx(backend) else None
+        if fx is not None:
             try:
                 fx_tweets, _ = await asyncio.to_thread(
                     fx.search_tweets,
@@ -591,7 +570,7 @@ class ManualCommandMixin:
                 fetched = fx_tweets
             except Exception as exc:
                 fx_error = exc
-                if backend == "fx":
+                if not backend_uses_nitter(backend):
                     safe_block_log(
                         "debug",
                         f"[NitterTweets] FxTwitter 搜索失败 (fx模式) query={query!r}: {sanitize_sensitive_text(str(exc))}",
@@ -613,9 +592,7 @@ class ManualCommandMixin:
                     f"[NitterTweets] FxTwitter 搜索「{sanitize_sensitive_text(query)}」异常，平滑回退自建 Nitter: {sanitize_sensitive_text(str(exc))}",
                 )
 
-        if backend == "nitter" or (
-            backend == "mix" and (fx is None or fx_error is not None)
-        ):
+        if backend_uses_nitter(backend) and (fx is None or fx_error is not None):
             try:
                 nitter_inst, fetched = await asyncio.to_thread(
                     self.nitter.search,

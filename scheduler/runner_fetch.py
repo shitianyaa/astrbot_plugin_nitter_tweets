@@ -9,9 +9,16 @@ from __future__ import annotations
 import asyncio
 
 try:
-    from ..config import config_get, fetch_proxy_url
+    from ..config import config_get
     from ..media_support.client import NitterClient
     from ..media_support.fxtwitter_client import FxTwitterClient
+    from ..media_support.merged_rss import has_complete_merged_result
+    from ..media_support.routing import (
+        backend_uses_fx,
+        backend_uses_nitter,
+        resolve_fetch_backend,
+        resolve_fxtwitter_client,
+    )
     from ..shared import (
         TweetItem,
         format_subscription_source,
@@ -22,9 +29,16 @@ try:
     from .config import ScheduleGroup
     from .models import SchedulerTaskError, SourceStatus, UserFetchResult
 except ImportError:
-    from config import config_get, fetch_proxy_url
+    from config import config_get
     from media_support.client import NitterClient
     from media_support.fxtwitter_client import FxTwitterClient
+    from media_support.merged_rss import has_complete_merged_result
+    from media_support.routing import (
+        backend_uses_fx,
+        backend_uses_nitter,
+        resolve_fetch_backend,
+        resolve_fxtwitter_client,
+    )
     from scheduler.config import ScheduleGroup
     from scheduler.models import SchedulerTaskError, SourceStatus, UserFetchResult
     from shared import (
@@ -83,13 +97,7 @@ class SchedulerFetchMixin:
 
     @property
     def fetch_backend(self) -> str:
-        return (
-            str(
-                config_get(getattr(self, "config", {}), "fetch_backend", "mix") or "mix"
-            )
-            .strip()
-            .lower()
-        )
+        return resolve_fetch_backend(getattr(self, "config", None))
 
     @property
     def html_max_pages(self) -> int:
@@ -102,27 +110,7 @@ class SchedulerFetchMixin:
         )
 
     def _get_fxtwitter_client(self) -> FxTwitterClient | None:
-        client = getattr(self, "fxtwitter", None)
-        if client is not None:
-            return client
-        client = getattr(getattr(self, "owner", None), "fxtwitter", None)
-        if client is not None:
-            return client
-        client = getattr(getattr(self, "nitter", None), "fxtwitter", None)
-        if client is not None:
-            return client
-        config = getattr(self, "config", None)
-        proxy_url = fetch_proxy_url(config, "api")
-        if self.fetch_backend == "fx":
-            return FxTwitterClient(proxy_url=proxy_url)
-        if isinstance(getattr(self, "nitter", None), NitterClient):
-            return FxTwitterClient(
-                timeout=getattr(self.nitter, "timeout", 15.0), proxy_url=proxy_url
-            )
-        raw_backend = config_get(config, "fetch_backend", None)
-        if raw_backend and str(raw_backend).strip().lower() in ("mix", "fx"):
-            return FxTwitterClient(proxy_url=proxy_url)
-        return None
+        return resolve_fxtwitter_client(self)
 
     async def _fetch_group_users(
         self,
@@ -156,10 +144,10 @@ class SchedulerFetchMixin:
 
         # Blogger groups:
         backend = self.fetch_backend
-        fx_client = self._get_fxtwitter_client()
+        fx_client = self._get_fxtwitter_client() if backend_uses_fx(backend) else None
         account_to_original_index = {u: i for i, u in enumerate(accounts)}
 
-        if backend in ("mix", "fx") and fx_client is not None:
+        if fx_client is not None:
             filter_reposts = self._effective_filter_reposts(group)
             semaphore = asyncio.Semaphore(FX_FETCH_CONCURRENCY)
 
@@ -225,7 +213,7 @@ class SchedulerFetchMixin:
                 )
                 return fx_batches
 
-            if backend == "fx":
+            if not backend_uses_nitter(backend):
                 for username, fetch_res, exc in fx_results:
                     if fetch_res is None:
                         fx_batches.append(
@@ -383,11 +371,7 @@ class SchedulerFetchMixin:
             for username in batch:
                 index = len(results)
                 scan_result = merged_results.get(username)
-                if (
-                    scan_result
-                    and scan_result.complete
-                    and scan_result.scanned_status_ids
-                ):
+                if has_complete_merged_result(scan_result):
                     self._log_verbose_info(
                         f"[NitterTweets] 合并 RSS 命中 @{username}: "
                         f"tweets={len(scan_result.tweets)}"
@@ -485,9 +469,13 @@ class SchedulerFetchMixin:
             )
 
         backend = self.fetch_backend
-        fx_client = self._get_fxtwitter_client()
+        fx_client = (
+            self._get_fxtwitter_client()
+            if not force_nitter and backend_uses_fx(backend)
+            else None
+        )
         fx_failed_attempt: str | None = None
-        if not force_nitter and backend in ("mix", "fx") and fx_client is not None:
+        if fx_client is not None:
             try:
                 tweets, _ = await asyncio.to_thread(
                     fx_client.fetch_user_timeline,
@@ -515,7 +503,7 @@ class SchedulerFetchMixin:
                     host_attempts=["FxTwitter=成功"],
                 )
             except Exception as exc:
-                if backend == "fx":
+                if not backend_uses_nitter(backend):
                     safe_block_log(
                         "debug",
                         f"[NitterTweets] FxTwitter 抓取 @{username} 失败 (fx模式): "
@@ -778,10 +766,10 @@ class SchedulerFetchMixin:
         source_label = format_subscription_source(account_key, group.group_type)
 
         backend = self.fetch_backend
-        fx_client = self._get_fxtwitter_client()
+        fx_client = self._get_fxtwitter_client() if backend_uses_fx(backend) else None
         fx_failed_attempt: str | None = None
 
-        if backend in ("mix", "fx") and fx_client is not None:
+        if fx_client is not None:
             try:
                 self._log_verbose_info(
                     f"[NitterTweets] FxTwitter 搜索订阅抓取开始: group={group.group_id}, "
@@ -826,7 +814,7 @@ class SchedulerFetchMixin:
                     host_attempts=["FxTwitter=成功"],
                 )
             except Exception as exc:
-                if backend == "fx":
+                if not backend_uses_nitter(backend):
                     safe_block_log(
                         "debug",
                         f"[NitterTweets] FxTwitter 搜索订阅抓取失败 (fx模式): group={group.group_id}, "

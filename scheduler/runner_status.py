@@ -10,6 +10,11 @@ from astrbot.api import logger
 try:
     from ..config import config_get, config_set
     from ..config.subscriptions import PushConfigEdit
+    from ..media_support.routing import (
+        backend_supports_sensitive_filter,
+        normalize_fetch_backend,
+        resolve_fetch_backend,
+    )
     from ..shared import format_subscription_count, format_subscription_source
     from ..shared.group_ids import (
         GLOBAL_GROUP_ID,
@@ -30,6 +35,11 @@ try:
 except ImportError:
     from config import config_get, config_set
     from config.subscriptions import PushConfigEdit
+    from media_support.routing import (
+        backend_supports_sensitive_filter,
+        normalize_fetch_backend,
+        resolve_fetch_backend,
+    )
     from scheduler.config import ScheduleGroup, WatchUsersInfo
     from scheduler.formatting import (
         _format_limited_values as scheduler_format_limited_values,
@@ -92,12 +102,12 @@ class SchedulerStatusMixin:
                 else []
             )
         )
-        backend = (
-            getattr(self, "fetch_backend", None)
-            or config_get(getattr(self, "config", {}), "fetch_backend", "mix")
-            or "mix"
+        backend = getattr(self, "fetch_backend", None)
+        backend_str = (
+            normalize_fetch_backend(backend)
+            if backend
+            else resolve_fetch_backend(getattr(self, "config", None))
         )
-        backend_str = str(backend).strip().lower()
         if backend_str == "fx":
             backend_desc = "fx (纯 FxTwitter API 抓取)"
         elif backend_str == "nitter":
@@ -286,7 +296,7 @@ class SchedulerStatusMixin:
             f"  转发过滤: {'开启' if group.filter_reposts_enabled else '关闭'}"
         )
         if group.is_blogger_group:
-            if backend == "nitter":
+            if not backend_supports_sensitive_filter(backend):
                 lines.append("  敏感推文过滤: 仅 Nitter 对新推文不生效")
             else:
                 lines.append(
