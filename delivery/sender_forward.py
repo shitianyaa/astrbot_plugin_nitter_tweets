@@ -44,19 +44,18 @@ try:
     from ..shared.observability import safe_block_log, sanitize_sensitive_text
     from .default import build_message_chain
     from .outcomes import (
+        DeliveryResult,
         SendAttempt,
         SendOutcome,
-        send_chunk_with_receipts,
         combine_warnings,
         split_delivery_status,
     )
 except ImportError:
-    from delivery import SendOutcome
+    from delivery import DeliveryResult, SendOutcome
     from delivery.outcomes import SendAttempt
     from delivery.default import build_message_chain
     from delivery.outcomes import (
         combine_warnings,
-        send_chunk_with_receipts,
         split_delivery_status,
     )
     from shared import TweetItem
@@ -92,6 +91,12 @@ class SenderForwardMixin:
             )
         return kind
 
+    async def _send_event_forward_part(self, *args, **kwargs) -> DeliveryResult:
+        """分块和递归拆分均只向上层返回本段结果，不继承父包的拒收。"""
+        with self._rejection_scope():
+            accepted = await self._send_event_forward_chunk(*args, **kwargs)
+            return DeliveryResult(bool(accepted), self.last_send_rejected)
+
     async def _send_event_forward_chunks(
         self,
         event,
@@ -115,8 +120,7 @@ class SenderForwardMixin:
         has_failed_chunk = False
         any_chunk_rejected = False
         for chunk_index, chunk in indexed_chunks:
-            self.last_send_rejected = False
-            chunk_ok = await self._send_event_forward_chunk(
+            result = await self._send_event_forward_part(
                 event,
                 username,
                 instance,
@@ -129,17 +133,11 @@ class SenderForwardMixin:
                 link_style=link_style,
                 on_delivered=on_delivered,
             )
-            chunk_rejected = getattr(self, "last_send_rejected", False)
-            if chunk_rejected:
-                any_chunk_rejected = True
-            if not chunk_ok:
-                if chunk_rejected and not getattr(
-                    self, "forward_reject_plain_fallback_enabled", False
-                ):
-                    has_failed_chunk = True
-                    continue
-                self.last_send_rejected = any_chunk_rejected
-                return False
+            any_chunk_rejected |= result.rejected
+            if not result.accepted:
+                has_failed_chunk = True
+                if not result.rejected or self.forward_reject_plain_fallback_enabled:
+                    break
         self.last_send_rejected = any_chunk_rejected
         return not has_failed_chunk
 
@@ -183,7 +181,6 @@ class SenderForwardMixin:
         )
         last_exc: Exception | None = None
         forward_rejected = False
-        self.last_send_rejected = False
         try:
             await event.send(event.chain_result([nodes]))
             self._notify_delivered(on_delivered, len(tweets))
@@ -407,8 +404,7 @@ class SenderForwardMixin:
                         part_delivered += delivered
                         self._notify_delivered(on_delivered, delivered)
 
-                    self.last_send_rejected = False
-                    part_ok = await self._send_event_forward_chunk(
+                    result = await self._send_event_forward_part(
                         event,
                         username,
                         instance,
@@ -421,14 +417,13 @@ class SenderForwardMixin:
                         link_style=link_style,
                         on_delivered=record_part_delivered,
                     )
-                    part_rejected = getattr(self, "last_send_rejected", False)
-                    if part_rejected:
-                        any_part_rejected = True
-                    if part_ok and part_delivered < len(part):
+                    any_part_rejected |= result.rejected
+                    if result.accepted and part_delivered < len(part):
                         record_part_delivered(len(part) - part_delivered)
-                    if not part_ok:
-                        if part_rejected and not getattr(
-                            self, "forward_reject_plain_fallback_enabled", False
+                    if not result.accepted:
+                        if (
+                            result.rejected
+                            and not self.forward_reject_plain_fallback_enabled
                         ):
                             has_rejected_part = True
                             index += len(part)
@@ -441,20 +436,19 @@ class SenderForwardMixin:
                         remaining_notices = (
                             notices if offset == 0 and part_delivered == 0 else None
                         )
+                        # 仅未送达的尾段决定能否降级，父包的拒收已被拆分结果取代。
+                        self.last_send_rejected = result.rejected
                         break
                     index += len(part)
                 else:
                     self.last_send_rejected = any_part_rejected
-                    if has_rejected_part:
-                        return False
-                    return True
+                    return not has_rejected_part
 
         if not remaining:
-            return True
+            self.last_send_rejected |= any_part_rejected
+            return not has_rejected_part
 
-        if getattr(self, "last_send_rejected", False) and not getattr(
-            self, "forward_reject_plain_fallback_enabled", False
-        ):
+        if self.last_send_rejected and not self.forward_reject_plain_fallback_enabled:
             safe_block_log(
                 "debug" if record_warning("部分内容未送达") else "warning",
                 f"[NitterTweets] 合并转发未获成功回执，跳过直发与纯文本降级: {len(remaining)} 条推文",
@@ -483,7 +477,7 @@ class SenderForwardMixin:
             )
             if accepted:
                 self._notify_delivered(on_delivered, len(remaining))
-            return accepted
+            return accepted and not has_rejected_part
         except Exception as exc:
             kind = self._classify_send_error(exc)
             if kind == "uncertain":
@@ -491,7 +485,7 @@ class SenderForwardMixin:
                     "manual direct after forward fail", self._event_target(event), exc
                 )
                 self._notify_delivered(on_delivered, len(remaining))
-                return True
+                return not has_rejected_part
             if kind == "rejected":
                 self.last_send_rejected = True
                 safe_block_log(
@@ -504,6 +498,9 @@ class SenderForwardMixin:
                 f"[NitterTweets] 合并转发降级直发仍失败: {delivery_reason(exc)}",
             )
             return False
+        finally:
+            if any_part_rejected:
+                self.last_send_rejected = True
 
     async def _send_forward_chunks_to_umo(
         self,
@@ -533,7 +530,7 @@ class SenderForwardMixin:
         delivered: list[str] = []
         chunk_status = "success"
         for item in indexed_chunks:
-            outcome = await send_chunk_with_receipts(
+            outcome = await self._send_umo_chunk(
                 self._status_ids_from_tweets(item[2]),
                 lambda: self._send_forward_chunk_to_umo(
                     context,
@@ -720,7 +717,7 @@ class SenderForwardMixin:
                 )
                 index = tweet_start_index
                 for offset, part in enumerate(parts):
-                    part_outcome = await send_chunk_with_receipts(
+                    part_outcome = await self._send_umo_chunk(
                         self._status_ids_from_tweets(part),
                         lambda: self._send_forward_chunk_to_umo(
                             context,

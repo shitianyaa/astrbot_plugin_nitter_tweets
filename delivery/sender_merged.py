@@ -45,7 +45,6 @@ try:
     from .outcomes import (
         MergedSendOutcome,
         SendAttempt,
-        send_chunk_with_receipts,
         combine_warnings,
         split_delivery_status,
     )
@@ -54,7 +53,6 @@ except ImportError:
     from delivery.default import build_message_chain
     from delivery.outcomes import (
         combine_warnings,
-        send_chunk_with_receipts,
         split_delivery_status,
     )
     from rendering import TweetBatch
@@ -79,29 +77,44 @@ class SenderMergedForwardMixin:
         *,
         replay: bool = False,
     ) -> MergedSendOutcome:
-        adapter = self._delivery_adapter_for_umo(context, umo)
-        if link_style == "plain":
-            link_style = self.resolve_link_style(getattr(adapter, "name", ""))
-        tweet_count = self._count_batch_tweets(batches)
-        merged = adapter.supports_merged_forward and self._should_use_merge_for_count(
-            tweet_count
-        )
-        record_route(adapter, merged)
-        if not merged:
-            return await self._send_merged_direct_to_umo(
-                context,
-                umo,
-                batches,
-                group_label,
-                batch_summary,
-                media_only=media_only,
-                omit_status_url=omit_status_url,
-                hide_original_when_translated=hide_original_when_translated,
-                link_style=link_style,
+        with self._rejection_scope(publish=True):
+            adapter = self._delivery_adapter_for_umo(context, umo)
+            if link_style == "plain":
+                link_style = self.resolve_link_style(getattr(adapter, "name", ""))
+            tweet_count = self._count_batch_tweets(batches)
+            merged = (
+                adapter.supports_merged_forward
+                and self._should_use_merge_for_count(tweet_count)
             )
+            record_route(adapter, merged)
+            if not merged:
+                return await self._send_merged_direct_to_umo(
+                    context,
+                    umo,
+                    batches,
+                    group_label,
+                    batch_summary,
+                    media_only=media_only,
+                    omit_status_url=omit_status_url,
+                    hide_original_when_translated=hide_original_when_translated,
+                    link_style=link_style,
+                )
 
-        if self._should_chunk_forward_tweets(tweet_count):
-            return await self._send_merged_forward_chunks_to_umo(
+            if self._should_chunk_forward_tweets(tweet_count):
+                return await self._send_merged_forward_chunks_to_umo(
+                    context,
+                    umo,
+                    batches,
+                    group_label,
+                    batch_summary,
+                    media_only=media_only,
+                    omit_status_url=omit_status_url,
+                    hide_original_when_translated=hide_original_when_translated,
+                    link_style=link_style,
+                    replay=replay,
+                )
+
+            return await self._send_merged_forward_chunk_to_umo(
                 context,
                 umo,
                 batches,
@@ -113,19 +126,6 @@ class SenderMergedForwardMixin:
                 link_style=link_style,
                 replay=replay,
             )
-
-        return await self._send_merged_forward_chunk_to_umo(
-            context,
-            umo,
-            batches,
-            group_label,
-            batch_summary,
-            media_only=media_only,
-            omit_status_url=omit_status_url,
-            hide_original_when_translated=hide_original_when_translated,
-            link_style=link_style,
-            replay=replay,
-        )
 
     async def _send_merged_forward_chunks_to_umo(
         self,
@@ -161,7 +161,7 @@ class SenderMergedForwardMixin:
         rejected_chunk = False
         for indexed_chunk in chunked_batches:
             chunk_ids = self._status_ids_from_batches(indexed_chunk[2])
-            outcome = await send_chunk_with_receipts(
+            outcome = await self._send_umo_chunk(
                 chunk_ids,
                 lambda: self._send_merged_forward_chunk_to_umo(
                     context,
@@ -494,7 +494,7 @@ class SenderMergedForwardMixin:
                 index = tweet_start_index
                 for offset, part in enumerate(parts):
                     part_ids = self._status_ids_from_batches(part)
-                    part_outcome = await send_chunk_with_receipts(
+                    part_outcome = await self._send_umo_chunk(
                         part_ids,
                         lambda: self._send_merged_forward_chunk_to_umo(
                             context,
@@ -707,7 +707,7 @@ class SenderMergedForwardMixin:
                 rejected=replay and fallback.rejected,
             )
 
-        fallback = await send_chunk_with_receipts(remaining_ids, send_fallback)
+        fallback = await self._send_umo_chunk(remaining_ids, send_fallback)
         fallback.delivered_status_ids = self._dedupe_status_ids(
             [*delivered, *fallback.delivered_status_ids]
         )

@@ -16,6 +16,14 @@ UNCERTAIN_DELIVERY_WARNING = (
 )
 
 
+@dataclass(frozen=True, slots=True)
+class DeliveryResult:
+    """单次发送的结果，供调用方在发送结束后判断是否降级。"""
+
+    accepted: bool
+    rejected: bool = False
+
+
 @dataclass(slots=True)
 class SendAttempt:
     success: bool

@@ -20,6 +20,7 @@ except ImportError:
 import asyncio
 import re
 import time
+from inspect import getattr_static
 
 from astrbot.api.all import At, MessageChain, Plain
 from astrbot.api.event import AstrMessageEvent
@@ -33,6 +34,7 @@ try:
         resolve_hide_original_when_translated,
         resolve_manual_send_interval,
     )
+    from ..delivery import DeliveryResult
     from ..media_support.fxtwitter_client import FxTwitterClient
     from ..media_support.network import UnsafeUrlError, validate_http_url
     from ..media_support.routing import (
@@ -58,6 +60,7 @@ except ImportError:
         resolve_hide_original_when_translated,
         resolve_manual_send_interval,
     )
+    from delivery import DeliveryResult
     from media_support.fxtwitter_client import FxTwitterClient
     from media_support.network import UnsafeUrlError, validate_http_url
     from media_support.routing import (
@@ -75,6 +78,16 @@ except ImportError:
     from shared import normalize_username, safe_call, sanitize_sensitive_text
     from shared.observability import safe_block_log, safe_task_log
     from shared.watch_query import MAX_QUERY_LENGTH, normalize_query
+
+
+async def _send_manual_with_result(sender, *args, **kwargs) -> DeliveryResult:
+    # 静态检查避免旧 sender 的动态属性代理凭空生成一个同名方法。
+    if callable(getattr_static(sender, "send_with_result", None)):
+        return await sender.send_with_result(*args, **kwargs)
+    accepted = await sender.send(*args, **kwargs)
+    if accepted:
+        return DeliveryResult(True)
+    return DeliveryResult(False, getattr(sender, "last_send_rejected", False) is True)
 
 
 class ManualCommandMixin:
@@ -1190,7 +1203,8 @@ class ManualCommandMixin:
             if callable(on_sent_progress):
                 on_sent_progress(sent_count)
 
-        if await self.sender.send(
+        result = await _send_manual_with_result(
+            self.sender,
             event,
             username,
             instance,
@@ -1201,14 +1215,15 @@ class ManualCommandMixin:
             hide_original_when_translated=hide_original_when_translated,
             on_sent_progress=record_sent,
             force_media=force_media,
-        ):
+        )
+        if result.accepted:
             record_sent(len(tweets))
             return True
         remaining = list(tweets[sent_count:])
         if not remaining:
             return True
 
-        if getattr(self.sender, "last_send_rejected", False) and not getattr(
+        if result.rejected and not getattr(
             self.sender, "forward_reject_plain_fallback_enabled", False
         ):
             notice = (

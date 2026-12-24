@@ -2,7 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import copy
+from functools import cached_property
 
 try:
     from ..shared.delivery_trace import (
@@ -60,7 +64,13 @@ try:
     from ..shared import TweetItem
     from ..shared.observability import safe_block_log
     from .media_transport import MediaTransportPolicy, TransportConfig, TransportMemo
-    from .outcomes import UNCERTAIN_DELIVERY_WARNING, SendAttempt, SendOutcome
+    from .outcomes import (
+        UNCERTAIN_DELIVERY_WARNING,
+        DeliveryResult,
+        SendAttempt,
+        SendOutcome,
+        send_chunk_with_receipts,
+    )
     from .platforms import PlatformDeliveryRegistry, PlatformResolver
     from .sender_capabilities import SenderCapabilitiesMixin
     from .sender_direct import SenderDirectMixin
@@ -77,6 +87,7 @@ except ImportError:
         resolve_send_video_attachments,
     )
     from delivery import (
+        DeliveryResult,
         PlatformDeliveryRegistry,
         PlatformResolver,
         SendAttempt,
@@ -87,7 +98,7 @@ except ImportError:
         TransportConfig,
         TransportMemo,
     )
-    from delivery.outcomes import UNCERTAIN_DELIVERY_WARNING
+    from delivery.outcomes import UNCERTAIN_DELIVERY_WARNING, send_chunk_with_receipts
     from delivery.sender_capabilities import SenderCapabilitiesMixin
     from delivery.sender_direct import SenderDirectMixin
     from delivery.sender_forward import SenderForwardMixin
@@ -113,7 +124,6 @@ class TweetSender(
     FORWARD_SPLIT_MIN_TWEETS = 1
     UNCERTAIN_DELIVERY_WARNING = UNCERTAIN_DELIVERY_WARNING
     forward_reject_plain_fallback_enabled: bool = False
-    last_send_rejected: bool = False
 
     def __init__(self, config=None):
         config = config or {}
@@ -124,7 +134,6 @@ class TweetSender(
             config_get(config, "forward_reject_plain_fallback_enabled", False),
             False,
         )
-        self.last_send_rejected = False
         self.send_batch_summary_enabled = parse_config_bool(
             config_get(config, "send_batch_summary_enabled", True),
             True,
@@ -141,6 +150,38 @@ class TweetSender(
         )
         # Instance state, not module-global: keeps parallel senders and tests isolated.
         self.transport_memo = TransportMemo()
+
+    @cached_property
+    def _send_rejection(self) -> ContextVar[bool | None]:
+        # 只存不可变值，子任务继承上下文后也不会改写父任务的状态。
+        return ContextVar("tweet_send_rejected", default=None)
+
+    @property
+    def last_send_rejected(self) -> bool:
+        """发送中只读当前作用域，发送外兼容旧调用方的单次结果断言。"""
+        rejected = self._send_rejection.get()
+        if rejected is None:
+            return self.__dict__.get("_last_send_rejected", False)
+        return rejected
+
+    @last_send_rejected.setter
+    def last_send_rejected(self, value: bool) -> None:
+        if self._send_rejection.get() is None:
+            self._last_send_rejected = bool(value)
+        else:
+            self._send_rejection.set(bool(value))
+
+    @contextmanager
+    def _rejection_scope(self, *, publish: bool = False) -> Iterator[None]:
+        """仅正常结束的公开发送更新兼容值，拆包、异常和取消均恢复外层。"""
+        state = self._send_rejection
+        token = state.set(False)
+        try:
+            yield
+            if publish:
+                self._last_send_rejected = self.last_send_rejected
+        finally:
+            state.reset(token)
 
     @staticmethod
     def resolve_link_style(platform_name: str = "") -> str:
@@ -190,11 +231,7 @@ class TweetSender(
         on_sent_progress=None,
         force_media: bool = False,
     ) -> bool:
-        self.last_send_rejected = False
-        sender = self._sender_for_media(force_media)
-        if sender is not self:
-            sender.last_send_rejected = False
-        accepted = await sender._send_with_current_media_flags(
+        result = await self.send_with_result(
             event,
             username,
             instance,
@@ -207,10 +244,44 @@ class TweetSender(
             hide_original_when_translated=hide_original_when_translated,
             link_style=link_style,
             on_sent_progress=on_sent_progress,
+            force_media=force_media,
         )
-        if sender is not self:
-            self.last_send_rejected = sender.last_send_rejected
-        return accepted
+        return bool(result.accepted)
+
+    async def send_with_result(
+        self,
+        event,
+        username: str,
+        instance: str,
+        tweets: list[TweetItem],
+        notices: list[str] | None = None,
+        header_text: str = "",
+        tweet_start_index: int = 1,
+        media_only: bool = False,
+        omit_status_url: bool = True,
+        hide_original_when_translated: bool = False,
+        link_style: str = "plain",
+        on_sent_progress=None,
+        force_media: bool = False,
+    ) -> DeliveryResult:
+        # 先建立作用域，强制媒体的浅副本与原 sender 共用本次调用的 ContextVar。
+        with self._rejection_scope(publish=True):
+            sender = self._sender_for_media(force_media)
+            accepted = await sender._send_with_current_media_flags(
+                event,
+                username,
+                instance,
+                tweets,
+                notices=notices,
+                header_text=header_text,
+                tweet_start_index=tweet_start_index,
+                media_only=media_only,
+                omit_status_url=omit_status_url,
+                hide_original_when_translated=hide_original_when_translated,
+                link_style=link_style,
+                on_sent_progress=on_sent_progress,
+            )
+            return DeliveryResult(bool(accepted), self.last_send_rejected)
 
     async def _send_with_current_media_flags(
         self,
@@ -227,7 +298,6 @@ class TweetSender(
         link_style: str = "plain",
         on_sent_progress=None,
     ) -> bool:
-        self.last_send_rejected = False
         sent_count = 0
         total = len(tweets)
 
@@ -324,8 +394,51 @@ class TweetSender(
         hide_original_when_translated: bool = False,
         link_style: str = "plain",
     ) -> bool:
-        return (
-            await self.send_to_umo_with_outcome(
+        result = await self.send_to_umo_with_result(
+            context,
+            umo,
+            username,
+            instance,
+            tweets,
+            group_label=group_label,
+            header_text=header_text,
+            batch_summary=batch_summary,
+            tweet_start_index=tweet_start_index,
+            media_only=media_only,
+            omit_status_url=omit_status_url,
+            hide_original_when_translated=hide_original_when_translated,
+            link_style=link_style,
+        )
+        return bool(result.accepted)
+
+    async def send_to_target(self, context, target: str, *args, **kwargs) -> bool:
+        result = await self.send_to_target_with_result(context, target, *args, **kwargs)
+        return bool(result.accepted)
+
+    async def send_to_target_with_result(
+        self, context, target: str, *args, **kwargs
+    ) -> DeliveryResult:
+        """主动发送的 target 为完整 UMO，其余参数与 send_to_umo 相同。"""
+        return await self.send_to_umo_with_result(context, target, *args, **kwargs)
+
+    async def send_to_umo_with_result(
+        self,
+        context,
+        umo: str,
+        username: str,
+        instance: str,
+        tweets: list[TweetItem],
+        group_label: str = "",
+        header_text: str = "",
+        batch_summary: str = "",
+        tweet_start_index: int = 1,
+        media_only: bool = False,
+        omit_status_url: bool = True,
+        hide_original_when_translated: bool = False,
+        link_style: str = "plain",
+    ) -> DeliveryResult:
+        with self._rejection_scope(publish=True):
+            outcome = await self._send_to_umo(
                 context,
                 umo,
                 username,
@@ -340,9 +453,8 @@ class TweetSender(
                 hide_original_when_translated=hide_original_when_translated,
                 link_style=link_style,
             )
-        ).success
+            return DeliveryResult(bool(outcome.success), self.last_send_rejected)
 
-    @log_delivery_result
     async def send_to_umo_with_outcome(
         self,
         context,
@@ -359,6 +471,27 @@ class TweetSender(
         hide_original_when_translated: bool = False,
         link_style: str = "plain",
     ) -> SendOutcome:
+        with self._rejection_scope(publish=True):
+            return await self._send_to_umo(
+                context,
+                umo,
+                username,
+                instance,
+                tweets,
+                group_label=group_label,
+                header_text=header_text,
+                batch_summary=batch_summary,
+                tweet_start_index=tweet_start_index,
+                media_only=media_only,
+                omit_status_url=omit_status_url,
+                hide_original_when_translated=hide_original_when_translated,
+                link_style=link_style,
+            )
+
+    @log_delivery_result
+    async def _send_to_umo(
+        self, context, umo, username, instance, tweets, *, link_style, **options
+    ) -> SendOutcome:
         adapter = self._delivery_adapter_for_umo(context, umo)
         if link_style == "plain":
             link_style = self.resolve_link_style(getattr(adapter, "name", ""))
@@ -367,59 +500,28 @@ class TweetSender(
         )
         record_route(adapter, merged)
         if not merged:
-            return await self._send_direct_to_umo(
-                context,
-                umo,
-                username,
-                instance,
-                tweets,
-                group_label=group_label,
-                header_text=header_text,
-                batch_summary=batch_summary,
-                tweet_start_index=tweet_start_index,
-                media_only=media_only,
-                omit_status_url=omit_status_url,
-                hide_original_when_translated=hide_original_when_translated,
-                link_style=link_style,
-            )
-
-        if self._should_chunk_forward_tweets(len(tweets)):
-            return await self._send_forward_chunks_to_umo(
-                context,
-                umo,
-                username,
-                instance,
-                tweets,
-                group_label=group_label,
-                header_text=header_text,
-                batch_summary=batch_summary,
-                tweet_start_index=tweet_start_index,
-                media_only=media_only,
-                omit_status_url=omit_status_url,
-                hide_original_when_translated=hide_original_when_translated,
-                link_style=link_style,
-            )
-
-        return await self._send_forward_chunk_to_umo(
-            context,
-            umo,
-            username,
-            instance,
-            tweets,
-            group_label=group_label,
-            header_text=header_text,
-            batch_summary=batch_summary,
-            tweet_start_index=tweet_start_index,
-            media_only=media_only,
-            omit_status_url=omit_status_url,
-            hide_original_when_translated=hide_original_when_translated,
-            link_style=link_style,
+            send = self._send_direct_to_umo
+        elif self._should_chunk_forward_tweets(len(tweets)):
+            send = self._send_forward_chunks_to_umo
+        else:
+            send = self._send_forward_chunk_to_umo
+        return await send(
+            context, umo, username, instance, tweets, link_style=link_style, **options
         )
 
     async def send_summary_to_umo(self, context, umo: str, summary: str) -> SendOutcome:
-        return await self._delivery_adapter_for_umo(context, umo).send_summary_to_umo(
-            context, umo, summary
-        )
+        with self._rejection_scope(publish=True):
+            adapter = self._delivery_adapter_for_umo(context, umo)
+            return await adapter.send_summary_to_umo(context, umo, summary)
+
+    async def _send_umo_chunk(self, status_ids: tuple[str, ...], send):
+        # 主动发送仍由原回执协议结算。只汇总拒收标记，不改写调度器使用的 outcome。
+        with self._rejection_scope():
+            outcome = await send_chunk_with_receipts(status_ids, send)
+            rejected = self.last_send_rejected
+        if rejected:
+            self.last_send_rejected = True
+        return outcome
 
     async def _send_context_message(
         self,
