@@ -4,8 +4,6 @@ import copy
 from uuid import uuid4
 from typing import Any
 
-from astrbot.api import logger
-
 try:
     from ..config import (
         MEDIA_ONLY_MODES,
@@ -23,6 +21,7 @@ try:
         normalize_group_id,
         normalize_stable_group_id,
     )
+    from ..shared.observability import safe_block_log, sanitize_diagnostic
     from ..shared.watch_query import encode_watch_query
 except ImportError:
     from config import (
@@ -41,6 +40,7 @@ except ImportError:
         normalize_group_id,
         normalize_stable_group_id,
     )
+    from shared.observability import safe_block_log, sanitize_diagnostic
     from shared.watch_query import encode_watch_query
 
 
@@ -116,11 +116,7 @@ class WebUIGroupEditor:
         stable_group_id = self._group_identifier(raw_group, index + 1)
 
         try:
-            # 缺省 name = 保留原值（与下面 push_targets / watch_* 的
-            # data.get(key, raw_group.get(key)) 一致）：卡片启停开关只提交
-            # {group_id, enabled}，不该被迫把整份分组配置读出来再写回。
-            # 注意用 "name" in data 判提交，不能用真值判：提交空名必须照旧报错，
-            # 不能静默回退成旧名。
+            # 只校验显式提交的名称，空名称仍需报错。
             if "name" in data:
                 name = self._validated_name(groups, self._text(data, "name"), index)
             else:
@@ -136,9 +132,6 @@ class WebUIGroupEditor:
                 self._normalized_times(data.get("daily_check_times"))
                 if "daily_check_times" in data
                 else None
-            )
-            push_targets = self._normalized_list(
-                data.get("push_targets", raw_group.get("push_targets", []))
             )
         except ValueError as exc:
             return {"success": False, "error": str(exc)}
@@ -184,7 +177,8 @@ class WebUIGroupEditor:
         if daily_check_times is not None:
             raw_group["daily_check_times"] = daily_check_times
             raw_group["daily_check_enabled"] = True
-        raw_group["push_targets"] = push_targets
+        if "push_targets" in data:
+            raw_group["push_targets"] = self._normalized_list(data["push_targets"])
         # 卡片启停只提交 enabled。省略的开关保留原值和调度端的缺省行为。
         for key, default in (
             ("translate_enabled", False),
@@ -205,32 +199,26 @@ class WebUIGroupEditor:
                 raw_group.get("media_only_enabled", False),
             )
         )
-        # 只校验调用方真正提交的订阅源：键缺失 = 保留原值。存量配置里
-        # 可能已有迁移阶段原样保留的无效条目，把 raw 值再拿回来跑一遍校验
-        # 会让「只改 enabled」这种部分更新直接失败，而前端也无法把无效
-        # 条目原样回写（校验会抛错）。这与下面 blogger 分支的
-        # `if "watch_users" in data` 是同一个契约。
+        # 未提交的订阅列表保留旧条目，仅将空值转为空列表。
         if existing_type == "tag":
             if "watch_queries" in data:
                 try:
                     raw_group["watch_queries"] = self._normalized_watch_queries(
-                        data.get("watch_queries")
+                        data["watch_queries"]
                     )
                 except ValueError as exc:
                     return {"success": False, "error": str(exc)}
             elif raw_group.get("watch_queries") is None:
-                # 只把 null 归一成空列表（与改动前的行为一致），不做校验
                 raw_group["watch_queries"] = []
         elif existing_type == "list":
             if "watch_lists" in data:
                 try:
                     raw_group["watch_lists"] = self._normalized_watch_lists(
-                        data.get("watch_lists")
+                        data["watch_lists"]
                     )
                 except ValueError as exc:
                     return {"success": False, "error": str(exc)}
             elif raw_group.get("watch_lists") is None:
-                # 只把 null 归一成空列表（与改动前的行为一致），不做校验
                 raw_group["watch_lists"] = []
         else:
             if "watch_users" in data:
@@ -309,8 +297,8 @@ class WebUIGroupEditor:
             save_config()
         except Exception as exc:
             config_set(self.config, "tweet_groups", previous_groups)
-            error = str(exc)
-            logger.warning(f"[NitterTweets] WebUI 保存分组配置失败: {error}")
+            error = sanitize_diagnostic(exc) or type(exc).__name__
+            safe_block_log("warning", f"[NitterTweets] WebUI 保存分组配置失败: {error}")
             return error
         return ""
 

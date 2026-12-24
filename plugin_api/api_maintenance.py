@@ -7,8 +7,13 @@ from typing import Any
 
 try:
     from ..scheduler import ScheduleGroup
+    from ..shared.scheduler_access import try_acquire_check_lock
 except ImportError:
     from scheduler import ScheduleGroup
+    from shared.scheduler_access import try_acquire_check_lock
+
+
+_CLEAR_SEEN_BUSY = "后台检查或分组操作正在进行，本次未清理推送记录，请稍后重试"
 
 
 class WebAPIMaintenanceMixin:
@@ -55,10 +60,13 @@ class WebAPIMaintenanceMixin:
             if error:
                 return self._error(error)
 
-        deleted = await self.storage.clear_seen_records(
-            group.group_id if group else None
-        )
-        legacy_deleted = await self.storage.delete_legacy_seen_kv()
+        async with try_acquire_check_lock(self.scheduler) as acquired:
+            if not acquired:
+                return self._error(_CLEAR_SEEN_BUSY)
+            deleted = await self.storage.clear_seen_records(
+                group.group_id if group else None
+            )
+            legacy_deleted = await self.storage.delete_legacy_seen_kv()
         return self._ok(
             scope=self._group_label(group) if group else "全部分组",
             deleted=deleted,

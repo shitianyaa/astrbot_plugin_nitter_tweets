@@ -17,8 +17,11 @@ from config import (
     migrate_plugin_config,
     resolve_tweet_group_type,
 )
-from config.groups import _ensure_tweet_group_template_key
-from config.subscriptions import ensure_default_import_group, set_import_group_queries
+from config.subscriptions import (
+    apply_subscription_change,
+    ensure_default_import_group,
+    set_import_group_queries,
+)
 from main import NitterTweetsPlugin
 from media_support.client import NitterClient
 from media_support.html_backend.service import HtmlBackendConfig
@@ -300,23 +303,35 @@ def test_reader_construction_and_lookups_never_repair_or_save_config(make_config
     assert config.save_calls == 0
 
 
-def test_current_version_repairs_duplicate_ids_and_structure_only_once(make_config):
+@pytest.mark.parametrize("version", [0, 1])
+def test_migration_repairs_duplicate_ids_and_structure_only_once(
+    make_config, monkeypatch, version
+):
+    warnings = []
+    monkeypatch.setattr("shared.observability.logger.warning", warnings.append)
     mixed = {"watch_users": ["a"], "watch_queries": ["#b"], "watch_lists": ["123"]}
     config = make_config(
-        _config_version=1,
+        _config_version=version,
         push={
             "tweet_groups": [
-                {"name": "group_1", "watch_queries": ["#a"], "group_type": "blogger"},
+                {"name": "group_1", "watch_queries": ["#a"]},
                 {
                     "group_id": "Kept",
+                    "enabled": True,
                     "group_type": " LIST ",
                     "__template_key": "tag",
                     **mixed,
                 },
-                {"group_id": "kept", "name": "recovered", "media_only_enabled": True},
+                {
+                    "group_id": "kept",
+                    "name": "recovered",
+                    "watch_users": ["bob"],
+                    "enabled": True,
+                    "media_only_enabled": True,
+                },
                 {"group_id": "group_1", "send_user_interval": 9, "watch_users": ["a"]},
                 {"group_id": "global"},
-                {"group_id": "default"},
+                {"group_id": "default", "enabled": True},
                 "invalid",
             ]
         },
@@ -336,8 +351,17 @@ def test_current_version_repairs_duplicate_ids_and_structure_only_once(make_conf
     assert groups[1]["group_type"] == groups[1]["__template_key"] == "list"
     assert all(groups[1][key] == value for key, value in mixed.items())
     assert groups[2]["media_only_enabled"] == compat.MEDIA_ONLY_MODES[1]
+    assert groups[2]["enabled"] is False
+    assert groups[5]["enabled"] is False
+    conflicts = [message for message in warnings if "重复分组 ID" in message]
+    assert len(conflicts) == 2
+    assert all("默认停用" in message for message in conflicts)
     assert "send_user_interval" not in groups[3]
-    assert len(SchedulerConfigReader(config, None).schedule_groups()) == 6
+    parsed = SchedulerConfigReader(config, None).schedule_groups()
+    assert len(parsed) == 6
+    assert parsed[1].enabled and parsed[1].list_ids == ["123"]
+    assert parsed[2].enabled is False and parsed[2].users == ["bob"]
+    assert parsed[5].enabled is False
     assert migrate_plugin_config(config) is False
     assert config["push"]["tweet_groups"] is groups
     assert config.save_calls == 1
@@ -526,10 +550,17 @@ def test_legacy_instances_are_diagnostic_only():
 
 
 def test_instance_log_label_omits_path_and_query():
-    assert (
-        NitterTweetsPlugin._instance_log_label("http://nitter:8080/private?q=1")
-        == "http://nitter:8080"
+    label = NitterTweetsPlugin._instance_log_label("http://nitter:8080/private?q=1")
+    same_origin = NitterTweetsPlugin._instance_log_label(
+        "http://nitter:8080/other?token=secret"
     )
+    assert label.startswith("实例#")
+    assert label == same_origin
+    assert "nitter" not in label
+    assert "8080" not in label
+    assert "private" not in label
+    for address in ("", "http://nitter:badport", "http://nitter:99999"):
+        assert NitterTweetsPlugin._instance_log_label(address) == "<invalid>"
 
 
 class _DummyConfig(dict):
@@ -748,81 +779,6 @@ def test_config_migration_preserves_query_only_group():
     assert raw["group_id"] == "legacy"
     assert raw["group_type"] == raw["__template_key"] == "tag"
     assert raw["watch_queries"] == ["#foo"]
-
-
-def test_empty_tag_group_keeps_explicit_type():
-    group = {
-        "group_id": "g1",
-        "group_type": "tag",
-        "watch_users": [],
-        "watch_queries": [],
-    }
-    assert compat.resolve_tweet_group_template_key(group) == GROUP_TYPE_TAG
-    _ensure_tweet_group_template_key(group)
-    assert group["group_type"] == GROUP_TYPE_TAG
-    assert group[compat.TWEET_GROUP_TEMPLATE_KEY_FIELD] == GROUP_TYPE_TAG
-
-
-def test_empty_blogger_group_keeps_explicit_type():
-    group = {
-        "group_id": "g1",
-        "group_type": "blogger",
-        "watch_users": [],
-        "watch_queries": [],
-    }
-    assert compat.resolve_tweet_group_template_key(group) == GROUP_TYPE_BLOGGER
-
-
-def test_explicit_tag_type_yields_to_existing_users():
-    group = {
-        "group_id": "g1",
-        "group_type": "tag",
-        "watch_users": ["nasa"],
-        "watch_queries": [],
-    }
-    assert compat.resolve_tweet_group_template_key(group) == GROUP_TYPE_BLOGGER
-    _ensure_tweet_group_template_key(group)
-    assert group["watch_users"] == ["nasa"]
-
-
-def test_explicit_blogger_type_yields_to_existing_queries():
-    group = {
-        "group_id": "g1",
-        "group_type": "blogger",
-        "watch_users": [],
-        "watch_queries": ["#nasa"],
-    }
-    assert compat.resolve_tweet_group_template_key(group) == GROUP_TYPE_TAG
-    _ensure_tweet_group_template_key(group)
-    assert group["watch_queries"] == ["#nasa"]
-
-
-def test_mixed_group_keeps_both_lists():
-    group = {
-        "group_id": "g1",
-        "group_type": "tag",
-        "watch_users": ["nasa"],
-        "watch_queries": ["#nasa"],
-    }
-    assert compat.resolve_tweet_group_template_key(group) == GROUP_TYPE_TAG
-    _ensure_tweet_group_template_key(group)
-    assert group["watch_users"] == ["nasa"]
-    assert group["watch_queries"] == ["#nasa"]
-
-
-def test_missing_type_falls_back_to_template_key():
-    group = {
-        "group_id": "g1",
-        compat.TWEET_GROUP_TEMPLATE_KEY_FIELD: "tag",
-        "watch_users": [],
-        "watch_queries": [],
-    }
-    assert compat.resolve_tweet_group_template_key(group) == GROUP_TYPE_TAG
-
-
-def test_legacy_group_without_any_hint_is_blogger():
-    group = {"group_id": "g1", "watch_users": [], "watch_queries": []}
-    assert compat.resolve_tweet_group_template_key(group) == GROUP_TYPE_BLOGGER
 
 
 def test_tag_import_persists_reversible_string_queries():
@@ -1044,100 +1000,114 @@ def _scheduler_type(group: dict) -> str:
     )
 
 
-@pytest.mark.parametrize(
-    ("raw_type", "explicit"),
-    [
-        ("blogger", "blogger"),
-        ("user", "blogger"),
-        (" USERS ", "blogger"),
-        ("tag", "tag"),
-        (" Search ", "tag"),
-        ("query", "tag"),
-        ("keyword", "tag"),
-        ("list", "list"),
-        (" LISTS ", "list"),
-        (None, None),
-        (" ", None),
-        ("unknown", None),
-    ],
-)
-@pytest.mark.parametrize(
-    ("subscriptions", "single_type"),
-    [
-        ({}, None),
-        ({"watch_users": ["alice"]}, "blogger"),
-        ({"watch_queries": ["#space"]}, "tag"),
-        ({"watch_lists": ["123"]}, "list"),
-        ({"watch_users": ["alice"], "watch_queries": ["#space"]}, None),
-        ({"watch_users": ["alice"], "watch_lists": ["123"]}, None),
-        ({"watch_queries": ["#space"], "watch_lists": ["123"]}, None),
-        (
-            {
-                "watch_users": ["alice"],
-                "watch_queries": ["#space"],
-                "watch_lists": ["123"],
-            },
-            None,
-        ),
-    ],
-)
-def test_group_type_before_migration(raw_type, explicit, subscriptions, single_type):
-    for template, fallback in (
-        ("blogger", "blogger"),
-        (" TAG ", "tag"),
-        ("list", "list"),
-        ("group", "blogger"),
-        ("unknown", "blogger"),
-        (None, "blogger"),
-    ):
-        group = {"group_type": raw_type, "__template_key": template, **subscriptions}
-        before = deepcopy(group)
-        expected = single_type or explicit or fallback
-        mixed = len(subscriptions) > 1
-        assert groups._resolve_tweet_group_type(group) == (expected, mixed)
-        assert resolve_tweet_group_type(group) == expected
-        assert groups.resolve_tweet_group_template_key(group) == expected
-        assert _scheduler_type(group) == expected
-        assert group == before
-
-        groups._ensure_tweet_group_template_key(group)
-        assert group["group_type"] == group["__template_key"] == expected
-        for key in subscriptions:
-            assert group[key] == before[key]
+_USERS = {"watch_users": ["alice"]}
+_QUERIES = {"watch_queries": ["#space"]}
+_LISTS = {"watch_lists": ["123"]}
 
 
-@pytest.mark.parametrize("empty", [None, "", "  ", [], ["  "], [None, "", " \t"]])
 @pytest.mark.parametrize(
-    ("explicit", "field", "value", "expected", "account"),
+    "raw_type,template,subscriptions,expected",
     [
-        ("tag", "watch_users", "alice", "blogger", "alice"),
-        (
-            "list",
-            "watch_queries",
-            [{"query": "Space", "type": "tag"}],
-            "tag",
-            "q:#space",
-        ),
-        ("blogger", "watch_lists", [None, " ", "123"], "list", "list:123"),
+        ("blogger", "tag", {}, "blogger"),
+        ("blogger", "list", _QUERIES, "blogger"),
+        ("user", "tag", _LISTS, "blogger"),
+        (" USERS ", "list", _QUERIES | _LISTS, "blogger"),
+        ("tag", None, {}, "tag"),
+        ("tag", "blogger", _USERS, "tag"),
+        ("tag", "list", _USERS | _QUERIES, "tag"),
+        (" Search ", None, _LISTS, "tag"),
+        ("query", "blogger", _USERS | _LISTS, "tag"),
+        ("keyword", "list", {}, "tag"),
+        ("list", "tag", _LISTS, "list"),
+        (" LISTS ", "blogger", _QUERIES, "list"),
+        (None, "list", _USERS, "blogger"),
+        ("unknown", "blogger", _QUERIES, "tag"),
+        (" ", "tag", _LISTS, "list"),
+        (None, " TAG ", _USERS | _LISTS, "tag"),
+        (None, "list", {}, "list"),
+        ("unknown", "group", _QUERIES | _LISTS, "blogger"),
+        (None, "unknown", _USERS | _QUERIES | _LISTS, "blogger"),
+        (None, None, {}, "blogger"),
     ],
 )
-def test_group_type_ignores_empty_entries(
-    empty, explicit, field, value, expected, account
-):
-    group = {
-        "group_type": explicit,
-        "__template_key": "blogger",
-        "watch_users": empty,
-        "watch_queries": empty,
-        "watch_lists": empty,
-    }
+def test_group_type_before_migration(raw_type, template, subscriptions, expected):
+    group = deepcopy(subscriptions)
+    if raw_type is not None:
+        group["group_type"] = raw_type
+    if template is not None:
+        group["__template_key"] = template
+    before = deepcopy(group)
+    assert groups._resolve_tweet_group_type(group) == (expected, len(subscriptions) > 1)
+    assert resolve_tweet_group_type(group) == expected
+    assert compat.resolve_tweet_group_template_key(group) == expected
+    assert _scheduler_type(group) == expected
+    assert group == before
+
+    groups._ensure_tweet_group_template_key(group)
+    assert group["group_type"] == group["__template_key"] == expected
+    assert all(group[key] == value for key, value in subscriptions.items())
+
+
+@pytest.mark.parametrize(
+    "empty,explicit,expected,value,account",
+    [
+        (None, "tag", "blogger", "alice", "alice"),
+        ("", "list", "tag", "#Space", "q:#space"),
+        ("  ", "blogger", "list", ["123"], "list:123"),
+        ([], "tag", "blogger", ["alice"], "alice"),
+        (["  "], "list", "tag", [{"query": "Space", "type": "tag"}], "q:#space"),
+        ([None, "", " \t"], "blogger", "list", [None, " ", "123"], "list:123"),
+    ],
+)
+def test_group_type_ignores_empty_entries(empty, explicit, expected, value, account):
+    group = dict.fromkeys(GROUP_SOURCES.values(), empty)
+    group.update(group_type=explicit, __template_key="blogger")
     assert groups._resolve_tweet_group_type(group) == (explicit, False)
     assert _scheduler_type(group) == explicit
-    group[field] = value
+    group[GROUP_SOURCES[expected]] = value
+    assert groups._resolve_tweet_group_type(group) == (explicit, False)
+    assert _scheduler_type(group) == explicit
+
+    group["group_type"] = ""
     assert groups._resolve_tweet_group_type(group) == (expected, False)
     assert _scheduler_type(group) == expected
-    # Pass the raw group directly so the reader constructor cannot repair it.
     parsed = SchedulerConfigReader({}, None).parse_schedule_group(group, 1)
     assert parsed.group_type == expected
     assert parsed.account_keys == [account]
-    assert group["group_type"] == explicit
+    assert group["group_type"] == ""
+
+
+@pytest.mark.parametrize(
+    "kind,entry,delete,accounts",
+    [("blogger", "alice", True, []), ("tag", "#new", False, ["q:#old", "q:#new"])],
+)
+def test_mixed_legacy_edit_keeps_type_and_inactive_sources(
+    make_config, kind, entry, delete, accounts
+):
+    raw = {
+        "group_id": "mixed",
+        "group_type": kind,
+        "__template_key": kind,
+        "watch_users": ["alice"],
+        "watch_queries": ["#old"],
+        "push_targets": ["telegram:FriendMessage:1"],
+    }
+    config = make_config(push={"tweet_groups": [deepcopy(raw)]})
+    reader = SchedulerConfigReader(config, None)
+    group = reader.schedule_group("mixed")
+    assert group.group_type == kind
+    change = apply_subscription_change(config, reader, group, [entry], delete=delete)
+    assert change.saved and change.total_after == len(accounts)
+    reloaded = reader.schedule_group("mixed")
+    assert reloaded.group_type == kind and reloaded.account_keys == accounts
+    inactive = "watch_queries" if kind == "blogger" else "watch_users"
+    assert config["push"]["tweet_groups"][0][inactive] == raw[inactive]
+
+
+def test_numeric_target_requires_ascii_digits():
+    reader = SchedulerConfigReader({}, None)
+    assert reader.parse_target_to_umo("²", "aiocqhttp") is None
+    assert (
+        reader.parse_target_to_umo("12345", "aiocqhttp")
+        == "aiocqhttp:GroupMessage:12345"
+    )

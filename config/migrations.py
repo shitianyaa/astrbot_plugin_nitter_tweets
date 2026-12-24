@@ -6,6 +6,11 @@ import copy
 import re
 
 try:
+    from ..shared.group_ids import (
+        DEFAULT_GROUP_ALIASES,
+        is_default_group,
+        normalize_group_id,
+    )
     from ..shared.observability import safe_log
     from .groups import (
         TWEET_GROUP_TEMPLATE_KEY_FIELD,
@@ -15,6 +20,11 @@ try:
     )
     from .reader import config_get, parse_config_bool
 except ImportError:
+    from shared.group_ids import (
+        DEFAULT_GROUP_ALIASES,
+        is_default_group,
+        normalize_group_id,
+    )
     from shared.observability import safe_log
     from config.groups import (
         TWEET_GROUP_TEMPLATE_KEY_FIELD,
@@ -120,10 +130,46 @@ def _upgrade_config_v1(draft: dict) -> list[dict]:
             group.pop("interval_check_enabled", None)
             group.update(enabled=False, check_interval_minutes=0, daily_check_times=[])
             disabled.append(group)
-        elif not parse_config_bool(group.get("daily_check_enabled"), True):
+        elif "daily_check_enabled" in group and not parse_config_bool(
+            group.get("daily_check_enabled"), False
+        ):
             group["daily_check_times"] = []
         group["daily_check_enabled"] = True
     return disabled
+
+
+_MODERN_GROUP_SCHEDULE_KEYS = frozenset(
+    {
+        "enabled",
+        "check_interval_minutes",
+        "daily_check_enabled",
+        "daily_check_times",
+        "notify_no_updates",
+        "translate_enabled",
+        "filter_reposts_enabled",
+    }
+)
+_DEFAULT_GROUP_ALIAS_KEYS = frozenset(
+    normalize_group_id(alias) for alias in DEFAULT_GROUP_ALIASES
+)
+
+
+def _is_legacy_v24_default_group(group: dict) -> bool:
+    """Detect v2.4 auto-migrated default groups that relied on global schedule."""
+    if _MODERN_GROUP_SCHEDULE_KEYS & group.keys():
+        return False
+    group_id = str(group.get("group_id") or "").strip()
+    if group_id and is_default_group(group_id):
+        return True
+    name = str(group.get("name") or "").strip()
+    if name == "旧版博主订阅":
+        return True
+    raw_aliases = group.get("aliases")
+    if isinstance(raw_aliases, (list, tuple, set)):
+        alias_keys = {normalize_group_id(str(item or "")) for item in raw_aliases}
+        if alias_keys & _DEFAULT_GROUP_ALIAS_KEYS:
+            return True
+    return False
 
 
 def _has_legacy_schedule(group: dict) -> bool:
@@ -141,6 +187,7 @@ def _has_legacy_schedule(group: dict) -> bool:
         or "scheduled_fetch_limit" in group
         or "schedule_enabled" in group
         or group.get(TWEET_GROUP_TEMPLATE_KEY_FIELD) == TWEET_GROUP_TEMPLATE_KEY_LEGACY
+        or _is_legacy_v24_default_group(group)
     )
 
 

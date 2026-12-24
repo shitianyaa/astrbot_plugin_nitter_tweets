@@ -32,6 +32,7 @@ try:
     from .plugin_api import NitterWebAPI
     from .scheduler import NitterTweetScheduler
     from .shared import clamp_float, clamp_int
+    from .shared.observability import _instance_label, safe_block_log
 except ImportError:
     from ai import TweetTranslator
     from command_handlers import (
@@ -54,6 +55,7 @@ except ImportError:
     from plugin_api import NitterWebAPI
     from scheduler import NitterTweetScheduler
     from shared import clamp_float, clamp_int
+    from shared.observability import _instance_label, safe_block_log
 
 
 @register(
@@ -79,9 +81,10 @@ class NitterTweetsPlugin(
         self.fxtwitter = FxTwitterClient(proxy_url=fetch_proxy_url(config, "api"))
         for key, values in self.nitter.ignored_legacy_instances.items():
             labels = ", ".join(self._instance_log_label(value) for value in values)
-            logger.warning(
+            safe_block_log(
+                "warning",
                 f"[NitterTweets] 已忽略已删除配置 {key} 中的实例: {labels}；"
-                "请手动填写到 instances，插件不会迁移或写回旧字段"
+                "请手动填写到 instances，插件不会迁移或写回旧字段",
             )
         if not self.nitter.instances:
             logger.warning(
@@ -150,14 +153,22 @@ class NitterTweetsPlugin(
 
     @staticmethod
     def _instance_log_label(value: str) -> str:
-        """Keep startup diagnostics useful without logging URL paths."""
+        """Keep startup diagnostics useful without leaking private instance hosts."""
+        raw = str(value or "").strip()
+        if not raw:
+            return "<invalid>"
         try:
-            parsed = urlsplit(str(value or "").strip())
+            parsed = urlsplit(raw)
             host = parsed.hostname or ""
-            port = f":{parsed.port}" if parsed.port else ""
-            return f"{parsed.scheme}://{host}{port}" if parsed.scheme and host else host
+            port = parsed.port
         except ValueError:
             return "<invalid>"
+        if not host:
+            return "<invalid>"
+        if port:
+            host = f"{host}:{port}"
+        origin = f"{parsed.scheme}://{host}" if parsed.scheme else host
+        return _instance_label(origin)
 
     async def initialize(self):
         logger.info(

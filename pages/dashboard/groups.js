@@ -13,6 +13,37 @@ const EDITABLE_FIELDS = [
 ];
 const INVALID_GROUP_FIELDS = ["invalid_push_targets", "invalid_watch_users", "invalid_watch_queries", "invalid_watch_lists"];
 
+function inferQueryType(value) {
+  return String(value || "").trim().startsWith("#") ? "tag" : "phrase";
+}
+
+function partialSyncWarning(res, fallbackPrefix) {
+  if (!res) return "";
+  if (res.sync_error || res.runtime_error || res.cleanup_status === "partial_failure") {
+    if (res.message) return res.message;
+    const parts = [];
+    if (res.runtime_error) parts.push(`运行数据清理失败：${res.runtime_error}`);
+    if (res.sync_error) parts.push(`数据库同步失败：${res.sync_error}`);
+    return parts.length ? `${fallbackPrefix}，${parts.join("；")}` : `${fallbackPrefix}，但存在部分同步失败`;
+  }
+  return "";
+}
+
+function mergeDraftAfterToggle(prevServer, prevDraft, nextServer) {
+  const nextSnap = snapshotGroup(nextServer);
+  if (!prevDraft || !prevServer) return nextSnap;
+  const prevSnap = snapshotGroup(prevServer);
+  for (const field of [...EDITABLE_FIELDS, ...INVALID_GROUP_FIELDS]) {
+    if (field === "enabled") continue;
+    if (JSON.stringify(prevDraft[field]) !== JSON.stringify(prevSnap[field])) {
+      nextSnap[field] = Array.isArray(prevDraft[field])
+        ? prevDraft[field].map(item => (item && typeof item === "object" ? { ...item } : item))
+        : prevDraft[field];
+    }
+  }
+  return nextSnap;
+}
+
 function snapshotGroup(group) {
   if (!group) return null;
   const snap = {};
@@ -24,7 +55,11 @@ function snapshotGroup(group) {
     } else if (f === "daily_check_times" || f === "push_targets" || f === "watch_users") {
       snap[f] = Array.isArray(group[f]) ? [...group[f]] : [];
     } else if (f === "watch_queries") {
-      snap[f] = Array.isArray(group[f]) ? group[f].map(q => typeof q === "string" ? { query: q, type: "tag" } : { query: q.query, type: q.type || "tag" }) : [];
+      snap[f] = Array.isArray(group[f])
+        ? group[f].map(q => typeof q === "string"
+          ? { query: q, type: inferQueryType(q) }
+          : { query: q.query, type: q.type || inferQueryType(q.query) })
+        : [];
     } else if (f === "check_interval_minutes") {
       snap[f] = group[f] ?? 30;
     } else if (f === "max_tweets_per_check") {
@@ -392,27 +427,28 @@ function groupPushControls(groupId, control, expandedChecks) {
 async function toggleGroupEnabled(gid, enabled, input) {
   if (!state.groups.some(g => g.group_id === gid)) return;
   const res = await withAction(async () => {
+    const prevServer = state.groups.find(g => g.group_id === gid);
+    const prevDraft = state.groupDrafts[gid];
     const updated = await apiPost("web/groups/update", { group_id: gid, enabled });
-    // 草稿走 updateDraft：rev 缓存必须失效，否则脏检查会读到旧 JSON
-    updateDraft(gid, "enabled", enabled);
+    const message = enabled ? "分组已启用" : "分组已停用";
+    const warnMsg = partialSyncWarning(updated, message);
     if (updated?.group) {
       // update 响应带回与 web/groups 同一序列化的分组（含 attention_items）：
-      // 原位替换卡片数据，不走 refreshViewData("groups")——那要发 5 个请求，
-      // 而启停不碰历史与最近推送
+      // 原位替换卡片数据，并用最新服务端快照重建草稿（仅保留尚未保存的其他编辑字段），
+      // 避免后续改名时把别处更新过的 push_targets / watch_users 用旧草稿覆盖回去。
       state.groups = state.groups.map(g =>
         g.group_id === updated.group.group_id ? updated.group : g,
       );
+      state.groupDrafts[gid] = mergeDraftAfterToggle(prevServer, prevDraft, updated.group);
       markData("groups");
+      // 启停会改变总览计数，刷新失败时保留旧快照。
+      await reloadOverviewData().catch(() => {});
+      markData("overview");
     } else {
-      // 兜底：响应缺分组对象时整组重拉（reloadGroupState 内含 overview）
+      updateDraft(gid, "enabled", enabled);
       await reloadGroupState();
-      return { message: enabled ? "分组已启用" : "分组已停用" };
     }
-    // 总览快照随启停过期（启用计数、需要关注条目）：就地重拉一次再冲刷，
-    // 失败保留旧值——15s TTL 与下次 overview 刷新仍会兜底
-    await reloadOverviewData().catch(() => {});
-    markData("overview");
-    return { message: enabled ? "分组已启用" : "分组已停用" };
+    return warnMsg ? { message: warnMsg, alertKind: "warn" } : { message };
   }, undefined, { reload: false });
   // 失败或被在途动作丢弃时 withAction 返回 null，且不会重渲染：
   // 浏览器已经把勾选框翻过去了，必须手动退回。读草稿而不是 !enabled，
@@ -707,7 +743,8 @@ function renderEntityChips(container, group, draft) {
             successText: false,
             mutate: () => {
               const current = state.groupDrafts[group.group_id]?.invalid_watch_users || [];
-              updateDraft(group.group_id, "invalid_watch_users", current.filter(x => x !== val));
+              const idx = current.indexOf(val);
+              if (idx >= 0) updateDraft(group.group_id, "invalid_watch_users", current.filter((_, i) => i !== idx));
             },
           });
         }}),
@@ -749,7 +786,7 @@ function renderEntities(group, draft) {
           }
           // 添加是纯增量操作：只写草稿，用户点「保存」时统一提交
           const current = state.groupDrafts[group.group_id]?.[field] || [];
-          updateDraft(group.group_id, field, [...current, isTag ? { query: v, type: "tag" } : v]);
+          updateDraft(group.group_id, field, [...current, isTag ? { query: v, type: inferQueryType(v) } : v]);
           if (inp) inp.value = "";
           rerenderEntityChips(group.group_id);
         }
@@ -1154,6 +1191,9 @@ async function submitCreateGroup() {
     const res = await apiPost("web/groups/create", { name, group_type: gType });
     closeCreateGroupModal();
     if (res?.group) state.selectedGroupId = res.group.group_id;
+    const warnMsg = partialSyncWarning(res, "分组已创建");
+    if (warnMsg) return { message: warnMsg, alertKind: "warn" };
+    return res;
   }, "分组创建成功");
 }
 
@@ -1167,7 +1207,7 @@ async function saveGroup(gid, successText = "分组已保存") {
     if (editor) editor.inert = true;
     refreshSheetSaveState();
     try {
-      await persistGroupDraft(gid, d);
+      return await persistGroupDraft(gid, d);
     } finally {
       if (editor) editor.inert = false;
     }
@@ -1186,8 +1226,10 @@ async function persistGroupDraft(gid, d) {
   }
   const saveFields = Object.keys(payload).some(key => key !== "group_id");
   let needsReload = false;
+  let syncWarning = "";
   if (saveFields) {
     const res = await apiPost("web/groups/update", payload);
+    syncWarning = partialSyncWarning(res, "分组已保存");
     // 在黑名单请求之前确认分组。旧响应缺少 group 时先用已提交草稿，再拉取权威值。
     const saved = res?.group || { ...serverGroup, ...d };
     needsReload = !res?.group;
@@ -1199,7 +1241,8 @@ async function persistGroupDraft(gid, d) {
     await flushPendingBlacklists(gid);
   } catch (err) {
     if (!saveFields) throw err;
-    throw new Error(`分组已保存。${err.message}`, { cause: err });
+    const prefix = syncWarning ? `${syncWarning}。` : "分组已保存。";
+    throw new Error(`${prefix}${err.message}`, { cause: err });
   } finally {
     // 概览刷新失败不应掩盖逐目标保存结果。
     try {
@@ -1209,6 +1252,7 @@ async function persistGroupDraft(gid, d) {
       showAlert("保存后的数据刷新失败，请稍后刷新。", "warn");
     }
   }
+  if (syncWarning) return { message: syncWarning, alertKind: "warn" };
 }
 
 function confirmDeleteGroup(gid) {
@@ -1219,7 +1263,7 @@ function confirmDeleteGroup(gid) {
     action: () => withAction(async () => {
       // 抽屉开在被删分组上时，等删除真正成功再关：先关再问会让「取消」
       // 把用户留在编辑器外面（closeSheet 的未保存守卫也被绕过了）。
-      await apiPost("web/groups/delete", { group_id: gid, force: true, confirm: "DELETE" });
+      const res = await apiPost("web/groups/delete", { group_id: gid, force: true, confirm: "DELETE" });
       delete state.targetProbeResults[gid];
       delete state.pendingBlacklists[gid];
       delete state.groupDrafts[gid];
@@ -1229,6 +1273,9 @@ function confirmDeleteGroup(gid) {
         state.selectedGroupId = "";
         if (sheetOpen) closeSheet({ force: true });
       }
+      const warnMsg = partialSyncWarning(res, "分组已删除");
+      if (warnMsg) return { message: warnMsg, alertKind: "warn" };
+      return res;
     }, "分组已删除"),
   });
 }

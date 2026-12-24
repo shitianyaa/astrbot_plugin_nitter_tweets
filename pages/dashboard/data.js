@@ -186,7 +186,9 @@ async function withAction(action, successText, { reload = true, rerender = null 
       if (!ok) return res;
     } else if (rerender) await rerender();
     if (successText !== false && (successText || res?.message)) {
-      showAlert(successText || res?.message);
+      const alertKind = res?.alertKind || "success";
+      const alertText = res?.alertKind ? (res.message || successText) : (successText || res?.message);
+      showAlert(alertText, alertKind);
     }
     return res;
   } catch (err) { showAlert(err.message || "操作失败", "error"); return null; }

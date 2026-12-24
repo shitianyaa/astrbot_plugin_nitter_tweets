@@ -399,6 +399,43 @@ def test_v240_jump_disables_old_groups_only_once(load_config, old_enabled, monke
     assert not warnings
 
 
+def test_v240_minimal_default_group_direct_upgrade_disables_push(
+    load_config, monkeypatch
+):
+    """v2.4.0 auto-migrated default group lacks enabled/interval_check_enabled."""
+    stored = {
+        "schedule": {"schedule_enabled": False},
+        "push": {
+            "tweet_groups": [
+                {
+                    "__template_key": "blogger",
+                    "group_type": "blogger",
+                    "name": "默认分组",
+                    "group_id": "default",
+                    "aliases": ["global", "全局", "默认分组"],
+                    "watch_users": ["alice"],
+                    "push_targets": [TARGET],
+                }
+            ]
+        },
+    }
+    config = load_config(stored)
+    warnings = []
+    monkeypatch.setattr(observability.logger, "warning", warnings.append)
+
+    assert migrate_plugin_config(config) is True
+    saved = config["push"]["tweet_groups"][0]
+    assert saved["enabled"] is False
+    assert saved["check_interval_minutes"] == 0
+    assert saved["daily_check_times"] == []
+    parsed = SchedulerConfigReader(config, None).schedule_group("default")
+    assert parsed is not None
+    assert parsed.enabled is False
+    assert parsed.check_interval_minutes == 0
+    assert not parsed.has_schedule
+    assert any("v2.4" in msg and "防误推" in msg for msg in warnings)
+
+
 # 分组定时配置迁移
 
 
@@ -407,6 +444,9 @@ def warnings(monkeypatch):
     messages = []
     monkeypatch.setattr("shared.observability.logger.warning", messages.append)
     return messages
+
+
+_MISSING = object()
 
 
 @pytest.mark.parametrize(
@@ -419,7 +459,9 @@ def warnings(monkeypatch):
         ("0", False),
         ("off", False),
         ("no", False),
-        (None, True),
+        (None, False),
+        ("maybe", False),
+        pytest.param(_MISSING, True, id="missing"),
         (True, True),
         ("true", True),
         ("1", True),
@@ -432,9 +474,10 @@ def test_daily_switch_is_consumed_once(switch, keep_times, make_config):
         "group_id": "daily",
         "enabled": True,
         "check_interval_minutes": 0,
-        "daily_check_enabled": switch,
         "daily_check_times": times,
     }
+    if switch is not _MISSING:
+        group["daily_check_enabled"] = switch
     config = make_config(push={"tweet_groups": [group]})
     assert migrate_plugin_config(config)
     saved = config["push"]["tweet_groups"][0]

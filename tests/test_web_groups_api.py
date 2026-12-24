@@ -618,7 +618,7 @@ async def test_update_group_response_carries_serialized_group_without_warning(
     del _group_raw(config)["group_type"]
     with (
         patch.object(config, "save_config", wraps=config.save_config) as save,
-        patch("plugin_api.groups.logger.warning") as warning,
+        patch("plugin_api.groups.safe_block_log") as warning,
     ):
         result = await api.update_group({"group_id": "g", "enabled": False})
 
@@ -655,18 +655,28 @@ async def test_group_reenable_recognizes_legacy_false_value(stored_enabled):
 
 
 @pytest.mark.asyncio
-async def test_update_group_save_failure_preserves_config_and_skips_sync():
+@pytest.mark.parametrize(
+    "operation,payload,error,expected",
+    [
+        ("update_group", {"enabled": False}, OSError("write failed"), "write failed"),
+        ("delete_group", {"force": True, "confirm": "DELETE"}, OSError(), "OSError"),
+    ],
+)
+async def test_failed_save_keeps_config_and_skips_runtime_changes(
+    operation, payload, error, expected
+):
     api, config, storage = _make_group_api()
-    previous = config_get(config, "tweet_groups")
+    storage.delete_group_runtime_data = AsyncMock()
+    previous = deepcopy(config_get(config, "tweet_groups"))
     with (
-        patch.object(config, "save_config", side_effect=OSError("write failed")),
-        patch("plugin_api.groups.logger.warning"),
+        patch.object(config, "save_config", side_effect=error),
+        patch("plugin_api.groups.safe_block_log"),
     ):
-        result = await api.update_group({"group_id": "g", "enabled": False})
+        result = await getattr(api, operation)({"group_id": "g", **payload})
 
-    assert result["success"] is False
-    assert "write failed" in result["error"]
+    assert result["success"] is False and expected in result["error"]
     assert config_get(config, "tweet_groups") == previous
+    storage.delete_group_runtime_data.assert_not_awaited()
     storage.migrate_and_sync.assert_not_awaited()
 
 
@@ -964,12 +974,13 @@ def test_dashboard_update_preserves_inactive_mixed_legacy_watch_lists():
     [("tag", "watch_queries", "[object Object]"), ("list", "watch_lists", "bad-id")],
 )
 @pytest.mark.asyncio
-async def test_dashboard_rename_preserves_invalid_sources_and_times(
+async def test_dashboard_preserves_invalid_entries_until_sources_are_edited(
     group_type, field, invalid
 ):
     api, config, _ = _make_group_api(group_type)
     raw = _group_raw(config)
     raw[field].append(invalid)
+    raw["push_targets"] = [12345]
     raw["daily_check_times"] = ["08:00", "25:00"]
     original = deepcopy(raw)
     group = api._serialize_group(api.scheduler.config_reader.schedule_groups()[0])
@@ -992,6 +1003,16 @@ async def test_dashboard_rename_preserves_invalid_sources_and_times(
     assert response["group"]["name"] == "renamed"
     assert _group_raw(config)[field] == original[field]
     assert _group_raw(config)["daily_check_times"] == original["daily_check_times"]
+    assert _group_raw(config)["push_targets"] == [12345]
+    assert response["group"]["push_targets"] == []
+    assert response["group"]["invalid_push_targets"] == ["12345"]
+
+    rejected = await api.update_group({"group_id": "g", field: [invalid]})
+    assert not rejected["success"]
+    assert _group_raw(config)[field] == original[field]
+    clean = ["space telescope"] if group_type == "tag" else ["67890"]
+    assert (await api.update_group({"group_id": "g", field: clean}))["success"]
+    assert _group_raw(config)[field] == clean
 
 
 def test_dashboard_group_serialization_preserves_hide_original_toggle():
@@ -1041,3 +1062,26 @@ async def test_group_interval_validation_and_partial_save():
         assert not result["success"]
     await api.update_group({"group_id": "g", "enabled": False})
     assert _group_raw(config)["check_interval_minutes"] == 0
+
+
+@pytest.mark.asyncio
+async def test_clear_seen_web_and_command_reject_when_check_lock_busy(
+    make_config, make_subscription_plugin, command_event
+):
+    plugin = make_subscription_plugin(make_config(tweet_groups=[{"group_id": "g"}]))
+    api = NitterWebAPI(plugin)
+    storage = plugin.scheduler.storage
+    storage.clear_seen_records = AsyncMock(return_value=5)
+    storage.delete_legacy_seen_kv = AsyncMock(return_value=False)
+    async with plugin.scheduler.check_lock:
+        busy = await api.clear_seen("g")
+        await plugin._cmd_tweets_clear_seen_impl(command_event, "g")
+
+    assert not busy["success"] and "正在进行" in busy["error"]
+    assert "正在进行" in command_event.send.await_args.args[0]
+    storage.clear_seen_records.assert_not_awaited()
+    storage.delete_legacy_seen_kv.assert_not_awaited()
+
+    result = await api.clear_seen("g")
+    assert result["success"] and result["deleted"] == 5
+    storage.clear_seen_records.assert_awaited_once_with("g")

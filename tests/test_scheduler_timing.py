@@ -6,10 +6,8 @@
 
 from __future__ import annotations
 
-import ast
 import asyncio
 import datetime as dt
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -332,30 +330,7 @@ def test_manual_check_waits_for_existing_manual_check_lock():
     asyncio.run(scenario())
 
 
-# 汇报、订阅协作与构造约束
-
-
-def test_scheduler_tests_always_run_the_constructor():
-    violations = []
-    root = Path(__file__).parent
-    for path in root.rglob("*.py"):
-        source = path.read_text(encoding="utf-8-sig")
-        if "__new__" not in source:
-            continue
-        for node in ast.walk(ast.parse(source, filename=str(path))):
-            if not isinstance(node, ast.Call) or not isinstance(
-                node.func, ast.Attribute
-            ):
-                continue
-            if node.func.attr != "__new__":
-                continue
-            owner = ast.unparse(node.func.value).split(".")[-1]
-            target = ast.unparse(node.args[0]).split(".")[-1] if node.args else ""
-            if owner == "NitterTweetScheduler" or (
-                owner == "object" and target == "NitterTweetScheduler"
-            ):
-                violations.append(f"{path.relative_to(root)}:{node.lineno}")
-    assert not violations, f"Use make_scheduler() at {violations}"
+# 汇报与订阅协作
 
 
 def test_reporter_builds_ordered_targets_and_respects_empty_override(make_scheduler):

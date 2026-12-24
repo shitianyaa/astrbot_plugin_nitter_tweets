@@ -269,7 +269,7 @@ UMO 的第一段是平台实例 ID，不能直接据此断言平台类型。
 
 ### 逐目标提交
 
-`schedule_delivery` 先登记 `prepared`。真正提交某个分块前，通过 `shared/delivery_trace.py` 的上下文回调将对应记录置为 `sending`。
+`schedule_delivery` 先登记 `prepared`。真正提交某个分块前，通过 `shared/push_control.py` 的上下文回调将对应记录置为 `sending`。
 每块返回后立即按 ID 结算并写相应历史，最终结果再合并已完成的分块。退出时恢复回调和推文 ID 上下文。
 
 中断时区分未提交、已提交但无回执、已收到回执的部分。恢复时丢弃未提交的 `prepared` 意图，

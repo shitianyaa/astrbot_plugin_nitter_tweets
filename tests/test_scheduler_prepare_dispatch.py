@@ -17,7 +17,7 @@ from astrbot.api.all import Plain
 import scheduler as scheduler_module
 from config import MEDIA_ONLY_MODES
 from delivery import TweetSender
-from delivery.outcomes import SendOutcome, send_chunk_with_receipts
+from delivery.outcomes import MergedSendOutcome, SendOutcome, send_chunk_with_receipts
 from media_support.xdown import XdownMediaCandidate
 from scheduler import NitterTweetScheduler
 from scheduler.candidates import CandidateCollectionResult
@@ -1752,3 +1752,140 @@ class SchedulerDispatchTest(SQLiteSchedulerCase):
         self.assertEqual(second.new_tweet_count, 0)
         self.assertEqual(second.pushed_target_attempts, 0)
         self.assertEqual(len(sender.sent), 2)
+
+    async def test_merged_forward_chunk_early_failure_leaves_unattempted_tail_pending(
+        self,
+    ):
+        ids = [str(i) for i in range(109, 100, -1)]
+        scan = {
+            "tweets": [make_tweet("NASA", sid) for sid in ids],
+            "scanned_status_ids": [*ids, "100"],
+            "latest_status_id": ids[0],
+        }
+        nitter = _SchedulerNitter({"NASA": [scan]})
+        sender = TweetSender({"merge_tweet_threshold": 2})
+        chunk = sender._send_merged_forward_chunk_to_umo = AsyncMock(
+            return_value=MergedSendOutcome(
+                False,
+                "failed",
+                error="first chunk down",
+                delivery_status="failed",
+                delivery_error="first chunk down",
+            )
+        )
+        direct = sender.send_to_umo_with_outcome = AsyncMock(
+            return_value=SendOutcome(True, "direct", delivered_status_ids=("101",))
+        )
+        group = {
+            "group_id": "default",
+            "watch_users": ["NASA"],
+            "push_targets": [MERGED],
+        }
+        scheduler = self._create_scheduler(
+            {
+                "schedule_enabled": True,
+                "merge_tweet_threshold": 2,
+                "tweet_groups": [group],
+            },
+            nitter=nitter,
+            sender=sender,
+        )
+        storage = scheduler.storage
+        await storage.migrate_and_sync(
+            scheduler._schedule_groups(log_invalid_targets=False)
+        )
+        await storage.put_scan_baseline("global", "NASA", ["100"])
+
+        await scheduler.run_check(reason="chunk_early_failure")
+        chunk.assert_awaited_once()
+        batches = chunk.await_args.args[2]
+        self.assertEqual(sender._status_ids_from_batches(batches), tuple(ids[:-1]))
+        direct.assert_not_awaited()
+        self.assertNotIn("101", await storage.get_seen_ids("global", "NASA"))
+        watermarks = await storage.get_group_scan_watermarks("global")
+        self.assertEqual(watermarks.get("NASA"), ["100"])
+        deliveries = await storage.get_schedule_deliveries("global", MERGED, ids)
+        self.assertNotIn("101", deliveries)
+        history = await storage.get_push_history("global", "NASA")
+        self.assertNotIn("101", {row.status_id for row in history})
+
+        await scheduler.run_check(reason="chunk_tail_retry")
+        chunk.assert_awaited_once()
+        direct.assert_awaited_once()
+        self.assertEqual(
+            [tweet.status_id for tweet in direct.await_args.args[4]], ["101"]
+        )
+        self.assertIn("101", await storage.get_seen_ids("global", "NASA"))
+        watermarks = await storage.get_group_scan_watermarks("global")
+        self.assertEqual(watermarks["NASA"][0], "109")
+
+    async def test_set_push_paused_cancelled_during_sqlite_still_updates_memory(self):
+        group = {
+            "group_id": "default",
+            "watch_users": ["NASA"],
+            "push_targets": [DIRECT],
+        }
+        scheduler = self._create_scheduler({"tweet_groups": [group]})
+        await scheduler._ensure_storage_ready()
+        _start(scheduler, scheduler._schedule_group("default"))
+        active = scheduler._active_push
+        storage = scheduler.storage
+        original = storage.set_push_pause
+
+        async def cancel_during_write(paused):
+            entered, release = asyncio.Event(), asyncio.Event()
+
+            async def slow_write(*args):
+                entered.set()
+                await release.wait()
+                return await original(*args)
+
+            with patch.object(storage, "set_push_pause", slow_write):
+                task = asyncio.create_task(
+                    scheduler.set_push_paused("", paused, origin="test")
+                )
+                await asyncio.wait_for(entered.wait(), timeout=2)
+                task.cancel()
+                await asyncio.sleep(0)
+                release.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+
+            self.assertEqual(await storage.get_push_pauses(), (paused, set()))
+            self.assertIs(scheduler._push_paused, paused)
+            self.assertEqual(
+                scheduler._push_block_reason("default"), "push_paused" if paused else ""
+            )
+
+        await cancel_during_write(True)
+        self.assertTrue(active.stop.is_set())
+        await cancel_during_write(False)
+        self.assertTrue(active.stop.is_set())
+
+    async def test_cleanup_batch_media_many_finishes_all_batches_on_cancel(self):
+        started = asyncio.Event()
+        release = threading.Event()
+        loop = asyncio.get_running_loop()
+        cleaned = []
+
+        def cleanup(tweets):
+            sid = tweets[0].status_id
+            if sid == "1":
+                loop.call_soon_threadsafe(started.set)
+                release.wait(timeout=2)
+            cleaned.append(sid)
+
+        scheduler = self._create_scheduler(
+            {}, media=types.SimpleNamespace(cleanup_after_send=cleanup)
+        )
+        batches = [_batch(sid) for sid in ("1", "2", "3")]
+        task = asyncio.create_task(scheduler._cleanup_batch_media_many(batches))
+        await asyncio.wait_for(started.wait(), timeout=2)
+        task.cancel()
+        await asyncio.sleep(0)
+        release.set()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+
+        self.assertEqual(cleaned, ["1", "2", "3"])
+        self.assertTrue(all(batch.media_cleaned for batch in batches))

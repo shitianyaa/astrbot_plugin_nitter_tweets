@@ -163,8 +163,7 @@ class DispatchStage:
                     group.group_id, result.targets, batch, seen_map
                 )
         finally:
-            for batch in batches:
-                await self._host._cleanup_batch_media(batch)
+            await self._host._cleanup_batch_media_many(batches)
 
     async def _commit_delivered_batch(
         self,
@@ -338,10 +337,13 @@ class DispatchStage:
             platform_chunk_completed.reset(completed_token)
             platform_tweet_ids.reset(ids_token)
         receipt = build_chunk_receipt(ids, outcome)
+        settled_ids = {row.status_id for row in receipt.tweets}
+        unattempted = [sid for sid in ids if sid not in settled_ids]
         await host._settle_scheduled_target(
             group_id,
             target,
             [completed.get(row.status_id, row) for row in receipt.tweets],
+            unattempted,
             scope=scope,
         )
         return outcome
@@ -549,26 +551,44 @@ class DispatchStage:
         return pending_batches, immediate_batches_sent
 
     async def cleanup_batch_media(self, batch: PendingTweetBatch) -> None:
-        """Clean one prepared batch at most once, including cancellation paths."""
+        """Clean one prepared batch at most once, shielding active cleanup from cancellation."""
         if batch.media_cleaned:
             return
         batch.media_cleaned = True
-        try:
-            await asyncio.to_thread(self._host.media.cleanup_after_send, batch.tweets)
-        except BaseException:
+        work = asyncio.create_task(
+            asyncio.to_thread(self._host.media.cleanup_after_send, batch.tweets)
+        )
+        cancelled: asyncio.CancelledError | None = None
+        while not work.done():
+            try:
+                await asyncio.wait({work})
+            except asyncio.CancelledError as exc:
+                cancelled = exc
+        exc = work.exception()
+        if exc is not None:
             batch.media_cleaned = False
-            raise
+            if cancelled is not None:
+                raise cancelled from exc
+            raise exc
+        if cancelled is not None:
+            raise cancelled
 
     async def cleanup_batch_media_many(self, batches: list[PendingTweetBatch]) -> None:
+        cancelled: asyncio.CancelledError | None = None
         for batch in batches:
             try:
                 await self._host._cleanup_batch_media(batch)
+            except asyncio.CancelledError as exc:
+                if cancelled is None:
+                    cancelled = exc
             except Exception as exc:
                 safe_block_log(
                     "warning",
                     "[NitterTweets] 批量媒体清理失败，继续清理其余批次: "
                     f"source={format_subscription_source(batch.username)}, error={type(exc).__name__}",
                 )
+        if cancelled is not None:
+            raise cancelled
 
     async def _pending_target_batches(
         self,
@@ -609,22 +629,38 @@ class DispatchStage:
         """成功与已处理的失败均结束该目标。受控推送已在结算回执时写入历史。"""
         host = self._host
         success = delivery_history_status(outcome) == "success"
-        for batch, _ in batches:
+        attempted = getattr(outcome, "attempted_status_ids", None)
+        attempted_set = (
+            None if attempted is None else {str(sid) for sid in attempted if str(sid)}
+        )
+        for batch, tweets in batches:
+            if attempted_set is not None and any(
+                str(tweet.status_id) not in attempted_set
+                for tweet in tweets
+                if tweet.status_id
+            ):
+                continue
             await host._mark_batch_target_delivered(batch, target, on_target_delivered)
         if getattr(host, "_active_push", None) is not None:
             return success
 
         # 兼容单独调用发送入口的宿主。部分送达时按整个目标的回执筛选历史。
-        history_ids = set(
-            host._delivery_history_status_ids(
-                outcome, [tweet for _, tweets in batches for tweet in tweets]
-            )
-        )
+        candidate_tweets = [
+            tweet
+            for _, tweets in batches
+            for tweet in tweets
+            if attempted_set is None
+            or not tweet.status_id
+            or str(tweet.status_id) in attempted_set
+        ]
+        history_ids = set(host._delivery_history_status_ids(outcome, candidate_tweets))
         for batch, tweets in batches:
             ids = tuple(
                 str(tweet.status_id)
                 for tweet in tweets
-                if tweet.status_id and str(tweet.status_id) in history_ids
+                if tweet.status_id
+                and str(tweet.status_id) in history_ids
+                and (attempted_set is None or str(tweet.status_id) in attempted_set)
             )
             if ids:
                 await host._record_batch_push_history(

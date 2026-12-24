@@ -12,17 +12,19 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
-from astrbot.api import logger
-
 try:
     from ..config.compat import config_get
 except ImportError:
     from config.compat import config_get
 
 try:
-    from ..shared.observability import safe_log
+    from ..shared.observability import (
+        safe_block_log,
+        safe_log,
+        sanitize_diagnostic,
+    )
 except ImportError:
-    from shared.observability import safe_log
+    from shared.observability import safe_block_log, safe_log, sanitize_diagnostic
 
 _SCHEMA_PATH = Path(__file__).resolve().parents[1] / "_conf_schema.json"
 _WRITABLE_TYPES = frozenset({"bool", "int", "float", "list", "string", "text"})
@@ -256,8 +258,10 @@ class WebAPIConfigMixin:
                     seen.add(entry["id"])
                     providers.append(entry)
         except Exception as exc:
-            logger.warning(
-                f"[NitterTweets] 枚举 Provider 列表失败: {type(exc).__name__}: {exc}"
+            safe_block_log(
+                "warning",
+                "[NitterTweets] 枚举 Provider 列表失败: "
+                f"{sanitize_diagnostic(exc) or type(exc).__name__}",
             )
         return self._ok(providers=providers)
 

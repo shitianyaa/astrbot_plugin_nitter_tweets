@@ -9,10 +9,12 @@ try:
     from ..delivery import TweetSender
     from ..media_support.routing import resolve_fetch_backend
     from ..shared import safe_block_log
+    from ..shared.scheduler_access import try_acquire_check_lock
 except ImportError:
     from delivery import TweetSender
     from media_support.routing import resolve_fetch_backend
     from shared import safe_block_log
+    from shared.scheduler_access import try_acquire_check_lock
 
 
 class MaintenanceCommandMixin:
@@ -121,10 +123,18 @@ class MaintenanceCommandMixin:
                 )
                 return
 
-        deleted = await self.scheduler.storage.clear_seen_records(
-            group.group_id if group else None
-        )
-        legacy_deleted = await self.scheduler.storage.delete_legacy_seen_kv()
+        async with try_acquire_check_lock(self.scheduler) as acquired:
+            if not acquired:
+                await event.send(
+                    event.plain_result(
+                        "后台检查或分组操作正在进行，本次未清理推送进度，请稍后重试。"
+                    )
+                )
+                return
+            deleted = await self.scheduler.storage.clear_seen_records(
+                group.group_id if group else None
+            )
+            legacy_deleted = await self.scheduler.storage.delete_legacy_seen_kv()
         scope = self._check_group_label(group) if group else "全部分组"
         await event.send(
             event.plain_result(

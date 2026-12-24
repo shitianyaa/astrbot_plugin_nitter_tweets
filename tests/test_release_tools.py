@@ -224,12 +224,23 @@ def test_empty_notes_rejected(tmp_path):
         release_info(root)
 
 
-def test_package_is_deterministic_and_excludes_untracked_cache(tmp_path, monkeypatch):
+@pytest.fixture(scope="module")
+def workspace_archive(tmp_path_factory):
+    return build_archive(ROOT, tmp_path_factory.mktemp("workspace"))
+
+
+@pytest.fixture(scope="module")
+def head_archive(tmp_path_factory):
+    return build_archive(ROOT, tmp_path_factory.mktemp("head"), ref="HEAD")
+
+
+def test_package_is_deterministic_and_excludes_untracked_cache(
+    workspace_archive, tmp_path, monkeypatch
+):
     monkeypatch.chdir(tmp_path)
-    first = build_archive(ROOT, Path("first"))
-    second = build_archive(ROOT, tmp_path / "second")
-    assert first.read_bytes() == second.read_bytes()
-    with zipfile.ZipFile(first) as archive:
+    second = build_archive(ROOT, Path("second"))
+    assert workspace_archive.read_bytes() == second.read_bytes()
+    with zipfile.ZipFile(second) as archive:
         names = archive.namelist()
         assert any(name.endswith("/main.py") for name in names)
         assert any(name.endswith("/pages/dashboard/boot.js") for name in names)
@@ -237,12 +248,12 @@ def test_package_is_deterministic_and_excludes_untracked_cache(tmp_path, monkeyp
             "__pycache__" in name or "/tests/" in name or name.endswith(".pyc")
             for name in names
         )
-    package_smoke(first, first.parent)
+    package_smoke(second, second.parent)
 
 
-@pytest.mark.parametrize("ref", [None, "HEAD"])
-def test_package_excludes_dashboard_fonts_and_keeps_assets(tmp_path, ref):
-    archive = build_archive(ROOT, tmp_path, ref=ref)
+@pytest.mark.parametrize("fixture", ["workspace_archive", "head_archive"])
+def test_package_excludes_dashboard_fonts_and_keeps_assets(request, fixture):
+    archive = request.getfixturevalue(fixture)
     with zipfile.ZipFile(archive) as source:
         names = {name.removeprefix(f"{PLUGIN}/") for name in source.namelist()}
     assert not any(name.startswith("pages/dashboard/fonts/") for name in names)
@@ -260,17 +271,15 @@ def test_source_archive_excludes_dashboard_fonts():
     assert "pages/dashboard/fonts/ export-ignore" in attributes.splitlines()
 
 
-def test_packaged_tree_uses_ref_not_dirty_working_bytes(tmp_path):
-    ref = (
-        subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD"])
-        .decode()
-        .strip()
-    )
-    archive = build_archive(ROOT, tmp_path, ref=ref)
-    with zipfile.ZipFile(archive) as source:
-        assert source.read(
-            "astrbot_plugin_nitter_tweets/main.py"
-        ) == subprocess.check_output(["git", "-C", str(ROOT), "show", f"{ref}:main.py"])
+def test_packaged_tree_uses_ref_not_dirty_working_bytes(
+    head_archive, workspace_archive
+):
+    with zipfile.ZipFile(head_archive) as source:
+        assert source.read(f"{PLUGIN}/main.py") == subprocess.check_output(
+            ["git", "-C", str(ROOT), "show", "HEAD:main.py"]
+        )
+    with zipfile.ZipFile(workspace_archive) as source:
+        assert source.read(f"{PLUGIN}/main.py") == (ROOT / "main.py").read_bytes()
 
 
 class FakeGitHub(GitHub):
@@ -739,10 +748,12 @@ def test_missing_local_dashboard_asset_is_rejected():
         )
 
 
-def test_archive_refuses_to_overwrite_output(tmp_path):
-    build_archive(ROOT, tmp_path)
+def test_archive_refuses_to_overwrite_output(tmp_path, workspace_archive):
+    existing = tmp_path / workspace_archive.name
+    existing.write_bytes(b"existing archive")
     with pytest.raises(ValueError, match="already exists"):
         build_archive(ROOT, tmp_path)
+    assert existing.read_bytes() == b"existing archive"
 
 
 def test_pytest_config_makes_repository_importable_without_python_m():

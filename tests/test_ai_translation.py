@@ -169,23 +169,29 @@ async def test_no_retry_storm_on_unavailable_provider():
     assert report.calls == 1 and report.failed == 5
 
 
+@pytest.fixture
+def retry_sleep(monkeypatch):
+    sleep = AsyncMock()
+    monkeypatch.setattr("ai.provider.asyncio", Mock(wraps=asyncio, sleep=sleep))
+    yield
+    sleep.assert_awaited_once_with(0.5)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("size", [1, 2])
-async def test_rate_limit_backs_off_then_stops_for_task(monkeypatch, size):
-    sleep = AsyncMock()
-    monkeypatch.setattr("ai.provider.asyncio.sleep", sleep)
+async def test_rate_limit_backs_off_then_stops_for_task(retry_sleep, size):
     limit = RuntimeError("rate limited")
     limit.status_code = 429
     t = translator(limit, translate_batch_size=size)
     report = await t.attach_translations(tweets(4))
     assert report.calls == 2 and report.failed == 4
-    sleep.assert_awaited_once()
-    assert sleep.await_args.args[0] > 0
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("quoted", [True, False])
-async def test_second_partial_replay_cannot_replace_previous_fragments(quoted):
+async def test_second_partial_replay_cannot_replace_previous_fragments(
+    quoted, retry_sleep
+):
     text = "First paragraph.\n\nSecond paragraph."
     old = "第一段。\n\nSecond paragraph."
     tweet = tweets(1)[0]
@@ -284,7 +290,7 @@ async def test_manual_prepares_once_and_keeps_delivery_order(merge):
 
 
 @pytest.mark.asyncio
-async def test_timeout_stops_after_two_failed_batches():
+async def test_timeout_stops_after_two_failed_batches(retry_sleep):
     t = translator([TimeoutError(), TimeoutError()], translate_batch_size=2)
     items = tweets(8)
     report = await t.attach_translations(items)
@@ -729,9 +735,9 @@ async def test_group_and_manual_translation_are_independent(manual, subscription
 @pytest.mark.parametrize(
     "error", [TimeoutError("secret-response"), RuntimeError("secret-response")]
 )
-async def test_group_translation_failures_use_safe_logs(monkeypatch, error):
-    from unittest.mock import AsyncMock, MagicMock
-
+async def test_group_translation_failures_use_safe_logs(
+    monkeypatch, error, retry_sleep
+):
     host, ring = MagicMock(), MagicMock()
     monkeypatch.setattr("shared.observability.logger", host)
     monkeypatch.setattr("shared.observability.log_buffer.append", ring)
@@ -753,7 +759,7 @@ async def test_group_translation_failures_use_safe_logs(monkeypatch, error):
         for i in [1, 2]
     ]
     report = await translator.attach_translations(tweets, enabled=True)
-    assert report.failed == 2
+    assert report.calls == report.failed == 2
     for dest in [host, ring]:
         text = str(dest.mock_calls)
         assert "provider=example" in text
@@ -789,7 +795,7 @@ async def test_only_explicit_length_errors_trigger_splitting(reason, expected):
     [(["first", "second"], False), (["first", "second"], True), (["first"], True)],
 )
 async def test_translation_rotates_rate_limited_key_within_retry_budget(
-    monkeypatch, keys, both_limited
+    monkeypatch, keys, both_limited, retry_sleep
 ):
     calls = []
 
@@ -944,7 +950,9 @@ async def test_rejected_parameter_falls_back_once_per_task(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_other_errors_and_cancellation_do_not_retry_as_default(monkeypatch):
+async def test_other_errors_and_cancellation_do_not_retry_as_default(
+    monkeypatch, retry_sleep
+):
     adapter = SimpleNamespace(
         text_chat=AsyncMock(
             side_effect=[ValueError("bad request"), asyncio.CancelledError()]
@@ -960,7 +968,7 @@ async def test_other_errors_and_cancellation_do_not_retry_as_default(monkeypatch
     assert (await model.request("x", multiple=True))[1]
     with pytest.raises(asyncio.CancelledError):
         await model.request("x", multiple=True)
-    assert adapter.terminate.await_count == 2
+    assert adapter.text_chat.await_count == adapter.terminate.await_count == 2
     ctx.llm_generate.assert_not_awaited()
 
 

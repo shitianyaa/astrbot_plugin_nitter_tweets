@@ -68,7 +68,7 @@ def _rejection():
     return RuntimeError("retcode=1200 res_id failed")
 
 
-def test_sender_tests_always_run_the_constructor():
+def test_sender_and_scheduler_tests_always_run_the_constructor():
     violations = []
     root = Path(__file__).parent
     for path in root.rglob("*.py"):
@@ -84,11 +84,12 @@ def test_sender_tests_always_run_the_constructor():
                 continue
             owner = ast.unparse(node.func.value).split(".")[-1]
             target = ast.unparse(node.args[0]).split(".")[-1] if node.args else ""
-            if owner == "TweetSender" or (
-                owner == "object" and target == "TweetSender"
-            ):
-                violations.append(f"{path.relative_to(root)}:{node.lineno}")
-    assert not violations, f"Use make_sender() at {violations}"
+            constructor = target if owner == "object" else owner
+            if constructor in {"TweetSender", "NitterTweetScheduler"}:
+                violations.append(
+                    f"{path.relative_to(root)}:{node.lineno} {constructor}"
+                )
+    assert not violations, f"Use make_sender() or make_scheduler() at {violations}"
 
 
 def test_sender_factory_and_copy_bindings(make_sender):

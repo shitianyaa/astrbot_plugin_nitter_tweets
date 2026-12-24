@@ -112,7 +112,9 @@ def test_media_enrichment_uses_api_proxy_in_api_only_mode(monkeypatch, tmp_path)
 @contextmanager
 def _serve(handler):
     with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
-        worker = Thread(target=server.serve_forever, daemon=True)
+        worker = Thread(
+            target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        )
         worker.start()
         try:
             yield f"http://127.0.0.1:{server.server_port}"

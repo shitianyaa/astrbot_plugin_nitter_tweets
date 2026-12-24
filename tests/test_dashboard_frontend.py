@@ -768,3 +768,60 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
 """,
         ("ui.js",),
     )
+
+
+def test_toggle_refreshes_draft_and_phrase_save_reports_sync_warning():
+    run_node(
+        r"""
+const calls = [];
+apiGet = async () => ({});
+apiPost = async (path, payload) => {
+  calls.push([path, payload]);
+  const group = { ...state.groups[0], ...payload };
+  if ('enabled' in payload) {
+    group.push_targets = ['bot:GroupMessage:999'];
+    group.watch_users = ['bob'];
+  }
+  return payload.watch_queries ? { group, sync_error: 'database busy' } : { group };
+};
+(async () => {
+  editGroup({group_id:'g', group_type:'blogger', name:'old', enabled:true,
+    push_targets:['bot:GroupMessage:1'], watch_users:['alice']});
+  await toggleGroupEnabled('g', false, null);
+  assert.deepEqual(state.groupDrafts.g.push_targets, ['bot:GroupMessage:999']);
+  assert.deepEqual(state.groupDrafts.g.watch_users, ['bob']);
+  updateDraft('g', 'name', 'new');
+  await saveGroup('g');
+  assert.deepEqual(calls, [
+    ['web/groups/update', {group_id:'g', enabled:false}],
+    ['web/groups/update', {group_id:'g', name:'new'}],
+  ]);
+
+  editGroup({group_id:'t', group_type:'tag', name:'tags',
+    watch_queries:['plain phrase', '#ai'], invalid_watch_queries:['bad query']});
+  document.getElementById('newEntityInput').value = 'space telescope';
+  els.sheetBody.querySelector('.input-action-row').querySelector('button').fire('click');
+  const queries = [
+    {query:'plain phrase', type:'phrase'}, {query:'#ai', type:'tag'},
+    {query:'space telescope', type:'phrase'},
+  ];
+  assert.deepEqual(state.groupDrafts.t.watch_queries, queries);
+  await saveGroup('t');
+  assert.deepEqual(calls.slice(2), [['web/groups/update', {group_id:'t', watch_queries:queries}]]);
+  assert.equal(notices.at(-1).level, 'warn');
+  assert.match(notices.at(-1).message, /数据库同步失败.*database busy/);
+  assert.equal(isGroupDirty('t'), false);
+
+  let confirmation;
+  openConfirm = options => { confirmation = options; };
+  refreshViewData = async () => true;
+  apiPost = async () => ({runtime_error:'cleanup failed'});
+  els.detailSheet.classList.remove = () => {};
+  confirmDeleteGroup('t');
+  await confirmation.action();
+  assert.equal(notices.at(-1).level, 'warn', notices.at(-1).message);
+  assert.match(notices.at(-1).message, /cleanup failed/);
+})()
+""",
+        dom=True,
+    )

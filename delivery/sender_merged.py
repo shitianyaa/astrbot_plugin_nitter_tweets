@@ -153,7 +153,7 @@ class MergedForwardCoordinator:
                 ),
                 delivery_error=delivery_error or outcome.error,
                 delivered_status_ids=sender._dedupe_status_ids(delivered),
-                attempted_status_ids=tuple(attempted) if replay else None,
+                attempted_status_ids=sender._dedupe_status_ids(attempted),
             )
         final_delivery_error = "; ".join(delivery_errors)
         if chunk_status != "success" and not final_delivery_error:
@@ -169,7 +169,7 @@ class MergedForwardCoordinator:
             ),
             delivery_error=final_delivery_error,
             delivered_status_ids=sender._dedupe_status_ids(delivered),
-            attempted_status_ids=tuple(attempted) if replay else None,
+            attempted_status_ids=sender._dedupe_status_ids(attempted),
         )
 
     async def send_chunk_to_umo(
@@ -446,11 +446,11 @@ class MergedForwardCoordinator:
                         split_warning, part_outcome.warning
                     )
                     split_omitted_videos += part_outcome.omitted_videos
+                    reported_ids = part_outcome.attempted_status_ids
+                    attempted_parts.extend(
+                        part_ids if reported_ids is None else reported_ids
+                    )
                     if replay:
-                        reported_ids = part_outcome.attempted_status_ids
-                        attempted_parts.extend(
-                            part_ids if reported_ids is None else reported_ids
-                        )
                         uncertain = sender._merged_replay_uncertain(part_outcome)
                         if uncertain or not (
                             part_outcome.success or part_outcome.rejected
@@ -526,7 +526,7 @@ class MergedForwardCoordinator:
                         delivery_error=error,
                         delivered_status_ids=sender._dedupe_status_ids(delivered),
                         rejected=split_rejected,
-                        attempted_status_ids=tuple(attempted_parts) if replay else None,
+                        attempted_status_ids=sender._dedupe_status_ids(attempted_parts),
                     )
 
         if not remaining_batches:

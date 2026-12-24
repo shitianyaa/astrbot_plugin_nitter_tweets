@@ -14,6 +14,7 @@ try:
         platform_tweet_ids,
         platform_wait,
     )
+    from ..storage.sqlite import wait_for_sqlite
 except ImportError:
     from shared import safe_block_log
     from shared.push_control import (
@@ -22,6 +23,7 @@ except ImportError:
         platform_tweet_ids,
         platform_wait,
     )
+    from storage.sqlite import wait_for_sqlite
 
 
 from .models import ScheduledCheckResult
@@ -76,14 +78,18 @@ class SchedulerControlMixin:
         reset_groups = []
         async with self._push_control_lock:
             if paused:
-                await self.storage.set_push_pause(group_id, True, [])
-                if group_id:
-                    self._paused_groups.add(group_id)
-                else:
-                    self._push_paused = True
-                check = self._active_push
-                if check and (not group_id or check.group_id == group_id):
-                    check.stop.set()
+
+                async def apply_pause() -> None:
+                    await self.storage.set_push_pause(group_id, True, [])
+                    if group_id:
+                        self._paused_groups.add(group_id)
+                    else:
+                        self._push_paused = True
+                    check = self._active_push
+                    if check and (not group_id or check.group_id == group_id):
+                        check.stop.set()
+
+                await wait_for_sqlite(apply_pause())
             else:
                 if (
                     group_id
@@ -97,12 +103,16 @@ class SchedulerControlMixin:
                         for item in self._schedule_groups(log_invalid_targets=False)
                         if self._push_paused or item.group_id in self._paused_groups
                     ]
-                await self.storage.set_push_pause(group_id, False, reset_groups)
-                if group_id:
-                    self._paused_groups.discard(group_id)
-                else:
-                    self._push_paused = False
-                    self._paused_groups.clear()
+
+                async def apply_resume() -> None:
+                    await self.storage.set_push_pause(group_id, False, reset_groups)
+                    if group_id:
+                        self._paused_groups.discard(group_id)
+                    else:
+                        self._push_paused = False
+                        self._paused_groups.clear()
+
+                await wait_for_sqlite(apply_resume())
             scope = f"{group.name} ({group_id})" if group else "全部分组"
             details = "" if paused else f"，待重建分组 {len(reset_groups)} 个"
             safe_block_log(

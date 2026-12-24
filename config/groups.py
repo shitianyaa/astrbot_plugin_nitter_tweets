@@ -4,9 +4,11 @@ from __future__ import annotations
 
 try:
     from ..shared.group_ids import infer_legacy_group_id_from_name, normalize_group_id
+    from ..shared.observability import safe_log
     from .reader import config_get, config_set, resolve_media_only_mode
 except ImportError:
     from shared.group_ids import infer_legacy_group_id_from_name, normalize_group_id
+    from shared.observability import safe_log
     from config.reader import config_get, config_set, resolve_media_only_mode
 
 TWEET_GROUP_TEMPLATE_KEY_FIELD = "__template_key"
@@ -172,23 +174,42 @@ def _ensure_tweet_group_template_keys(groups: list) -> bool:
 def _ensure_tweet_group_stable_ids(groups: list) -> bool:
     # 先预留所有显式 ID，避免前面的缺失项抢占后面分组的历史记录。
     existing: set[str] = set()
-    pending = []
+    missing_id: list[dict] = []
+    duplicate_id: list[tuple[dict, str]] = []
     for group in groups:
         if not isinstance(group, dict):
             continue
         raw_id = str(group.get("group_id") or "").strip()
         group_id = normalize_group_id(raw_id)
-        if raw_id and group_id not in existing:
+        if not raw_id:
+            missing_id.append(group)
+        elif group_id not in existing:
             existing.add(group_id)
         else:
-            pending.append(group)
-    for group in pending:
+            duplicate_id.append((group, raw_id))
+
+    def assign_id(group: dict) -> str:
         candidate = infer_legacy_group_id_from_name(group.get("name") or "")
         if not candidate or candidate in existing:
             candidate = _next_generated_group_id(existing)
         group["group_id"] = candidate
         existing.add(candidate)
-    return bool(pending)
+        return candidate
+
+    for group in missing_id:
+        assign_id(group)
+
+    for group, old_id in duplicate_id:
+        candidate = assign_id(group)
+        group["enabled"] = False
+        safe_log(
+            "warning",
+            "检测到重复分组 ID，已重新分配稳定 ID 并默认停用，请核对后手动启用",
+            old_group_id=old_id,
+            group_id=candidate,
+        )
+
+    return bool(missing_id or duplicate_id)
 
 
 def _next_generated_group_id(existing: set[str], start_index: int = 1) -> str:
@@ -217,11 +238,10 @@ def _resolve_tweet_group_type(group: dict) -> tuple[str, bool]:
         )
         if _has_subscription_data(group.get(field))
     ]
-    # Only unambiguous subscriptions override an explicit type or template.
-    if len(populated) == 1:
-        return populated[0], False
-
     preserve_mixed = len(populated) > 1
+
+    # Explicit group_type locks the group kind so deleting the last active
+    # subscription on a legacy mixed group cannot silently switch types.
     raw_type = str(group.get("group_type") or "").strip().lower()
     if raw_type in {TWEET_GROUP_TEMPLATE_KEY_BLOGGER, "user", "users"}:
         return TWEET_GROUP_TEMPLATE_KEY_BLOGGER, preserve_mixed
@@ -229,6 +249,9 @@ def _resolve_tweet_group_type(group: dict) -> tuple[str, bool]:
         return TWEET_GROUP_TEMPLATE_KEY_TAG, preserve_mixed
     if raw_type in {TWEET_GROUP_TEMPLATE_KEY_LIST, "lists"}:
         return TWEET_GROUP_TEMPLATE_KEY_LIST, preserve_mixed
+
+    if len(populated) == 1:
+        return populated[0], False
 
     template = str(group.get(TWEET_GROUP_TEMPLATE_KEY_FIELD) or "").strip().lower()
     if template in {TWEET_GROUP_TEMPLATE_KEY_TAG, TWEET_GROUP_TEMPLATE_KEY_LIST}:

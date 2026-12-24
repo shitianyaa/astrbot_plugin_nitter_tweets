@@ -124,6 +124,8 @@ def set_import_group_users(
     groups, raw, parsed = _find_import_group(config, config_reader, group)
     if not parsed.is_blogger_group:
         raise RuntimeError("仅博主分组支持导入或删除关注账号")
+    raw["group_type"] = "blogger"
+    raw[TWEET_GROUP_TEMPLATE_KEY_FIELD] = TWEET_GROUP_TEMPLATE_KEY
     # 批量增删只编辑有效项，保留隔离的无效条目供后续修复。
     raw["watch_users"] = [*users, *parsed.users_info.invalid_entries]
     config_set(config, "tweet_groups", groups)
@@ -143,9 +145,9 @@ def set_import_group_queries(
         raise RuntimeError("标签订阅必须指定标签分组")
     valid = config_reader.parse_watch_queries(queries).queries
     raw["group_type"] = "tag"
+    raw[TWEET_GROUP_TEMPLATE_KEY_FIELD] = "tag"
     raw["watch_queries"] = [encode_watch_query(item.query, item.type) for item in valid]
     raw["watch_queries"].extend(parsed.queries_info.raw_invalid_entries)
-    raw["watch_users"] = []
     config_set(config, "tweet_groups", groups)
 
 

@@ -2,45 +2,26 @@
 
 from __future__ import annotations
 
-import asyncio
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
 from typing import Any
 
 try:
     from ..config.subscriptions import save_subscription_config
     from ..scheduler import ScheduleGroup
     from ..shared.observability import safe_block_log, sanitize_diagnostic
-    from ..shared.scheduler_access import check_lock, ensure_storage_ready
+    from ..shared.scheduler_access import ensure_storage_ready, try_acquire_check_lock
     from .groups import WebUIGroupEditor
 except ImportError:
     from config.subscriptions import save_subscription_config
     from plugin_api.groups import WebUIGroupEditor
     from scheduler import ScheduleGroup
     from shared.observability import safe_block_log, sanitize_diagnostic
-    from shared.scheduler_access import check_lock, ensure_storage_ready
+    from shared.scheduler_access import ensure_storage_ready, try_acquire_check_lock
 
 
 _GROUP_WRITE_BUSY = "后台检查或分组操作正在进行，本次更改未保存，请稍后重试"
 
 
 class WebAPIGroupsMixin:
-    @asynccontextmanager
-    async def _try_group_write_lock(self) -> AsyncIterator[bool]:
-        lock = check_lock(self.scheduler)
-        try:
-            # A free lock acquires inline. Never queue a write behind a check,
-            # even during handoff to an already waiting check.
-            async with asyncio.timeout(0):
-                await lock.acquire()
-        except TimeoutError:
-            yield False
-            return
-        try:
-            yield True
-        finally:
-            lock.release()
-
     async def create_group(self, data: dict[str, Any]) -> dict[str, Any]:
         return await self._write_group(data, create=True)
 
@@ -50,7 +31,7 @@ class WebAPIGroupsMixin:
     async def _write_group(
         self, data: dict[str, Any], *, create: bool
     ) -> dict[str, Any]:
-        async with self._try_group_write_lock() as acquired:
+        async with try_acquire_check_lock(self.scheduler) as acquired:
             if not acquired:
                 return self._error(_GROUP_WRITE_BUSY)
             editor = self._group_editor()
@@ -70,7 +51,7 @@ class WebAPIGroupsMixin:
         return payload
 
     async def delete_group(self, data: dict[str, Any]) -> dict[str, Any]:
-        async with self._try_group_write_lock() as acquired:
+        async with try_acquire_check_lock(self.scheduler) as acquired:
             if not acquired:
                 return self._error(_GROUP_WRITE_BUSY)
             result = self._group_editor().delete_group(data)
@@ -84,11 +65,11 @@ class WebAPIGroupsMixin:
                     result["group_id"]
                 )
             except Exception as exc:
-                runtime_error = str(exc)
+                runtime_error = sanitize_diagnostic(exc) or type(exc).__name__
                 safe_block_log(
                     "warning",
                     "[NitterTweets] WebUI 删除分组运行数据清理失败: "
-                    f"group={result['group_id']}, error={sanitize_diagnostic(exc)}",
+                    f"group={result['group_id']}, error={runtime_error}",
                 )
             sync_error = await self._sync_groups()
         payload = self._ok(

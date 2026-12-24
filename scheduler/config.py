@@ -310,7 +310,11 @@ class SchedulerConfigReader:
         log_invalid_targets: bool = True,
     ) -> ScheduleGroup | None:
         if not isinstance(raw_group, dict):
-            logger.warning(f"[NitterTweets] 已忽略无效 tweet_groups 项: {raw_group!r}")
+            safe_block_log(
+                "warning",
+                "[NitterTweets] 已忽略无效 tweet_groups 项: "
+                f"type={type(raw_group).__name__}",
+            )
             return None
 
         name = str(raw_group.get("name") or "").strip()
@@ -582,7 +586,11 @@ class SchedulerConfigReader:
                 continue
             raw_count += 1
 
-            if not list_id_str.isdigit():
+            if (
+                not list_id_str.isascii()
+                or not list_id_str.isdigit()
+                or len(list_id_str) > 20
+            ):
                 invalid_entries.append(list_id_str)
                 changed = True
                 continue
@@ -718,9 +726,10 @@ class SchedulerConfigReader:
                 invalid = repr(raw)
                 result.invalid_targets.append(invalid)
                 if log_invalid:
-                    logger.warning(
+                    safe_block_log(
+                        "warning",
                         "[NitterTweets] 无效推送目标: "
-                        f"group={group_id}, target={invalid}"
+                        f"group={group_id}, type={type(raw).__name__}",
                     )
                 continue
 
@@ -731,8 +740,9 @@ class SchedulerConfigReader:
             if umo is None:
                 result.invalid_targets.append(raw)
                 if log_invalid:
-                    logger.warning(
-                        f"[NitterTweets] 无效推送目标: group={group_id}, target={raw!r}"
+                    safe_block_log(
+                        "warning",
+                        f"[NitterTweets] 无效推送目标: group={group_id}, target={raw!r}",
                     )
                 continue
             if umo not in seen:
@@ -759,7 +769,9 @@ class SchedulerConfigReader:
                 if platform_id:
                     return platform_id
         except Exception as exc:
-            logger.debug(f"[NitterTweets] 平台自动检测失败: {exc}")
+            safe_block_log(
+                "debug", f"[NitterTweets] 平台自动检测失败: {type(exc).__name__}: {exc}"
+            )
 
         try:
             manager = getattr(self.context, "platform_manager", None)
@@ -769,7 +781,10 @@ class SchedulerConfigReader:
             if platform_id:
                 return platform_id
         except Exception as exc:
-            logger.debug(f"[NitterTweets] 平台管理器查找失败: {exc}")
+            safe_block_log(
+                "debug",
+                f"[NitterTweets] 平台管理器查找失败: {type(exc).__name__}: {exc}",
+            )
 
         return ""
 
@@ -846,7 +861,7 @@ class SchedulerConfigReader:
                 return f"{platform}:FriendMessage:{ident}"
             return None
 
-        if len(parts) == 1 and target.isdigit():
+        if len(parts) == 1 and target.isascii() and target.isdigit():
             return f"{default_platform}:GroupMessage:{target}"
         return None
 
