@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-import config.compat as compat
+import config.migrations as migrations
 import main
 from config import CONFIG_VERSION_KEY, CURRENT_CONFIG_VERSION, migrate_plugin_config
 from scheduler.config import SchedulerConfigReader
@@ -224,7 +224,7 @@ def test_failed_migration_rolls_back_and_can_retry(
     with monkeypatch.context() as patch:
         if failure == "draft":
             patch.setattr(
-                compat, "ensure_tweet_group_template_keys", Mock(side_effect=error)
+                migrations, "ensure_tweet_group_template_keys", Mock(side_effect=error)
             )
         else:
             patch.setattr(config, "save_error", error)

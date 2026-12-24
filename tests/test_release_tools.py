@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import re
 import subprocess
 import time
@@ -12,7 +13,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from scripts.check import runtime_contracts
+from scripts.check import _check_runtime_tree, runtime_contracts
 from scripts import reuse_pr_gate
 from scripts.release import (
     PLUGIN,
@@ -571,6 +572,105 @@ def test_runtime_ast_checks_absolute_logging_not_relative(monkeypatch, tmp_path)
     module.write_text("from logging import INFO\n", encoding="utf-8")
     with pytest.raises(ValueError, match="Forbidden runtime logging"):
         runtime_contracts(root)
+
+
+@pytest.mark.parametrize(
+    ("name", "code", "dependency"),
+    [
+        (
+            "shared/util.py",
+            "import os, config.reader as reader",
+            "L0 shared -> L1 config",
+        ),
+        ("shared/util.py", "from .. import storage", "L0 shared -> L1 storage"),
+        ("shared/util.py", "from ai import batch", "L0 shared -> L2 ai"),
+        ("shared/util.py", "import main", "L0 shared -> L3 main"),
+        (
+            "config/reader.py",
+            "from ..media_support import client",
+            "L1 config -> L2 media_support",
+        ),
+        (
+            "config/sub/reader.py",
+            "from ... import rendering",
+            "L1 config -> L2 rendering",
+        ),
+        (
+            "storage/db.py",
+            "def load():\n    import delivery.sender",
+            "L1 storage -> L2 delivery",
+        ),
+        (
+            "storage/db.py",
+            "from ..scheduler import runner",
+            "L1 storage -> L3 scheduler",
+        ),
+        (
+            "config/groups.py",
+            f"import {PLUGIN}.plugin_api.api",
+            "L1 config -> L3 plugin_api",
+        ),
+        (
+            "config/groups.py",
+            f"from {PLUGIN} import command_handlers",
+            "L1 config -> L3 command_handlers",
+        ),
+        (
+            "config/groups.py",
+            "if TYPE_CHECKING:\n    pass\nelse:\n    import main",
+            "L1 config -> L3 main",
+        ),
+    ],
+)
+def test_runtime_layer_rejects_upward_imports(name, code, dependency):
+    with pytest.raises(ValueError, match=dependency) as error:
+        _check_runtime_tree(name, ast.parse(code))
+    assert f"{name}:{len(code.splitlines())}" in str(error.value)
+
+
+@pytest.mark.parametrize(
+    ("name", "code"),
+    [
+        ("main.py", "from .delivery import sender"),
+        ("scheduler/config.py", "from ..media_support import client"),
+        ("delivery/sender.py", "from config import config_get"),
+        ("storage/db.py", "def load():\n    from ..shared import utils"),
+        ("shared/util.py", "from . import config\nfrom .storage import records"),
+        ("shared/util.py", "from external.config import scheduler"),
+        (
+            "config/groups.py",
+            "if TYPE_CHECKING:\n    from ..scheduler import ScheduleGroup",
+        ),
+        ("storage/db.py", "if typing.TYPE_CHECKING:\n    import plugin_api"),
+    ],
+)
+def test_runtime_layer_allows_downward_local_and_type_imports(name, code):
+    _check_runtime_tree(name, ast.parse(code))
+
+
+@pytest.mark.parametrize(
+    ("symbol", "code"),
+    [
+        ("migrate_legacy_grouped_config", "from config import {} as old"),
+        ("migrate_default_group_config", "def {}(): pass"),
+        ("migrate_group_content_policy", "async def {}(): pass"),
+        ("migrate_group_schedule", "def run():\n    compat.{}()"),
+        ("_cleanup_legacy_media_cache_once", "{}()"),
+        ("_cleanup_legacy_media_cache_once", "getattr(plugin, '{}')()"),
+        ("MEDIA_CACHE_CLEANUP_MIGRATION_KEY", "{} = 'key'"),
+        ("MEDIA_CACHE_SEND_DELETE_MIGRATION_KEY", "key = compat.{}"),
+        ("LEGACY_CONFIG_MIGRATION_KEY", "import config.{} as old"),
+        ("DEFAULT_GROUP_CONFIG_MIGRATION_KEY", "key = {}"),
+    ],
+)
+def test_runtime_rejects_retired_migration_symbols(symbol, code):
+    with pytest.raises(ValueError, match=f"Retired migration symbol {symbol}"):
+        _check_runtime_tree("main.py", ast.parse(code.format(symbol)))
+
+
+def test_runtime_ignores_retired_names_in_documentation_and_data():
+    code = '"""Removed migrate_group_schedule"""\nlabel = "LEGACY_CONFIG_MIGRATION_KEY"'
+    _check_runtime_tree("main.py", ast.parse(code))
 
 
 def test_gate_rejects_missing_node(monkeypatch):

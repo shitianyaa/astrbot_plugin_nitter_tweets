@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ai.enrichment import TweetTranslator
+from ai.enrichment import DEFAULT_TRANSLATE_PROMPT, TweetTranslator
 from shared.utils import TweetItem, TweetMedia
 
 
@@ -76,6 +76,23 @@ async def test_no_translatable_text_skips_model(text):
     assert report.skipped == 1
     assert not tweet.translation
     assert context.provider_calls == context.llm_calls == 0
+
+
+def test_translation_prompt_ignores_retired_system_and_template_fields():
+    legacy = {
+        "translate_system_prompt": "Old system",
+        "translate_prompt_template": "Old {text}",
+    }
+    config = {**legacy, "ai_translation": dict(legacy)}
+    assert (
+        TweetTranslator(_Context(), config).prompt_template == DEFAULT_TRANSLATE_PROMPT
+    )
+    config["ai_translation"]["translate_prompt"] = "  "
+    assert (
+        TweetTranslator(_Context(), config).prompt_template == DEFAULT_TRANSLATE_PROMPT
+    )
+    config["ai_translation"]["translate_prompt"] = "  Custom {text}  "
+    assert TweetTranslator(_Context(), config).prompt_template == "Custom {text}"
 
 
 @pytest.mark.asyncio

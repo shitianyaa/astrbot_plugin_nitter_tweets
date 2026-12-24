@@ -4,7 +4,7 @@ from copy import deepcopy
 
 import pytest
 
-import config.compat as compat
+import config.groups as groups
 from config import resolve_tweet_group_type
 from scheduler.config import SchedulerConfigReader
 
@@ -69,13 +69,13 @@ def test_group_type_before_migration(raw_type, explicit, subscriptions, single_t
         before = deepcopy(group)
         expected = single_type or explicit or fallback
         mixed = len(subscriptions) > 1
-        assert compat._resolve_tweet_group_type(group) == (expected, mixed)
+        assert groups._resolve_tweet_group_type(group) == (expected, mixed)
         assert resolve_tweet_group_type(group) == expected
-        assert compat.resolve_tweet_group_template_key(group) == expected
+        assert groups.resolve_tweet_group_template_key(group) == expected
         assert _scheduler_type(group) == expected
         assert group == before
 
-        compat._ensure_tweet_group_template_key(group)
+        groups._ensure_tweet_group_template_key(group)
         assert group["group_type"] == group["__template_key"] == expected
         for key in subscriptions:
             assert group[key] == before[key]
@@ -106,10 +106,10 @@ def test_group_type_ignores_empty_entries(
         "watch_queries": empty,
         "watch_lists": empty,
     }
-    assert compat._resolve_tweet_group_type(group) == (explicit, False)
+    assert groups._resolve_tweet_group_type(group) == (explicit, False)
     assert _scheduler_type(group) == explicit
     group[field] = value
-    assert compat._resolve_tweet_group_type(group) == (expected, False)
+    assert groups._resolve_tweet_group_type(group) == (expected, False)
     assert _scheduler_type(group) == expected
     # Pass the raw group directly so the reader constructor cannot repair it.
     parsed = SchedulerConfigReader({}, None).parse_schedule_group(group, 1)

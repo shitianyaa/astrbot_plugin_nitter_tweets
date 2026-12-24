@@ -8,8 +8,10 @@ from pathlib import Path
 
 import pytest
 
+import config as config_api
 import config.compat as compat
 from config import CONFIG_VERSION_KEY, CURRENT_CONFIG_VERSION, migrate_plugin_config
+from config.groups import _ensure_tweet_group_template_key
 from config.subscriptions import ensure_default_import_group, set_import_group_queries
 from main import NitterTweetsPlugin
 from media_support.client import NitterClient
@@ -26,6 +28,49 @@ from shared.utils import DEFAULT_INSTANCES
 
 ROOT = Path(__file__).resolve().parents[1]
 SCHEMA_PATH = ROOT / "_conf_schema.json"
+
+
+def test_compat_exports_the_public_config_api():
+    assert set(compat.__all__) == set(config_api.__all__)
+    for name in config_api.__all__:
+        assert getattr(compat, name) is getattr(config_api, name)
+
+
+def test_retired_reader_keys_are_unmapped_but_platform_id_still_round_trips():
+    retired = {
+        "html_request_timeout",
+        "search_cooldown_seconds",
+        "search_default_limit",
+        "translate_system_prompt",
+        "translate_prompt_template",
+        "merge_scheduled_updates",
+    }
+    assert retired.isdisjoint(config_api.CONFIG_GROUP_BY_KEY)
+    config = {}
+    config_api.config_set(config, "platform_id", "example")
+    assert config == {"basic": {"platform_id": "example"}}
+    assert config_api.config_get(config, "platform_id") == "example"
+
+
+@pytest.mark.parametrize("key", ["download_media", "download_images"])
+def test_image_delivery_ignores_retired_download_flags(key):
+    config = {key: False}
+    assert config_api.resolve_send_image_attachments(config) is True
+    config["media"] = {"send_image_attachments": "off"}
+    assert config_api.resolve_send_image_attachments(config) is False
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"), [(None, 2), (-1, 0), (0, 0), ("7", 7), (21, 20)]
+)
+def test_merge_threshold_ignores_retired_switch_and_clamps(value, expected):
+    config = {
+        "merge_scheduled_updates": True,
+        "push": {"merge_scheduled_updates": True},
+    }
+    assert config_api.configured_merge_tweet_threshold(config) == 2
+    config["push"]["merge_tweet_threshold"] = value
+    assert config_api.configured_merge_tweet_threshold(config) == expected
 
 
 def test_media_limit_default_is_declared_in_media_group():
@@ -705,7 +750,7 @@ def test_empty_tag_group_keeps_explicit_type():
         "watch_queries": [],
     }
     assert compat.resolve_tweet_group_template_key(group) == GROUP_TYPE_TAG
-    compat._ensure_tweet_group_template_key(group)
+    _ensure_tweet_group_template_key(group)
     assert group["group_type"] == GROUP_TYPE_TAG
     assert group[compat.TWEET_GROUP_TEMPLATE_KEY_FIELD] == GROUP_TYPE_TAG
 
@@ -728,7 +773,7 @@ def test_explicit_tag_type_yields_to_existing_users():
         "watch_queries": [],
     }
     assert compat.resolve_tweet_group_template_key(group) == GROUP_TYPE_BLOGGER
-    compat._ensure_tweet_group_template_key(group)
+    _ensure_tweet_group_template_key(group)
     assert group["watch_users"] == ["nasa"]
 
 
@@ -740,7 +785,7 @@ def test_explicit_blogger_type_yields_to_existing_queries():
         "watch_queries": ["#nasa"],
     }
     assert compat.resolve_tweet_group_template_key(group) == GROUP_TYPE_TAG
-    compat._ensure_tweet_group_template_key(group)
+    _ensure_tweet_group_template_key(group)
     assert group["watch_queries"] == ["#nasa"]
 
 
@@ -752,7 +797,7 @@ def test_mixed_group_keeps_both_lists():
         "watch_queries": ["#nasa"],
     }
     assert compat.resolve_tweet_group_template_key(group) == GROUP_TYPE_TAG
-    compat._ensure_tweet_group_template_key(group)
+    _ensure_tweet_group_template_key(group)
     assert group["watch_users"] == ["nasa"]
     assert group["watch_queries"] == ["#nasa"]
 

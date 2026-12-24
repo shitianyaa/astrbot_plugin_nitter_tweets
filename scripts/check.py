@@ -6,6 +6,7 @@ import argparse
 import ast
 import importlib
 import importlib.metadata
+import importlib.util
 import json
 import os
 import shutil
@@ -18,12 +19,50 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 
 try:
-    from .release import PACKAGE_ITEMS, build_archive, package_smoke, release_info
+    from .release import (
+        PACKAGE_ITEMS,
+        PLUGIN,
+        build_archive,
+        package_smoke,
+        release_info,
+    )
 except ImportError:
-    from release import PACKAGE_ITEMS, build_archive, package_smoke, release_info
+    from release import (
+        PACKAGE_ITEMS,
+        PLUGIN,
+        build_archive,
+        package_smoke,
+        release_info,
+    )
 
 ROOT = Path(__file__).resolve().parents[1]
 PINNED_RUFF = "0.15.22"
+LAYERS = {
+    "shared": 0,
+    "config": 1,
+    "storage": 1,
+    "media_support": 2,
+    "ai": 2,
+    "rendering": 2,
+    "delivery": 2,
+    "scheduler": 3,
+    "command_handlers": 3,
+    "plugin_api": 3,
+    "main": 3,
+}
+RETIRED_MIGRATION_SYMBOLS = frozenset(
+    {
+        "migrate_legacy_grouped_config",
+        "migrate_default_group_config",
+        "migrate_group_content_policy",
+        "migrate_group_schedule",
+        "_cleanup_legacy_media_cache_once",
+        "MEDIA_CACHE_CLEANUP_MIGRATION_KEY",
+        "MEDIA_CACHE_SEND_DELETE_MIGRATION_KEY",
+        "LEGACY_CONFIG_MIGRATION_KEY",
+        "DEFAULT_GROUP_CONFIG_MIGRATION_KEY",
+    }
+)
 
 
 def _require_git(root: Path) -> None:
@@ -81,6 +120,98 @@ def prerequisites() -> None:
         )
 
 
+def _import_paths(name: str, node: ast.Import | ast.ImportFrom) -> list[str]:
+    """Qualify relative imports so local siblings stay in their own layer."""
+    if isinstance(node, ast.Import):
+        return [alias.name for alias in node.names]
+    package = ".".join((PLUGIN, *Path(name).parent.parts))
+    module = importlib.util.resolve_name(
+        "." * node.level + (node.module or ""), package
+    )
+    return [f"{module}.{alias.name}" for alias in node.names]
+
+
+def _plugin_module(path: str) -> str:
+    parts = path.split(".")
+    if PLUGIN in parts:
+        parts = parts[parts.index(PLUGIN) + 1 :]
+    return parts[0] if parts else ""
+
+
+def _is_type_checking(test: ast.expr) -> bool:
+    return (isinstance(test, ast.Name) and test.id == "TYPE_CHECKING") or (
+        isinstance(test, ast.Attribute)
+        and isinstance(test.value, ast.Name)
+        and test.value.id in {"typing", "typing_extensions"}
+        and test.attr == "TYPE_CHECKING"
+    )
+
+
+def _node_symbols(node: ast.AST) -> tuple[str, ...]:
+    """Inspect identifiers, not comments, docstrings or configuration data."""
+    if isinstance(node, ast.alias):
+        return (*node.name.split("."), node.asname or "")
+    if isinstance(node, ast.ImportFrom) and node.module:
+        return tuple(node.module.split("."))
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return (node.name,)
+    if isinstance(node, ast.Name):
+        return (node.id,)
+    if isinstance(node, ast.Attribute):
+        return (node.attr,)
+    if isinstance(node, ast.arg):
+        return (node.arg,)
+    if isinstance(node, (ast.Global, ast.Nonlocal)):
+        return tuple(node.names)
+    if isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name:
+        return (node.name,)
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id in {"getattr", "setattr", "hasattr", "delattr"}
+        and len(node.args) >= 2
+        and isinstance(node.args[1], ast.Constant)
+        and isinstance(node.args[1].value, str)
+    ):
+        return (node.args[1].value,)
+    return ()
+
+
+def _check_runtime_tree(name: str, tree: ast.Module) -> None:
+    source = name.split("/")[0].removesuffix(".py")
+    layer = LAYERS.get(source)
+    type_imports = set()
+    for node in ast.walk(tree):
+        for symbol in _node_symbols(node):
+            if symbol in RETIRED_MIGRATION_SYMBOLS:
+                raise ValueError(
+                    f"Retired migration symbol {symbol}: {name}:{node.lineno}"
+                )
+        if isinstance(node, ast.If) and _is_type_checking(node.test):
+            # The else branch still runs. Logging and retired names apply everywhere.
+            type_imports.update(
+                child
+                for statement in node.body
+                for child in ast.walk(statement)
+                if isinstance(child, (ast.Import, ast.ImportFrom))
+            )
+        if not isinstance(node, (ast.Import, ast.ImportFrom)):
+            continue
+        for path in _import_paths(name, node):
+            if path.split(".")[0] == "logging":
+                raise ValueError(
+                    f"Forbidden runtime logging import: {name}:{node.lineno}"
+                )
+            if layer not in (0, 1) or node in type_imports:
+                continue
+            target = _plugin_module(path)
+            if LAYERS.get(target, -1) > layer:
+                raise ValueError(
+                    f"Forbidden runtime dependency L{layer} {source} -> "
+                    f"L{LAYERS[target]} {target}: {name}:{node.lineno}"
+                )
+
+
 def runtime_contracts(root: Path) -> None:
     json.loads((root / "_conf_schema.json").read_text(encoding="utf-8"))
     release_info(root)
@@ -95,22 +226,7 @@ def runtime_contracts(root: Path) -> None:
         ):
             continue
         tree = ast.parse((root / name).read_text(encoding="utf-8"), filename=name)
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import) and any(
-                alias.name.split(".")[0] == "logging" for alias in node.names
-            ):
-                raise ValueError(
-                    f"Forbidden runtime logging import: {name}:{node.lineno}"
-                )
-            if (
-                isinstance(node, ast.ImportFrom)
-                and node.level == 0
-                and node.module
-                and node.module.split(".")[0] == "logging"
-            ):
-                raise ValueError(
-                    f"Forbidden runtime logging import: {name}:{node.lineno}"
-                )
+        _check_runtime_tree(name, tree)
 
 
 def run_gate(root: Path, artifacts: Path) -> None:
