@@ -15,7 +15,11 @@ except ImportError:
         MEDIA_STATUS_TRANSIENT_FAILURE,
     )
 
-from .cache import MediaCacheCleanupResult
+try:
+    from .cache import MediaCache, MediaCacheCleanupResult
+except ImportError:
+    from cache import MediaCache, MediaCacheCleanupResult
+
 from .client import NitterClient, SchedulerFetchResult
 from .fxtwitter_client import (
     FxTwitterClient,
@@ -42,6 +46,7 @@ __all__ = [
     "MEDIA_STATUS_POLICY_SKIPPED",
     "MEDIA_STATUS_READY",
     "MEDIA_STATUS_TRANSIENT_FAILURE",
+    "MediaCache",
     "MediaCacheCleanupResult",
     "MediaPreparationResult",
     "MediaService",

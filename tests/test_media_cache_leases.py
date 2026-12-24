@@ -9,7 +9,8 @@ from typing import ClassVar
 
 import pytest
 
-from media_support import service as service_module
+from media_support import MediaCache, service as service_module
+from media_support import cache as cache_module
 from media_support.cache import MediaCacheMixin
 from media_support.service import MediaService
 from shared import TweetMedia
@@ -34,6 +35,85 @@ def _clear_process_leases():
 
 def _tweet(media: TweetMedia):
     return SimpleNamespace(media=[media])
+
+
+def test_service_composes_cache_and_shares_legacy_lease_state(tmp_path, monkeypatch):
+    monkeypatch.setattr(service_module, "_plugin_data_dir", lambda: tmp_path)
+    service = MediaService({})
+    assert not issubclass(MediaService, MediaCacheMixin)
+    assert isinstance(service.cache, MediaCache)
+    assert service.cache.cache_dir == service.cache_dir
+    assert service.cache.legacy_cache_dir == service.legacy_cache_dir
+    assert (
+        MediaCache._lease_lock
+        is MediaCacheMixin._lease_lock
+        is cache_module._LEASE_LOCK
+    )
+    assert (
+        MediaCache._active_leases
+        is MediaCacheMixin._active_leases
+        is cache_module._ACTIVE_LEASES
+    )
+
+
+def test_independent_services_and_legacy_mixin_protect_shared_file(tmp_path):
+    legacy = _Cache(tmp_path)
+    first = object.__new__(MediaService)
+    second = object.__new__(MediaService)
+    first.cache_dir = second.cache_dir = legacy.cache_dir
+    path = first.cache_dir / "shared.jpg"
+    path.write_bytes(b"image")
+    first.register_media_path(path)
+    assert second.clear_cache().skipped_active == 1
+    assert MediaCache(legacy.cache_dir).clear_cache().skipped_active == 1
+    assert legacy.clear_cache().skipped_active == 1
+    assert MediaService.lease_existing_media_path(str(path)) == path
+
+    first.cleanup_after_send([_tweet(TweetMedia("image", "a", path=path))])
+    assert first.cache is not second.cache
+    assert second.clear_cache().skipped_active == 1
+    assert path.read_bytes() == b"image"
+    second.cleanup_after_send([_tweet(TweetMedia("image", "b", path=path))])
+    assert not path.exists()
+    assert first.cache_stats().files == 0
+
+
+def test_service_cache_follows_replaced_directories(tmp_path):
+    service = object.__new__(MediaService)
+    service.cache_dir = tmp_path / "old"
+    service.cache_dir.mkdir()
+    original = service.cache_dir / "keep.jpg"
+    original.write_bytes(b"keep")
+    assert service.cache_stats().files == 1
+
+    service.cache_dir = tmp_path / "new"
+    service.cache_dir.mkdir()
+    (service.cache_dir / "new.mp4").write_bytes(b"video")
+    assert service.cache_stats().videos == 1
+    service.legacy_cache_dir = tmp_path / "legacy"
+    service.legacy_cache_dir.mkdir()
+    (service.legacy_cache_dir / "older.png").write_bytes(b"image")
+    assert service.clear_cache().removed == 2
+    assert original.read_bytes() == b"keep"
+
+
+def test_class_level_commit_and_discard_transfer_temp_leases(tmp_path):
+    cache = MediaCache(tmp_path)
+    temp = tmp_path / "pending.tmp"
+    target = tmp_path / "video.mp4"
+    temp.write_bytes(b"data")
+    MediaService.register_media_path(temp)
+    assert cache.clear_cache().skipped_active == 1
+    assert MediaService.commit_media_path(temp, target) == target
+    assert cache.clear_cache().skipped_active == 1
+    temp.write_bytes(b"other")
+    MediaService.register_media_path(temp)
+    MediaService.discard_media_path(temp)
+    assert not temp.exists()
+    cache.cleanup_after_send([_tweet(TweetMedia("video", "url", path=target))])
+    assert not target.exists()
+    with MediaCache._lease_lock:
+        assert not MediaCache._active_leases
 
 
 def test_cleanup_accepts_string_paths_and_keeps_other_lease(tmp_path):
@@ -352,8 +432,6 @@ def test_cache_stats_empty_dirs_report_zero(tmp_path):
 def test_cache_stats_and_cleanup_continue_past_inaccessible_subtree(
     tmp_path, monkeypatch
 ):
-    from media_support import cache as cache_module
-
     cache = _Cache(tmp_path)
     blocked = cache.cache_dir / "blocked"
     blocked.mkdir()

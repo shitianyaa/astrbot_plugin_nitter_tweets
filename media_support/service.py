@@ -63,14 +63,9 @@ except ImportError:
     )
 
 try:
+    from . import candidates as media_candidates
     from . import video_probe
-    from .cache import MediaCacheMixin
-    from .extensions import (
-        MEDIA_IMAGE_SUFFIXES,
-        MEDIA_TYPE_DYNAMIC,
-        MEDIA_TYPE_IMAGE,
-        MEDIA_TYPE_VIDEO,
-    )
+    from .cache import MediaCache, MediaCacheCleanupResult, MediaCacheStats
     from .html_backend.parser import prefer_pbs_quality
     from .network import build_request_headers, compat_urlopen
     from .status_link import StatusLink
@@ -79,14 +74,9 @@ try:
     )
     from .xdown import XdownMediaCandidate, XdownMediaParser
 except ImportError:
+    import candidates as media_candidates
     import video_probe
-    from cache import MediaCacheMixin
-    from extensions import (
-        MEDIA_IMAGE_SUFFIXES,
-        MEDIA_TYPE_DYNAMIC,
-        MEDIA_TYPE_IMAGE,
-        MEDIA_TYPE_VIDEO,
-    )
+    from cache import MediaCache, MediaCacheCleanupResult, MediaCacheStats
     from html_backend.parser import prefer_pbs_quality
     from network import build_request_headers, compat_urlopen
     from status_link import StatusLink
@@ -142,7 +132,7 @@ def _plugin_data_dir() -> Path:
             return Path("data") / "plugin_data" / PLUGIN_NAME
 
 
-class MediaService(MediaCacheMixin):
+class MediaService:
     def __init__(self, config):
         self.api_proxy_url = fetch_proxy_url(config, "api")
         self.media_proxy_url = fetch_proxy_url(config, "media")
@@ -179,9 +169,48 @@ class MediaService(MediaCacheMixin):
         self.xdown_url = "https://xdown.app/api/ajaxSearch"
         self.cache_dir = _plugin_data_dir() / "cache"
         self.legacy_cache_dir = Path(__file__).resolve().parent / "cache"
+        self.cache = MediaCache(self.cache_dir, self.legacy_cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.download_retry_attempts = 3
         self.download_retry_delay_seconds = 5.0
+
+    def _cache_manager(self) -> MediaCache:
+        """兼容绕过构造函数或直接切换缓存目录的调用方。"""
+        cache = getattr(self, "cache", None)
+        legacy = getattr(self, "legacy_cache_dir", None)
+        if (
+            cache is None
+            or cache.cache_dir != self.cache_dir
+            or cache.legacy_cache_dir != legacy
+        ):
+            self.cache = MediaCache(self.cache_dir, legacy)
+        return self.cache
+
+    def clear_cache(self) -> MediaCacheCleanupResult:
+        return self._cache_manager().clear_cache()
+
+    def cleanup_after_send(self, tweets: list[TweetItem]) -> None:
+        self._cache_manager().cleanup_after_send(tweets)
+
+    def cache_stats(self) -> MediaCacheStats:
+        return self._cache_manager().cache_stats()
+
+    # 路径租约与目录配置无关，保留类和实例两种调用方式。
+    @classmethod
+    def register_media_path(cls, path: Path | str) -> None:
+        MediaCache.register_media_path(path)
+
+    @classmethod
+    def lease_existing_media_path(cls, path: Path | str) -> Path | None:
+        return MediaCache.lease_existing_media_path(path)
+
+    @classmethod
+    def commit_media_path(cls, temp_path: Path | str, file_path: Path | str) -> Path:
+        return MediaCache.commit_media_path(temp_path, file_path)
+
+    @classmethod
+    def discard_media_path(cls, path: Path | str) -> None:
+        MediaCache.discard_media_path(path)
 
     @property
     def enabled(self) -> bool:
@@ -308,14 +337,10 @@ class MediaService(MediaCacheMixin):
         allow_video = force_all_media or self.send_video_attachments
 
         downloaded: list[TweetMedia] = []
-        seen: set[str] = set()
         video_disabled_warned = False
         transient_failure = False
         policy_skipped = False
-        for index, media in enumerate(media_urls):
-            if media.url in seen:
-                continue
-            seen.add(media.url)
+        for index, media in media_candidates.iter_unique_media(media_urls):
             if max_allowed and len(downloaded) >= max_allowed:
                 if any(item.is_video for item in media_urls[index:]):
                     self._add_media_warning(
@@ -378,9 +403,10 @@ class MediaService(MediaCacheMixin):
                         "；若因视频过大或下载超时，建议在配置中将「媒体画质偏好」(media_quality) "
                         "设为 medium/low，或调小「单个媒体大小上限 MB」(media_max_size_mb)"
                     )
-                logger.warning(
+                safe_block_log(
+                    "warning",
                     "[NitterTweets] 媒体下载失败: "
-                    f"url={_safe_url(media.url)}, error={_safe_text(exc)}{timeout_hint}"
+                    f"url={_safe_url(media.url)}, error={_safe_text(exc)}{timeout_hint}",
                 )
                 continue
             downloaded.append(media)
@@ -432,11 +458,12 @@ class MediaService(MediaCacheMixin):
                 # twimg 直链下载失败时切到 snapcdn 代理兜底重试一次，
                 # 再按可重试性决定是否继续重试当前 URL。
                 if media.fallback_url and media.fallback_url != media.url:
-                    logger.info(
+                    safe_block_log(
+                        "info",
                         "[NitterTweets] 媒体下载切到兜底 URL 重试: "
                         f"primary={_safe_url(media.url)}, "
                         f"fallback={_safe_url(media.fallback_url)}, "
-                        f"attempt={attempt}/{attempts}, error={_safe_text(exc)}"
+                        f"attempt={attempt}/{attempts}, error={_safe_text(exc)}",
                     )
                     media.url = media.fallback_url
                     media.fallback_url = ""
@@ -456,10 +483,11 @@ class MediaService(MediaCacheMixin):
                         "；若因视频过大或下载超时，建议在配置中将「媒体画质偏好」(media_quality) "
                         "设为 medium/low，或调小「单个媒体大小上限 MB」(media_max_size_mb)"
                     )
-                logger.warning(
+                safe_block_log(
+                    "warning",
                     "[NitterTweets] 媒体下载失败，准备重试: "
                     f"url={_safe_url(media.url)}, attempt={attempt}/{attempts}, "
-                    f"delay={delay:g}s, error={_safe_text(exc)}{timeout_hint}"
+                    f"delay={delay:g}s, error={_safe_text(exc)}{timeout_hint}",
                 )
                 if delay > 0:
                     time.sleep(delay)
@@ -474,8 +502,10 @@ class MediaService(MediaCacheMixin):
     ) -> None:
         if message not in tweet.media_warnings:
             tweet.media_warnings.append(message)
-        log = logger.warning if log_warning else logger.info
-        log(f"[NitterTweets] {message}: {tweet.x_url}")
+        safe_block_log(
+            "warning" if log_warning else "info",
+            f"[NitterTweets] {message}: {tweet.x_url}",
+        )
 
     def _resolve_candidates_from_status(
         self, tweet: TweetItem
@@ -562,8 +592,9 @@ class MediaService(MediaCacheMixin):
             if not kind:
                 kind = XdownMediaParser._detect_kind("", full_url)
             if not kind:
-                logger.info(
-                    f"[NitterTweets] 跳过无法识别类型的媒体: url={_safe_url(full_url)}"
+                safe_block_log(
+                    "info",
+                    f"[NitterTweets] 跳过无法识别类型的媒体: url={_safe_url(full_url)}",
                 )
                 continue
             # xdown 的 snapcdn 代理 URL 的 token 内含原始 twimg 直链；
@@ -612,43 +643,12 @@ class MediaService(MediaCacheMixin):
         tweet: TweetItem,
         candidates: list[XdownMediaCandidate],
     ) -> list[TweetMedia]:
-        video_candidates = [
-            item
-            for item in candidates
-            if item.kind in {MEDIA_TYPE_VIDEO, MEDIA_TYPE_DYNAMIC}
-        ]
-        if video_candidates:
-            selected = self._select_video_candidate(tweet, video_candidates)
-            if selected is None:
-                return []
-            skipped_images = sum(
-                1 for item in candidates if item.kind == MEDIA_TYPE_IMAGE
-            )
-            if skipped_images:
-                logger.info(
-                    "[NitterTweets] 检测到视频/GIF，跳过同条推文中的图片候选: "
-                    f"skipped={skipped_images}, tweet={_safe_url(getattr(tweet, 'x_url', ''))}"
-                )
-            return [
-                TweetMedia(
-                    selected.kind,
-                    selected.url,
-                    duration_seconds=selected.duration_seconds,
-                    fallback_url=selected.fallback_url,
-                )
-            ]
-
-        return [
-            TweetMedia(
-                item.kind,
-                prefer_pbs_quality(item.url, self.media_quality)
-                if item.kind == MEDIA_TYPE_IMAGE
-                else item.url,
-                duration_seconds=item.duration_seconds,
-                fallback_url=item.fallback_url,
-            )
-            for item in candidates
-        ]
+        return media_candidates.normalize_media_candidates(
+            tweet,
+            candidates,
+            quality=getattr(self, "media_quality", "high"),
+            select_video=self._select_video_candidate,
+        )
 
     def _select_video_candidate(
         self,
@@ -657,47 +657,18 @@ class MediaService(MediaCacheMixin):
     ) -> XdownMediaCandidate | None:
         if not candidates:
             return None
-
-        allowed_candidates = self._filter_video_duration_candidates(tweet, candidates)
-        if not allowed_candidates:
-            return None
-        candidates = allowed_candidates
-
-        preference = self.media_quality or "high"
-        known = [item for item in candidates if item.resolution is not None]
-        if not known:
-            return candidates[0]
-
-        if preference == "low":
-            selected = min(known, key=lambda item: item.resolution or 0)
-        elif preference == "medium":
-            ordered = sorted(known, key=lambda item: item.resolution or 0)
-            selected = ordered[(len(ordered) - 1) // 2]
-        else:
-            selected = max(known, key=lambda item: item.resolution or 0)
-        return self._downgrade_oversized_video(tweet, known, selected)
+        allowed = self._filter_video_duration_candidates(tweet, candidates)
+        return media_candidates.select_video_candidate(
+            tweet,
+            allowed,
+            quality=getattr(self, "media_quality", "high"),
+            downgrade=self._downgrade_oversized_video,
+        )
 
     def _get_candidate_size(self, candidate: XdownMediaCandidate) -> int | None:
-        if candidate.size_bytes is not None:
-            return candidate.size_bytes
-        if candidate.bitrate and candidate.duration_seconds:
-            try:
-                estimated = int(candidate.bitrate * candidate.duration_seconds / 8)
-                if estimated > 0:
-                    candidate.size_bytes = estimated
-                    return estimated
-            except (TypeError, ValueError, OverflowError):
-                pass
-        probe = self._probe_remote_media(
-            candidate.url, need_duration=candidate.duration_seconds is None
+        return media_candidates.get_candidate_size(
+            candidate, probe_media=self._probe_remote_media
         )
-        if probe:
-            if candidate.size_bytes is None and probe.get("size_bytes"):
-                candidate.size_bytes = probe.get("size_bytes")
-            if candidate.duration_seconds is None and probe.get("duration"):
-                candidate.duration_seconds = probe.get("duration")
-            return candidate.size_bytes
-        return None
 
     def _downgrade_oversized_video(
         self,
@@ -705,70 +676,27 @@ class MediaService(MediaCacheMixin):
         known: list[XdownMediaCandidate],
         selected: XdownMediaCandidate,
     ) -> XdownMediaCandidate:
-        """下载前预检：选中档超 size 上限时降到下一低分辨率档。"""
-        size = self._get_candidate_size(selected)
-        if size is None or size <= self.max_bytes:
-            return selected
-        # 按 resolution 降序找第一个不超限（或大小未知）的更低档。
-        for item in sorted(known, key=lambda i: i.resolution or 0, reverse=True):
-            if (item.resolution or 0) >= (selected.resolution or 0):
-                continue
-            item_size = self._get_candidate_size(item)
-            if item_size is None or item_size <= self.max_bytes:
-                self._add_media_warning(
-                    tweet,
-                    f"视频选中档 {selected.resolution}p 超过大小上限 "
-                    f"{self._format_size_mb(self.max_bytes)}，已降级到 "
-                    f"{item.resolution}p",
-                    log_warning=False,
-                )
-                return item
-        # 所有档都超限：选最小档，留给 _download 在线检查跳过。
-        return min(known, key=lambda i: i.resolution or 0)
+        return media_candidates.downgrade_oversized_video(
+            tweet,
+            known,
+            selected,
+            max_bytes=self.max_bytes,
+            get_size=self._get_candidate_size,
+            warn=self._add_media_warning,
+        )
 
     def _filter_video_duration_candidates(
         self,
         tweet: TweetItem,
         candidates: list[XdownMediaCandidate],
     ) -> list[XdownMediaCandidate]:
-        max_seconds = self.max_video_duration_seconds
-        allowed = []
-        skipped_durations: list[float] = []
-        for item in candidates:
-            duration = item.duration_seconds
-            # 缺时长或大小时做一次 Range 探测：缺时长则同时探时长与大小，
-            # 仅缺大小时只读 1 字节拿 Content-Range 的 total。
-            if duration is None or (
-                item.size_bytes is None and not (item.bitrate and item.duration_seconds)
-            ):
-                probe = self._probe_remote_media(
-                    item.url, need_duration=duration is None
-                )
-                if probe:
-                    if duration is None:
-                        duration = probe.get("duration")
-                        item.duration_seconds = duration
-                    if item.size_bytes is None:
-                        item.size_bytes = probe.get("size_bytes")
-            if duration is not None and duration > max_seconds:
-                skipped_durations.append(duration)
-                continue
-            allowed.append(item)
-
-        if skipped_durations and not allowed:
-            self._add_media_warning(
-                tweet,
-                "视频/GIF 时长超过配置上限 "
-                f"{self._format_duration(max_seconds)}，已跳过下载并保留原文链接",
-            )
-        elif skipped_durations:
-            longest = max(skipped_durations)
-            logger.info(
-                "[NitterTweets] 跳过超长视频候选: "
-                f"longest={self._format_duration(longest)}, "
-                f"limit={self._format_duration(max_seconds)}, tweet={_safe_url(getattr(tweet, 'x_url', ''))}"
-            )
-        return allowed
+        return media_candidates.filter_video_duration_candidates(
+            tweet,
+            candidates,
+            max_seconds=self.max_video_duration_seconds,
+            probe_media=self._probe_remote_media,
+            warn=self._add_media_warning,
+        )
 
     @classmethod
     def _extract_video_resolution(cls, label: str, url: str) -> int | None:
@@ -805,83 +733,37 @@ class MediaService(MediaCacheMixin):
     def _probe_remote_media(
         self, url: str, *, need_duration: bool = True
     ) -> dict | None:
-        """Probe remote media for duration (moov) and total size (Content-Range).
-
-        Returns ``{"duration": float|None, "size_bytes": int|None}`` or None on
-        failure. When ``need_duration`` is true a single 1 MiB Range request yields
-        both duration (from the moov atom) and total size (from Content-Range). When
-        only the size is missing, ``need_duration=False`` reads a single byte
-        (``Range: bytes=0-0``) and parses the total from Content-Range without
-        scanning for moov; ``duration`` is left ``None`` in that case.
-        """
-        headers = self._media_request_headers(url)
-        if need_duration:
-            headers["Range"] = "bytes=0-1048575"
-            read_bytes = 1_048_576
-        else:
-            headers["Range"] = "bytes=0-0"
-            read_bytes = 1
-        request = Request(url, headers=headers)
-        try:
-            with compat_urlopen(
-                request, min(self.timeout, 10.0), proxy_url=self.media_proxy_url
-            ) as response:
-                data = response.read(read_bytes)
-                size_bytes = video_probe.content_range_total(
-                    response.headers.get("Content-Range")
-                )
-        except Exception as exc:
-            logger.debug(f"[NitterTweets] 探测媒体时长/大小失败: {_safe_text(exc)}")
-            return None
-        duration = self._probe_mp4_duration(data) if need_duration else None
-        return {"duration": duration, "size_bytes": size_bytes}
+        return media_candidates.probe_remote_media(
+            url,
+            headers=self._media_request_headers(url),
+            timeout=self.timeout,
+            proxy_url=self.media_proxy_url,
+            open_url=compat_urlopen,
+            probe_duration=self._probe_mp4_duration,
+            need_duration=need_duration,
+        )
 
     @staticmethod
     def _format_duration(seconds: float) -> str:
-        total = max(0, round(float(seconds)))
-        minutes, seconds = divmod(total, 60)
-        if minutes:
-            return f"{minutes}分{seconds:02d}秒"
-        return f"{seconds}秒"
+        return media_candidates.format_duration(seconds)
 
     @staticmethod
     def _format_size_mb(byte_count: int) -> str:
-        size = byte_count / 1024 / 1024
-        return f"{size:g} MB"
+        return media_candidates.format_size_mb(byte_count)
 
     @staticmethod
     def _xdown_token_payload(url: str) -> dict:
-        return video_probe.xdown_token_payload(url)
+        return media_candidates.xdown_token_payload(url)
 
     @staticmethod
     def _same_media_url(left: str, right: str) -> bool:
-        left = (left or "").strip()
-        right = (right or "").strip()
-        if not left or not right:
-            return False
-        if left.rstrip("/") == right.rstrip("/"):
-            return True
-
-        left_parsed = urlparse(left)
-        right_parsed = urlparse(right)
-        if (
-            left_parsed.netloc
-            and right_parsed.netloc
-            and left_parsed.netloc.lower() != right_parsed.netloc.lower()
-        ):
-            return False
-
-        left_path = left_parsed.path.rstrip("/")
-        right_path = right_parsed.path.rstrip("/")
-        if left_path != right_path:
-            return False
-
-        suffix = Path(left_path).suffix.lower()
-        return suffix in MEDIA_IMAGE_SUFFIXES
+        return media_candidates.same_media_url(left, right)
 
     def _download(self, media: TweetMedia) -> Path:
         default_suffix = ".mp4" if media.is_video else ".jpg"
-        file_path = self.cache_dir / generate_file_name(media.url, default_suffix)
+        file_path = self._cache_manager().cache_dir / generate_file_name(
+            media.url, default_suffix
+        )
         existing = self.lease_existing_media_path(file_path)
         if existing is not None:
             return existing
