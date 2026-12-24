@@ -193,7 +193,7 @@ GROUPS = [
 
 # Layout only: fit the complete logo within the header.
 CSS = """
-    *{box-sizing:border-box}html,body{margin:0;width:__WIDTH__px}body{font-family:MiSans,sans-serif;color:#2f353d;background:#f8f1e7}
+    *{box-sizing:border-box}html,body{margin:0;width:__WIDTH__px}body{font-family:"PingFang SC","Microsoft YaHei","Noto Sans CJK SC",sans-serif;color:#2f353d;background:#f8f1e7}
     header{height:130px;background:#f1c779;border-bottom:6px solid #dfaa52;padding:20px 44px;display:flex;align-items:center;color:#363129;position:relative;overflow:hidden}
     .header-copy{position:relative;z-index:1}.header-art{position:absolute;right:38px;top:7px;width:110px;height:110px;mix-blend-mode:multiply;pointer-events:none}.header-art img{display:block;width:100%;height:100%;object-fit:contain}
     h1{font-size:48px;line-height:1.2;margin:0 0 10px}.subtitle{font-size:23px;margin:0;color:#5b462c}
@@ -217,12 +217,6 @@ def esc(value: str) -> str:
 
 
 def build_html() -> str:
-    fonts = ""
-    for weight, filename in [(400, "MiSans-Regular.woff2"), (700, "MiSans-Bold.woff2")]:
-        data = base64.b64encode(
-            (ROOT / "pages/dashboard/fonts" / filename).read_bytes()
-        ).decode("ascii")
-        fonts += f"@font-face{{font-family:MiSans;src:url(data:font/woff2;base64,{data});font-weight:{weight};font-display:block}}"
     logo_data = base64.b64encode((ROOT / "logo.png").read_bytes()).decode("ascii")
     sections = []
     for index, group in enumerate(GROUPS):
@@ -251,7 +245,7 @@ def build_html() -> str:
             f'</div><div class="entries">{"".join(entries)}</div>{note}</section>'
         )
     tips_notes = "".join(f"<p>{esc(note)}</p>" for note in POSTER["tips"])
-    styles = fonts + CSS.replace("__WIDTH__", str(WIDTH))
+    styles = CSS.replace("__WIDTH__", str(WIDTH))
     return (
         '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
         f"<title>{esc(POSTER['title'])}</title><style>{styles}</style></head><body>"
@@ -286,8 +280,7 @@ async def main(output_dir: Path, browser_executable: str | None = None) -> None:
                 width: document.documentElement.scrollWidth,
                 height: document.documentElement.scrollHeight,
                 overflow: [...document.querySelectorAll('h3, .usage, .note, .section-note, .permission, .warning, .tips-notes p')]
-                    .filter(e => e.scrollWidth > e.clientWidth + 1).map(e => e.textContent),
-                fontsLoaded: document.fonts.check('22px MiSans')
+                    .filter(e => e.scrollWidth > e.clientWidth + 1).map(e => e.textContent)
             })""")
             expected_commands = ["推文帮助"] + [
                 entry["id"] for group in GROUPS for entry in group["entries"]
@@ -295,7 +288,7 @@ async def main(output_dir: Path, browser_executable: str | None = None) -> None:
             assert evidence["commands"] == expected_commands, evidence
             assert len(expected_commands) == len(set(expected_commands)), evidence
             assert not evidence["overflow"], evidence
-            assert evidence["width"] == WIDTH and evidence["fontsLoaded"], evidence
+            assert evidence["width"] == WIDTH, evidence
             png = await page.screenshot(full_page=True, animations="disabled")
         finally:
             await browser.close()

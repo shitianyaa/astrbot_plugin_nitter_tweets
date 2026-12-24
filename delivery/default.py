@@ -814,7 +814,9 @@ class DefaultDeliveryAdapter(DeliveryAdapter):
         link_style: str = "plain",
     ) -> bool:
         sender = self.sender
-        if getattr(sender, "last_send_rejected", False) and not getattr(
+        # TweetSender 在当前调用（或拆包子段）内解析这个属性。
+        rejected = getattr(sender, "last_send_rejected", False)
+        if rejected and not getattr(
             sender, "forward_reject_plain_fallback_enabled", False
         ):
             safe_block_log(

@@ -1,25 +1,34 @@
+"""平台适配器选择、消息发送与拒收处理。"""
+
 from __future__ import annotations
 
 import sys
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-
 from astrbot.api.message_components import Plain
 from astrbot.core.message.message_event_result import MessageChain
+
 import delivery.telegram as telegram_delivery_module
 from delivery import SendOutcome, TweetSender
 from delivery.default import DefaultDeliveryAdapter, build_message_chain
 from delivery.onebot import OneBotDeliveryAdapter
-from delivery.platforms import PlatformDeliveryRegistry, PlatformResolver
-from delivery.qq_official import QQOfficialDeliveryAdapter
-from delivery.telegram import (
-    TelegramDeliveryAdapter,
-    _TelegramClientWithoutLinkPreview,
+from delivery.outcomes import SendAttempt
+from delivery.platforms import (
+    PlatformDeliveryRegistry,
+    PlatformProfile,
+    PlatformResolver,
 )
-from shared import TweetItem, TweetMedia
+from delivery.qq_official import QQOfficialDeliveryAdapter
+from delivery.telegram import TelegramDeliveryAdapter, _TelegramClientWithoutLinkPreview
+from rendering.tweets import TweetMessageRenderer
+from scheduler.runner_send import SchedulerSendMixin
+from shared import TweetItem, TweetMedia, TweetQuote
 from shared.delivery_trace import take_delivery_trace, trace_delivery_task
+
+# 平台识别与 Telegram 发送
 
 
 def test_event_custom_platform_id_keeps_telegram_type_candidates():
@@ -483,3 +492,1294 @@ async def test_forward_plain_fallbacks_preserve_telegram_markdown(monkeypatch):
     assert "[查看原帖](https://x.com/nasa/status/42)" in "".join(
         c.text for c in forward_chains[-1].chain if isinstance(c, Plain)
     )
+
+
+# OneBot 直接发送图片
+
+
+def _onebot_tweet(tmp_path, number=1, *, video=False):
+    image_path = tmp_path / f"{number}.jpg"
+    image_path.write_bytes(b"image")
+    media = [TweetMedia("image", "https://pbs.twimg.com/media/a.jpg", image_path)]
+    if video:
+        video_path = tmp_path / f"{number}.mp4"
+        video_path.write_bytes(b"video")
+        media.append(TweetMedia("video", "https://video.twimg.com/a.mp4", video_path))
+    return TweetItem(
+        text=f"body {number}",
+        link=f"https://x.com/author{number}/status/{number}",
+        published="2026-11-08 12:00:00",
+        media=media,
+        translation=f"translation {number}",
+    )
+
+
+def _onebot_adapter(*, raw=True, private=False):
+    sender = TweetSender({"send_video_attachments": True, "merge_tweet_threshold": 0})
+    sender._send_context_message = AsyncMock(return_value=SendAttempt(success=True))
+    sender._send_event_chain = AsyncMock(return_value=SendAttempt(success=True))
+    action = AsyncMock() if raw else None
+    sender._onebot_call_action_for_umo = MagicMock(return_value=action)
+    profile = PlatformProfile(
+        platform_id="bot", platform_types=("aiocqhttp",), call_action=action
+    )
+    adapter = OneBotDeliveryAdapter(sender, profile)
+    event = SimpleNamespace(
+        bot=None,
+        get_group_id=lambda: "" if private else "123",
+        get_sender_id=lambda: "456",
+    )
+    return adapter, sender, action, event
+
+
+async def _send(adapter, event, entry, tweets, private=False, **kwargs):
+    if entry == "event":
+        return await adapter.send_event(
+            event, "group", "https://nitter.example", tweets, **kwargs
+        )
+    outcome = await adapter.send_to_umo(
+        object(),
+        "bot:FriendMessage:456" if private else "bot:GroupMessage:123",
+        "group",
+        "https://nitter.example",
+        tweets,
+        **kwargs,
+    )
+    return outcome.success
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("entry", "private", "mode"),
+    [
+        ("event", False, "normal"),
+        ("umo", True, "author_only"),
+        ("event", True, "no_text"),
+        ("umo", False, "translation_only"),
+    ],
+)
+async def test_each_tweet_has_its_own_text_and_all_images(
+    tmp_path, entry, private, mode
+):
+    adapter, sender, action, event = _onebot_adapter(private=private)
+    tweets = [_onebot_tweet(tmp_path, 1), _onebot_tweet(tmp_path, 2)]
+    # More than one image must still belong to the same tweet message.
+    tweets[0].media.append(tweets[1].media[0])
+    media_only = mode in {"author_only", "no_text"}
+    if mode == "no_text":
+        sender = sender.without_media_text()
+        adapter.sender = sender
+    assert await _send(
+        adapter,
+        event,
+        entry,
+        tweets,
+        private,
+        media_only=media_only,
+        hide_original_when_translated=mode == "translation_only",
+        header_text="header",
+    )
+    assert action.await_count == 2
+    for number, call in enumerate(action.call_args_list, start=1):
+        assert call.args[0] == ("send_private_msg" if private else "send_group_msg")
+        segments = call.kwargs["message"]
+        text = "".join(s["data"]["text"] for s in segments if s["type"] == "text")
+        assert len([s for s in segments if s["type"] == "image"]) == (
+            2 if number == 1 else 1
+        )
+        assert (f"author{number}" in text) == (mode != "no_text")
+        assert (f"body {number}" in text) == (mode == "normal")
+        assert (f"translation {number}" in text) == (not media_only)
+        assert ("12:00" in text) == (not media_only)
+        assert f"body {3 - number}" not in text
+        assert ("header" in text) == (number == 1 and mode != "no_text")
+    sender._send_context_message.assert_not_awaited()
+    sender._send_event_chain.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_without_raw_action_uses_one_mixed_component_chain(tmp_path):
+    adapter, sender, _action, event = _onebot_adapter(raw=False)
+    assert await _send(adapter, event, "umo", [_onebot_tweet(tmp_path)])
+    send = sender._send_context_message
+    send.assert_awaited_once()
+    chain = send.call_args.args[2].chain
+    assert any(type(c).__name__ == "Plain" and "body 1" in c.text for c in chain)
+    assert any(type(c).__name__ == "Image" for c in chain)
+
+
+@pytest.mark.asyncio
+async def test_video_stays_in_a_separate_message(tmp_path):
+    adapter, _sender, action, event = _onebot_adapter()
+    assert await _send(adapter, event, "event", [_onebot_tweet(tmp_path, video=True)])
+    messages = [call.kwargs["message"] for call in action.call_args_list]
+    assert len(messages) == 2
+    assert {s["type"] for s in messages[0]} == {"text", "image"}
+    assert [s["type"] for s in messages[1]] == ["video"]
+
+
+@pytest.mark.asyncio
+async def test_transport_retry_preserves_whole_message(tmp_path):
+    adapter, _sender, action, event = _onebot_adapter()
+    action.side_effect = [RuntimeError("cannot read file"), None]
+    assert await _send(adapter, event, "umo", [_onebot_tweet(tmp_path)])
+    first, second = [call.kwargs["message"] for call in action.call_args_list]
+    assert first[:-1] == second[:-1]
+    assert first[-1]["data"]["file"].startswith("file:///")
+    assert second[-1]["data"]["file"].startswith("base64://")
+
+
+@pytest.mark.asyncio
+async def test_uncertain_delivery_never_retries_body(tmp_path):
+    adapter, sender, action, event = _onebot_adapter()
+    action.side_effect = TimeoutError("websocket api call timeout")
+    assert await _send(adapter, event, "event", [_onebot_tweet(tmp_path)])
+    action.assert_awaited_once()
+    sender._send_context_message.assert_not_awaited()
+    sender._send_event_chain.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_exhausted_transport_uses_existing_split_fallback(tmp_path):
+    adapter, sender, action, event = _onebot_adapter()
+    action.side_effect = RuntimeError("cannot read file")
+    tweet = _onebot_tweet(tmp_path)
+    assert await _send(adapter, event, "umo", [tweet])
+    send = sender._send_context_message
+    assert send.await_count >= 2  # Text and the image failure notice.
+    messages = [call.kwargs["message"] for call in action.call_args_list]
+    first_split = next(
+        i for i, m in enumerate(messages) if not any(s["type"] == "text" for s in m)
+    )
+    assert [m[-1]["data"]["file"].split(":", 1)[0] for m in messages[:first_split]] == [
+        "file",
+        "base64",
+        "https",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("entry", "media_only", "omit_url"),
+    [("event", False, False), ("umo", True, True)],
+)
+async def test_rejected_images_are_not_retried_or_restored_by_fallback(
+    tmp_path, entry, media_only, omit_url
+):
+    adapter, sender, action, event = _onebot_adapter()
+    action.side_effect = RuntimeError(
+        "Timeout: NTEvent serviceAndMethod:NodeIKernelMsgService/sendMsg "
+        "ListenerName:NodeIKernelMsgListener/onMsgInfoListUpdate"
+    )
+    accepted = await _send(
+        adapter,
+        event,
+        entry,
+        [_onebot_tweet(tmp_path)],
+        media_only=media_only,
+        omit_status_url=omit_url,
+    )
+    assert accepted is not media_only
+    action.assert_awaited_once()
+    send = (
+        sender._send_event_chain if entry == "event" else sender._send_context_message
+    )
+    if media_only:
+        send.assert_not_awaited()
+    else:
+        chains = [
+            call.args[1 if entry == "event" else 2].chain
+            for call in send.call_args_list
+        ]
+        assert all(type(c).__name__ == "Plain" for chain in chains for c in chain)
+        notice = "".join(c.text for c in chains[-1])
+        assert "图片" in notice
+        assert ("https://x.com/author1/status/1" in notice) is not omit_url
+
+
+@pytest.mark.asyncio
+async def test_pure_media_transport_failure_cannot_restore_hidden_text(tmp_path):
+    adapter, sender, action, event = _onebot_adapter()
+    sender.renderer.hide_media_text = True
+    action.side_effect = RuntimeError("cannot read file")
+    assert not await _send(
+        adapter, event, "umo", [_onebot_tweet(tmp_path)], media_only=True
+    )
+    for call in action.call_args_list:
+        assert all(s["type"] == "image" for s in call.kwargs["message"])
+    send = sender._send_context_message
+    for call in send.call_args_list:
+        chain = call.args[2].chain
+        assert not any(getattr(c, "text", "") for c in chain)
+
+
+@pytest.mark.asyncio
+async def test_mixed_image_sizes_keep_each_images_encoding_limit(tmp_path):
+    adapter, _sender, action, event = _onebot_adapter()
+    tweet = _onebot_tweet(tmp_path)
+    large = tmp_path / "large.jpg"
+    large.write_bytes(b"x" * (9 * 1024 * 1024))
+    tweet.media.append(
+        TweetMedia("image", "https://pbs.twimg.com/media/large.jpg", large)
+    )
+    action.side_effect = [RuntimeError("cannot read file"), None]
+    assert await _send(adapter, event, "umo", [tweet])
+    retry = action.call_args.kwargs["message"]
+    image_files = [s["data"]["file"] for s in retry if s["type"] == "image"]
+    assert image_files[0].startswith("base64://")
+    assert image_files[1] == "https://pbs.twimg.com/media/large.jpg"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["event", "umo"])
+async def test_terminal_video_failure_keeps_event_and_background_semantics(
+    tmp_path, entry
+):
+    adapter, _sender, action, event = _onebot_adapter()
+    failed = SimpleNamespace(attempt=SendAttempt(success=False, error="not supported"))
+    adapter._send_event_media_item = AsyncMock(return_value=failed)
+    adapter._send_umo_media_item = AsyncMock(return_value=failed)
+    accepted = await _send(adapter, event, entry, [_onebot_tweet(tmp_path, video=True)])
+    assert accepted is (entry == "umo")
+    action.assert_awaited_once()  # The image body was delivered before video failed.
+
+
+@pytest.mark.asyncio
+async def test_image_attachment_switch_still_hides_images(tmp_path):
+    adapter, sender, action, event = _onebot_adapter()
+    sender.send_image_attachments = sender.renderer.send_image_attachments = False
+    assert await _send(adapter, event, "event", [_onebot_tweet(tmp_path, video=True)])
+    assert all(
+        segment["type"] != "image"
+        for call in action.call_args_list
+        for segment in call.kwargs["message"]
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prior_success", [False, True])
+async def test_rejected_image_and_failed_text_preserve_history_errors_and_ids(
+    tmp_path, prior_success
+):
+    adapter, sender, action, _event = _onebot_adapter()
+    rejection = (
+        "Timeout: NTEvent serviceAndMethod:NodeIKernelMsgService/sendMsg "
+        "ListenerName:NodeIKernelMsgListener/onMsgInfoListUpdate"
+    )
+    action.side_effect = ([None] if prior_success else []) + [RuntimeError(rejection)]
+    sender._send_context_message.return_value = SendAttempt(
+        success=False, error="text fallback failed"
+    )
+    tweets = [_onebot_tweet(tmp_path, n) for n in range(1, 3 if prior_success else 2)]
+    outcome = await adapter.send_to_umo(
+        object(), "bot:GroupMessage:123", "group", "https://nitter.example", tweets
+    )
+    assert not outcome.success
+    assert outcome.error.startswith("text fallback failed")
+    assert rejection in outcome.error
+    assert outcome.delivery_error == outcome.error
+    assert SchedulerSendMixin._delivery_history_error(outcome) == outcome.error
+    expected_status = "partial_failed" if prior_success else "failed"
+    assert outcome.delivery_status == expected_status
+    assert SchedulerSendMixin._delivery_history_status(outcome) == expected_status
+    assert outcome.delivered_status_ids == (("1",) if prior_success else ())
+    assert action.await_count == len(tweets)
+    if prior_success:
+        assert SchedulerSendMixin._delivery_history_status_ids(outcome, tweets) == (
+            "1",
+        )
+
+
+@pytest.mark.asyncio
+async def test_terminal_body_failure_retains_previously_delivered_ids(tmp_path):
+    adapter, _sender, _action, _event = _onebot_adapter()
+    adapter._send_direct_image_body = AsyncMock(
+        side_effect=[
+            SendAttempt(success=True),
+            SendAttempt(success=False, error="fatal"),
+        ]
+    )
+    outcome = await adapter.send_to_umo(
+        object(),
+        "bot:GroupMessage:123",
+        "group",
+        "https://nitter.example",
+        [_onebot_tweet(tmp_path, 1), _onebot_tweet(tmp_path, 2)],
+    )
+    assert not outcome.success
+    assert outcome.delivery_status == "partial_failed"
+    assert outcome.delivered_status_ids == ("1",)
+    assert outcome.delivery_error == "fatal"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("image_rejected", [True, False])
+async def test_video_error_survives_fallback_and_later_tweet_failure(
+    tmp_path, image_rejected
+):
+    adapter, _sender, action, _event = _onebot_adapter()
+    adapter._send_umo_media_item = AsyncMock(
+        return_value=SimpleNamespace(
+            attempt=SendAttempt(success=False, error="video failed")
+        )
+    )
+    tweets = [_onebot_tweet(tmp_path, 1, video=True)]
+    if image_rejected:
+        action.side_effect = RuntimeError(
+            "Timeout: NTEvent serviceAndMethod:NodeIKernelMsgService/sendMsg "
+            "ListenerName:NodeIKernelMsgListener/onMsgInfoListUpdate"
+        )
+    else:
+        tweets.append(_onebot_tweet(tmp_path, 2))
+        adapter._send_direct_image_body = AsyncMock(
+            side_effect=[
+                SendAttempt(success=True),
+                SendAttempt(success=False, error="later tweet failed"),
+            ]
+        )
+    outcome = await adapter.send_to_umo(
+        object(), "bot:GroupMessage:123", "group", "https://nitter.example", tweets
+    )
+    assert outcome.success is image_rejected
+    assert outcome.delivery_status == "partial_failed"
+    assert "video failed" in outcome.error
+    assert (
+        "NodeIKernelMsgService/sendMsg" if image_rejected else "later tweet failed"
+    ) in outcome.error
+    assert outcome.delivery_error == outcome.error
+    assert SchedulerSendMixin._delivery_history_error(outcome) == outcome.error
+    if image_rejected:
+        action.assert_awaited_once()
+    else:
+        assert outcome.delivered_status_ids == ("1",)
+        for number, call in enumerate(
+            adapter._send_direct_image_body.call_args_list, 1
+        ):
+            text = "".join(component.text for component in call.args[0])
+            assert f"body {number}" in text
+
+
+@pytest.mark.asyncio
+async def test_direct_image_recovery_logged_without_raw_exception(
+    tmp_path, monkeypatch
+):
+    from shared.delivery_trace import take_delivery_trace, trace_delivery_task
+    from shared.observability import safe_task_log
+
+    adapter, sender, action, event = _onebot_adapter()
+    sender._delivery_adapter_for_event = lambda _: adapter
+    logger = MagicMock()
+    buffer = MagicMock()
+    monkeypatch.setattr("shared.observability.logger", logger)
+    monkeypatch.setattr("shared.observability.log_buffer.append", buffer)
+    action.side_effect = [
+        RuntimeError("ENOENT secret-response base64://YWJj target=321654"),
+        None,
+    ]
+
+    @trace_delivery_task
+    async def send():
+        assert await sender.send(event, "author", "", [_onebot_tweet(tmp_path)])
+        safe_task_log(
+            "info", "发送完成", sent_count=1, delivery_trace=take_delivery_trace()
+        )
+
+    await send()
+    logger.warning.assert_not_called()
+    summary = logger.info.call_args.args[0]
+    assert "OneBot 直发" in summary
+    assert "本地路径 → Base64" in summary
+    debug = "\n".join(c.args[0] for c in logger.debug.call_args_list)
+    assert "encoding=path" in debug and "status=retryable" in debug
+    assert "encoding=base64" in debug and "status=sent" in debug
+    assert "协议端无法读取文件" in debug
+    for value in ("secret-response", "YWJj", "321654", str(tmp_path)):
+        assert value not in str(logger.mock_calls) + str(buffer.mock_calls)
+
+
+# QQ 官方平台发送
+
+
+def _sender(*, images: bool = True, videos: bool = False):
+    sender = SimpleNamespace(
+        send_image_attachments=images,
+        send_video_attachments=videos,
+        renderer=TweetMessageRenderer(
+            send_image_attachments=images,
+            send_video_attachments=videos,
+        ),
+        _send_event_chain=AsyncMock(return_value=SendAttempt(success=True)),
+        _send_context_message=AsyncMock(return_value=SendAttempt(success=True)),
+        _status_ids_from_tweets=lambda tweets: tuple(
+            tweet.status_id for tweet in tweets if tweet.status_id
+        ),
+    )
+    return sender
+
+
+def _chain_components(chain):
+    return list(getattr(chain, "chain", getattr(chain, "components", ())) or ())
+
+
+def _plain_text(chain):
+    return "".join(
+        str(getattr(component, "text", "") or "")
+        for component in _chain_components(chain)
+    )
+
+
+def _qq_tweet(*, media=None, text="hello *world*", translation="") -> TweetItem:
+    return TweetItem(
+        text=text,
+        link="https://x.com/nasa/status/1",
+        published="2026-08-10 12:00:00",
+        media=list(media or []),
+        translation=translation,
+    )
+
+
+def _qq_adapter(sender):
+    return QQOfficialDeliveryAdapter(
+        sender,
+        SimpleNamespace(
+            should_split_qq_direct_images=True,
+            should_split_qq_direct_videos=True,
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_qq_official_pure_media_skips_empty_markdown_and_text():
+    sender = _sender(images=True, videos=True)
+    sender.renderer.hide_media_text = True
+    sender.renderer.send_batch_summary_enabled = False
+    adapter = _qq_adapter(sender)
+    tweet = _qq_tweet(
+        media=[
+            TweetMedia("image", "https://pbs.example/a.jpg", Path("a.jpg")),
+            TweetMedia("video", "https://video.example/a.mp4", Path("a.mp4")),
+        ]
+    )
+    outcome = await adapter.send_to_umo(
+        object(), "qq_official:GroupMessage:1", "nasa", "", [tweet], media_only=True
+    )
+    assert outcome.success
+    assert sender._send_context_message.await_count == 2
+    assert all(
+        _chain_components(call.args[2]) and not _plain_text(call.args[2])
+        for call in sender._send_context_message.await_args_list
+    )
+
+
+def _official_umo_adapter(sender, api, *, message_type="GroupMessage"):
+    profile = SimpleNamespace(
+        message_type=message_type,
+        session_id=(
+            "group-openid" if message_type == "GroupMessage" else "user-openid"
+        ),
+        platform=SimpleNamespace(client=SimpleNamespace(api=api)),
+        should_split_qq_direct_images=True,
+        should_split_qq_direct_videos=True,
+    )
+    adapter = QQOfficialDeliveryAdapter(sender, profile)
+
+    async def send_context(context, umo, chain, label):
+        handled = await adapter.send_context_chain(context, umo, chain, label)
+        return handled or SendAttempt(success=True)
+
+    sender._send_context_message = AsyncMock(side_effect=send_context)
+    return adapter
+
+
+def test_qq_official_markdown_layout_respects_link_and_translation_policy():
+    tweet = _qq_tweet(
+        text="原文 *需要转义*\n> quote",
+        translation="译文 [也需要转义]",
+    )
+
+    rendered = TweetMessageRenderer.format_tweet(
+        1,
+        "nasa",
+        tweet,
+        omit_status_url=False,
+        link_style="qq_official_md",
+    )
+
+    assert rendered.startswith("**@nasa** · 2026-08-10 12:00 · 译文\n\n")
+    assert rendered.endswith("\n\n[查看原帖](https://x.com/nasa/status/1)")
+    assert "译文 [也需要转义]" in rendered
+    assert "**原文**\n\n原文 \\*需要转义\\*" in rendered
+    assert "\\> quote" in rendered
+
+    hidden = TweetMessageRenderer.format_tweet(
+        1,
+        "nasa",
+        tweet,
+        omit_status_url=True,
+        hide_original_when_translated=True,
+        link_style="qq_official_md",
+    )
+    assert hidden.startswith("**@nasa** · 2026-08-10 12:00 · 译文\n\n")
+    assert "查看原帖" not in hidden
+    assert "https://x.com" not in hidden
+    assert "原文" not in hidden
+
+
+def test_qq_official_header_escapes_dynamic_markdown_fields():
+    renderer = TweetMessageRenderer()
+
+    components = renderer.build_direct_components(
+        "nasa",
+        "https://nitter.example",
+        [_qq_tweet()],
+        notices=["notice *body*"],
+        group_label="*group*",
+        header_text="# custom\n> quoted",
+        batch_summary="- summary",
+        link_style="qq_official_md",
+    )
+
+    header = str(getattr(components[0], "text", ""))
+    assert header == (
+        "\\- summary\n\\# custom\n\\> quoted\n分组\uff1a\\*group\\*\n⚠️\n- notice \\*body\\*"
+    )
+
+
+@pytest.mark.asyncio
+async def test_qq_official_text_event_uses_markdown():
+    sender = _sender(images=False, videos=False)
+    adapter = _qq_adapter(sender)
+
+    accepted = await adapter.send_event(
+        object(),
+        "nasa",
+        "https://nitter.example",
+        [_qq_tweet()],
+    )
+
+    assert accepted is True
+    chain = sender._send_event_chain.await_args.args[1]
+    assert chain.use_markdown_ is True
+    assert "**@nasa**" in _plain_text(chain)
+
+
+@pytest.mark.asyncio
+async def test_qq_official_umo_sends_markdown_by_official_group_api():
+    sender = _sender(images=False, videos=False)
+    api = SimpleNamespace(post_group_message=AsyncMock(return_value={"id": "1"}))
+    adapter = _official_umo_adapter(sender, api)
+
+    outcome = await adapter.send_to_umo(
+        object(),
+        "official:GroupMessage:group-openid",
+        "nasa",
+        "https://nitter.example",
+        [_qq_tweet()],
+    )
+
+    assert outcome.success is True
+    api.post_group_message.assert_awaited_once()
+    payload = api.post_group_message.await_args.kwargs
+    assert payload["group_openid"] == "group-openid"
+    assert payload["msg_type"] == 2
+    assert payload["markdown"]["content"].startswith("**@nasa**")
+    assert "content" not in payload
+    assert "msg_id" not in payload
+    assert "event_id" not in payload
+
+
+@pytest.mark.asyncio
+async def test_qq_official_umo_sends_markdown_by_official_c2c_api():
+    sender = _sender(images=False, videos=False)
+    api = SimpleNamespace(post_c2c_message=AsyncMock(return_value={"id": "1"}))
+    adapter = _official_umo_adapter(sender, api, message_type="FriendMessage")
+
+    outcome = await adapter.send_to_umo(
+        object(),
+        "official:FriendMessage:user-openid",
+        "nasa",
+        "https://nitter.example",
+        [_qq_tweet()],
+    )
+
+    assert outcome.success is True
+    api.post_c2c_message.assert_awaited_once()
+    payload = api.post_c2c_message.await_args.kwargs
+    assert payload["openid"] == "user-openid"
+    assert payload["msg_type"] == 2
+    assert payload["markdown"]["content"].startswith("**@nasa**")
+    assert "content" not in payload
+    assert "msg_id" not in payload
+    assert "event_id" not in payload
+
+
+@pytest.mark.asyncio
+async def test_qq_official_scheduled_summary_uses_markdown_api():
+    sender = _sender(images=False, videos=False)
+    api = SimpleNamespace(post_group_message=AsyncMock(return_value={"id": "1"}))
+    adapter = _official_umo_adapter(sender, api)
+
+    outcome = await adapter.send_summary_to_umo(
+        object(),
+        "official:GroupMessage:group-openid",
+        "📬 *默认* 分组 · 1 个博主 · 1 条新推文",
+    )
+
+    assert outcome.success is True
+    api.post_group_message.assert_awaited_once()
+    payload = api.post_group_message.await_args.kwargs
+    assert payload["group_openid"] == "group-openid"
+    assert payload["msg_type"] == 2
+    assert (
+        payload["markdown"]["content"] == "📬 \\*默认\\* 分组 · 1 个博主 · 1 条新推文"
+    )
+    assert "content" not in payload
+
+
+@pytest.mark.asyncio
+async def test_qq_official_umo_markdown_rejection_falls_back_to_plain_text():
+    sender = _sender(images=False, videos=False)
+    api = SimpleNamespace(
+        post_group_message=AsyncMock(
+            side_effect=[
+                RuntimeError("不允许发送原生 markdown"),
+                {"id": "1"},
+            ]
+        )
+    )
+    adapter = _official_umo_adapter(sender, api)
+    tweet = _qq_tweet(text="line 1\nline 2")
+    tweet.quote = TweetQuote("quoted", "quoted text", "https://x.com/quoted/status/2")
+
+    outcome = await adapter.send_to_umo(
+        object(),
+        "official:GroupMessage:group-openid",
+        "nasa",
+        "https://nitter.example",
+        [tweet],
+        omit_status_url=False,
+    )
+
+    assert outcome.success is True
+    assert api.post_group_message.await_count == 2
+    markdown_payload = api.post_group_message.await_args_list[0].kwargs
+    plain_payload = api.post_group_message.await_args_list[1].kwargs
+    assert markdown_payload["msg_type"] == 2
+    assert markdown_payload["markdown"]["content"] == (
+        "**@nasa** · 2026-08-10 12:00\n\nline 1\nline 2\n\n"
+        "**引用 @quoted**\n\n> quoted text\n\n"
+        f"[查看本帖]({tweet.x_url}) · [查看引用]({tweet.quote.url})"
+    )
+    assert plain_payload["msg_type"] == 0
+    assert plain_payload["content"] == (
+        "@nasa · 2026-08-10 12:00\n\nline 1\nline 2\n\n"
+        f"引用 @quoted\nquoted text\n\n{tweet.x_url}"
+    )
+    assert "**" not in plain_payload["content"]
+    assert "markdown" not in plain_payload
+    assert plain_payload["msg_seq"] == markdown_payload["msg_seq"] + 1
+
+
+@pytest.mark.asyncio
+async def test_qq_official_umo_without_client_falls_back_to_plain_chain():
+    sender = _sender(images=False, videos=False)
+    profile = SimpleNamespace(
+        message_type="GroupMessage",
+        session_id="group-openid",
+        platform=None,
+        should_split_qq_direct_images=True,
+        should_split_qq_direct_videos=True,
+    )
+    adapter = QQOfficialDeliveryAdapter(sender, profile)
+    context = SimpleNamespace(send_message=AsyncMock(return_value=True))
+
+    async def send_context(context, umo, chain, label):
+        handled = await adapter.send_context_chain(context, umo, chain, label)
+        return handled or SendAttempt(success=True)
+
+    sender._send_context_message = AsyncMock(side_effect=send_context)
+
+    outcome = await adapter.send_to_umo(
+        context,
+        "official:GroupMessage:group-openid",
+        "nasa",
+        "https://nitter.example",
+        [_qq_tweet()],
+    )
+
+    assert outcome.success is True
+    context.send_message.assert_awaited_once()
+    chain = context.send_message.await_args.args[1]
+    assert chain.use_markdown_ is False
+    assert _plain_text(chain).startswith("@nasa")
+    assert "**" not in _plain_text(chain)
+
+
+@pytest.mark.asyncio
+async def test_qq_official_umo_media_sends_markdown_body_before_media():
+    sender = _sender(images=True, videos=False)
+    api = SimpleNamespace(
+        post_group_message=AsyncMock(return_value={"id": "text"}),
+    )
+    adapter = _official_umo_adapter(sender, api)
+    tweet = _qq_tweet(
+        media=[
+            TweetMedia("image", "https://pbs.example/1.jpg", Path("1.jpg")),
+            TweetMedia("image", "https://pbs.example/2.jpg", Path("2.jpg")),
+        ]
+    )
+
+    outcome = await adapter.send_to_umo(
+        object(),
+        "official:GroupMessage:group-openid",
+        "nasa",
+        "https://nitter.example",
+        [tweet],
+    )
+
+    assert outcome.success is True
+    api.post_group_message.assert_awaited_once()
+    payload = api.post_group_message.await_args.kwargs
+    assert payload["msg_type"] == 2
+    assert payload["markdown"]["content"].startswith("**@nasa**")
+    assert sender._send_context_message.await_count == 3
+    assert sender._send_context_message.await_args_list[0].args[2].use_markdown_ is True
+    assert all(
+        "image" in type(_chain_components(call.args[2])[0]).__name__.lower()
+        for call in sender._send_context_message.await_args_list[1:]
+    )
+
+
+@pytest.mark.asyncio
+async def test_qq_official_media_event_sends_markdown_body_before_media():
+    sender = _sender(images=True, videos=False)
+    adapter = _qq_adapter(sender)
+    tweet = _qq_tweet(
+        media=[
+            TweetMedia("image", "https://pbs.example/1.jpg", Path("1.jpg")),
+            TweetMedia("image", "https://pbs.example/2.jpg", Path("2.jpg")),
+        ]
+    )
+
+    accepted = await adapter.send_event(
+        object(),
+        "nasa",
+        "https://nitter.example",
+        [tweet],
+    )
+
+    assert accepted is True
+    assert sender._send_event_chain.await_count == 3
+    text_chain = sender._send_event_chain.await_args_list[0].args[1]
+    first_image_chain = sender._send_event_chain.await_args_list[1].args[1]
+    second_image_chain = sender._send_event_chain.await_args_list[2].args[1]
+    assert text_chain.use_markdown_ is True
+    assert _plain_text(text_chain).startswith("**@nasa**")
+    assert all(
+        "image" in type(_chain_components(chain)[0]).__name__.lower()
+        and chain.use_markdown_ is False
+        for chain in (first_image_chain, second_image_chain)
+    )
+
+
+@pytest.mark.asyncio
+async def test_qq_official_media_only_event_escapes_author_markdown():
+    sender = _sender(images=True, videos=False)
+    adapter = _qq_adapter(sender)
+    tweet = TweetItem(
+        text="",
+        link="https://x.com/nasa_user/status/1",
+        published="2026-08-10 12:00:00",
+        media=[TweetMedia("image", "https://pbs.example/1.jpg", Path("1.jpg"))],
+    )
+
+    accepted = await adapter.send_event(
+        object(),
+        "nasa_user",
+        "https://nitter.example",
+        [tweet],
+        media_only=True,
+    )
+
+    assert accepted is True
+    assert sender._send_event_chain.await_count == 2
+    text_chain = sender._send_event_chain.await_args_list[0].args[1]
+    assert text_chain.use_markdown_ is True
+    assert _plain_text(text_chain) == "**@nasa\\_user**"
+
+
+@pytest.mark.asyncio
+async def test_qq_official_media_only_counts_delivered_video_after_image_failure():
+    sender = _sender(images=True, videos=True)
+    sender._send_context_message = AsyncMock(
+        side_effect=[
+            SendAttempt(success=True),
+            SendAttempt(success=False, retryable=False, error="image failed"),
+            SendAttempt(success=True),
+        ]
+    )
+    adapter = _qq_adapter(sender)
+    tweet = _qq_tweet(
+        media=[
+            TweetMedia("image", "https://pbs.example/1.jpg", Path("1.jpg")),
+            TweetMedia("video", "https://pbs.example/1.mp4", Path("1.mp4")),
+        ]
+    )
+
+    outcome = await adapter.send_to_umo(
+        object(),
+        "official:GroupMessage:group-openid",
+        "nasa",
+        "https://nitter.example",
+        [tweet],
+        media_only=True,
+    )
+
+    assert outcome.success is True
+    assert outcome.delivery_status == "partial_failed"
+    assert outcome.delivery_error == "image failed"
+    assert outcome.delivered_status_ids == (tweet.status_id,)
+
+
+@pytest.mark.asyncio
+async def test_qq_official_plain_delivery_keeps_partial_media_success():
+    sender = _sender(images=True, videos=True)
+    sender._send_context_message = AsyncMock(
+        side_effect=[
+            SendAttempt(success=True),
+            SendAttempt(success=False, retryable=False, error="image failed"),
+            SendAttempt(success=True),
+        ]
+    )
+    adapter = _qq_adapter(sender)
+    tweet = _qq_tweet(
+        media=[
+            TweetMedia("image", "https://pbs.example/1.jpg", Path("1.jpg")),
+            TweetMedia("video", "https://pbs.example/1.mp4", Path("1.mp4")),
+        ]
+    )
+
+    outcome = await adapter.send_to_umo(
+        object(),
+        "official:GroupMessage:group-openid",
+        "nasa",
+        "https://nitter.example",
+        [tweet],
+    )
+
+    assert outcome.success is True
+    assert outcome.delivery_status == "partial_failed"
+    assert outcome.delivery_error == "image failed"
+
+
+@pytest.mark.asyncio
+async def test_qq_official_recovered_body_retry_clears_old_error():
+    sender = _sender(images=True, videos=False)
+    sender._send_context_message = AsyncMock(
+        side_effect=[
+            SendAttempt(success=False, retryable=True, error="text failed"),
+            SendAttempt(success=True),
+            SendAttempt(success=True),
+        ]
+    )
+    adapter = _qq_adapter(sender)
+    tweet = _qq_tweet(
+        media=[TweetMedia("image", "https://pbs.example/1.jpg", Path("1.jpg"))]
+    )
+
+    outcome = await adapter.send_to_umo(
+        object(),
+        "official:GroupMessage:group-openid",
+        "nasa",
+        "https://nitter.example",
+        [tweet],
+    )
+
+    assert outcome.success is True
+    assert outcome.delivery_status == "success"
+    assert outcome.error == ""
+    assert outcome.delivery_error == ""
+    assert sender._send_context_message.await_count == 3
+
+
+def test_qq_official_markdown_keeps_sentence_punctuation_out_of_urls():
+    escaped = TweetMessageRenderer.qq_official_markdown_text(
+        "见 (https://example.com) 结束"
+    )
+
+    # The closing paren belongs to the sentence, not to the link.
+    assert "https://example.com%29" not in escaped
+    assert "https://example.com) 结束" in escaped
+
+    # A paren that balances one inside the URL stays part of the link.
+    balanced = TweetMessageRenderer.qq_official_markdown_text(
+        "https://en.wikipedia.org/wiki/Foo_(bar)"
+    )
+    assert balanced == "https://en.wikipedia.org/wiki/Foo_%28bar%29"
+
+    # Other sentence punctuation is split off the URL too; it escapes to the
+    # same characters, so assert on the split itself.
+    split = TweetMessageRenderer._split_url_trailing_punctuation
+    assert split("https://example.com/a,") == ("https://example.com/a", ",")
+    assert split("https://example.com/a。") == ("https://example.com/a", "。")
+    assert split("https://example.com/a") == ("https://example.com/a", "")
+
+
+def test_qq_official_markdown_escapes_syntax_but_leaves_html_literal():
+    escaped = TweetMessageRenderer.qq_official_markdown_text(
+        "<b>bold</b> ![img](http://evil.example/x.png)"
+    )
+
+    # HTML is not rendered by QQ's Markdown subset, so it stays literal.
+    assert "<b>bold</b>" in escaped
+    # Brackets and parens stay bare: a backslash in front of either builds one
+    # of QQ's LaTeX delimiters, which swallows the text between the markers.
+    assert "\\[" not in escaped
+    assert "\\(" not in escaped
+    # The link is defused by severing the "](" seam with a zero-width space,
+    # which renders as nothing but stops the syntax from being recognised.
+    assert "](http" not in escaped
+    assert "![img]" + "\u200b" + "(http://evil.example/x.png)" in escaped
+
+    strike = TweetMessageRenderer.qq_official_markdown_text("~~strike~~")
+    assert strike == "\\~\\~strike\\~\\~"
+
+
+def test_qq_official_markdown_link_label_cannot_break_out():
+    """A label holding "](" must not close the link and open an attacker's."""
+
+    link = TweetMessageRenderer.qq_official_markdown_link(
+        "a](https://evil.example) b", "https://ok.example"
+    )
+
+    # Exactly one link is formed, and it points where we put it.
+    assert link.count("](") == 1
+    assert link.endswith("](https://ok.example)")
+    assert "](https://evil.example)" not in link
+
+
+def test_qq_official_markdown_escapes_indented_block_markers():
+    """QQ reads a four-space indent as list nesting, so indented markers escape."""
+
+    escaped = TweetMessageRenderer.qq_official_markdown_text(
+        "text\n    - item\n    > quote\n    # head\n    1. first"
+    )
+
+    # The marker is escaped but its indent survives, so layout is preserved.
+    assert "\n    \\- item" in escaped
+    assert "\n    \\> quote" in escaped
+    assert "\n    \\# head" in escaped
+    assert "\n    1\\. first" in escaped
+
+
+def test_qq_official_markdown_leaves_non_marker_punctuation_alone():
+    """The lookahead keeps ordinary text from being treated as a list marker."""
+
+    assert TweetMessageRenderer.qq_official_markdown_text("-5°C") == "-5°C"
+    assert TweetMessageRenderer.qq_official_markdown_text("  -5°C") == "  -5°C"
+    assert TweetMessageRenderer.qq_official_markdown_text("1.5x") == "1.5x"
+    assert TweetMessageRenderer.qq_official_markdown_text("a - b") == "a - b"
+
+
+def test_qq_official_markdown_preserves_inline_text_after_urls():
+    escape = TweetMessageRenderer.qq_official_markdown_text
+
+    assert escape("a https://x.com - item") == "a https://x.com - item"
+    assert escape("a https://x.com # title") == "a https://x.com # title"
+    assert escape("a https://x.com 1. item") == "a https://x.com 1. item"
+    assert escape("https://x.com\n- item") == "https://x.com\n\\- item"
+
+
+@pytest.mark.asyncio
+async def test_qq_official_force_media_splits_despite_disabled_media_flags():
+    """force_media copies the sender, so both media checks see the same flags."""
+
+    from delivery.sender import TweetSender
+
+    sender = TweetSender(
+        {"send_image_attachments": False, "send_video_attachments": False}
+    )
+    sender._send_event_chain = AsyncMock(return_value=SendAttempt(success=True))
+    profile = SimpleNamespace(
+        should_split_qq_direct_images=True,
+        should_split_qq_direct_videos=True,
+    )
+    observed: list = []
+
+    def adapter_for(bound_sender, _profile):
+        observed.append(bound_sender)
+        return QQOfficialDeliveryAdapter(bound_sender, profile)
+
+    sender.delivery_registry = SimpleNamespace(adapter_for=adapter_for)
+    sender.platform_resolver = SimpleNamespace(from_event=lambda event: profile)
+    tweet = _qq_tweet(
+        media=[
+            TweetMedia("image", "https://pbs.example/1.jpg", Path("1.jpg")),
+            TweetMedia("image", "https://pbs.example/2.jpg", Path("2.jpg")),
+        ]
+    )
+
+    accepted = await sender.send(
+        object(),
+        "nasa",
+        "https://nitter.example",
+        [tweet],
+        force_media=True,
+    )
+
+    assert accepted is True
+    # The adapter must be bound to the forced copy, not the shared sender.
+    forced_sender = observed[0]
+    assert forced_sender is not sender
+    assert forced_sender.send_image_attachments is True
+    assert QQOfficialDeliveryAdapter._has_attached_media(forced_sender, [tweet]) is True
+    # The Markdown body is sent first, then each image is split off.
+    assert sender._send_event_chain.await_count == 3
+    first_components = _chain_components(
+        sender._send_event_chain.await_args_list[0].args[1]
+    )
+    assert all(
+        type(component).__name__.endswith("Plain") and hasattr(component, "text")
+        for component in first_components
+    )
+    assert sender._send_event_chain.await_args_list[0].args[1].use_markdown_ is True
+    assert (
+        "image"
+        in type(
+            _chain_components(sender._send_event_chain.await_args_list[1].args[1])[0]
+        ).__name__.lower()
+    )
+    # The shared sender keeps its original flags.
+    assert sender.send_image_attachments is False
+
+
+@pytest.mark.asyncio
+async def test_qq_official_media_only_needs_all_images_when_no_video():
+    sender = _sender(images=True, videos=False)
+    sender._send_context_message = AsyncMock(
+        side_effect=[
+            SendAttempt(success=True),
+            SendAttempt(success=True),
+            SendAttempt(success=False, retryable=False, error="second image failed"),
+        ]
+    )
+    adapter = _qq_adapter(sender)
+    tweet = _qq_tweet(
+        media=[
+            TweetMedia("image", "https://pbs.example/1.jpg", Path("1.jpg")),
+            TweetMedia("image", "https://pbs.example/2.jpg", Path("2.jpg")),
+        ]
+    )
+
+    outcome = await adapter.send_to_umo(
+        object(),
+        "official:GroupMessage:group-openid",
+        "nasa",
+        "https://nitter.example",
+        [tweet],
+        media_only=True,
+    )
+
+    assert outcome.success is False
+    assert outcome.delivery_status == "partial_failed"
+    assert outcome.delivery_error == "second image failed"
+    assert outcome.delivered_status_ids == ()
+
+
+# 图片拒收与失败提示
+
+NTEVENT_TIMEOUT = (
+    "Timeout: NTEvent serviceAndMethod:NodeIKernelMsgService/sendMsg "
+    "ListenerName:NodeIKernelMsgListener/onMsgInfoListUpdate EventRet:\n"
+    '{\n    "result": 0,\n    "errMsg": ""\n}\n'
+)
+
+
+class _FakeActionFailed(Exception):
+    def __init__(self, retcode=1200, message=""):
+        self.retcode = retcode
+        self.message = message
+        super().__init__(message)
+
+
+def test_ntevent_timeout_is_content_rejected():
+    assert TweetSender._is_content_rejected_error(
+        _FakeActionFailed(1200, NTEVENT_TIMEOUT)
+    )
+
+
+def test_res_id_failure_is_content_rejected():
+    assert TweetSender._is_content_rejected_error(
+        _FakeActionFailed(1200, "发送转发消息（res_id：abc 失败")
+    )
+
+
+def test_enoent_is_not_content_rejected():
+    # 本地文件读不到是传输问题，必须放行无损编码梯度重试。
+    assert not TweetSender._is_content_rejected_error(
+        _FakeActionFailed(
+            1200,
+            "Error: ENOENT: no such file or directory, copyfile '/a.jpg' -> '/b.jpg'",
+        )
+    )
+
+
+def test_ordinary_failure_is_not_content_rejected():
+    assert not TweetSender._is_content_rejected_error(Exception("connection reset"))
+    assert not TweetSender._is_content_rejected_error(None)
+
+
+def test_rejected_attempt_stops_same_byte_retry_but_keeps_degradation(make_sender):
+    sender = make_sender()
+    attempt = sender._send_exception_attempt(
+        _FakeActionFailed(1200, NTEVENT_TIMEOUT), "img", "group:1"
+    )
+    assert attempt.success is False
+    assert attempt.rejected is True
+    # rejected 只表达「同样的字节别再发一遍」：传输梯度和组件级重试据此停手。
+    # retryable 必须保持 True，否则 sender_forward/sender_merged 里
+    # `if not attempt.retryable: return` 会把去视频、拆分、降级直发和纯文本
+    # 兜底整条链一起跳过——那些换的是内容而不是字节，拒收不代表它们发不出去。
+    assert attempt.retryable is True
+
+
+def test_plain_failure_stays_retryable(make_sender):
+    sender = make_sender()
+    attempt = sender._send_exception_attempt(Exception("boom"), "img", "group:1")
+    assert attempt.rejected is False
+    assert attempt.retryable is True
+
+
+def _tweet_with_image() -> TweetItem:
+    tweet = TweetItem(
+        text="hi",
+        link="https://x.com/nasa/status/5",
+        published="",
+    )
+    media = TweetMedia(kind="image", url="https://pbs.twimg.com/media/a.jpg")
+    media.path = "a.jpg"
+    tweet.media = [media]
+    return tweet
+
+
+def test_notice_mentions_risk_control_and_keeps_link():
+    renderer = TweetMessageRenderer()
+    comps = renderer.build_image_send_failed_notice_components(
+        [_tweet_with_image()], rejected=True, omit_status_url=False
+    )
+    text = getattr(comps[0], "text", "")
+    assert "风控" in text
+    assert "https://x.com/nasa/status/5" in text
+
+
+def test_notice_respects_omit_status_url():
+    # 独立的失败提示也不能绕过去除原帖入口的设置。
+    renderer = TweetMessageRenderer()
+    comps = renderer.build_image_send_failed_notice_components(
+        [_tweet_with_image()], rejected=True, omit_status_url=True
+    )
+    text = getattr(comps[0], "text", "")
+    assert "风控" in text
+    assert "http" not in text
+
+
+def test_notice_without_reject_signature_avoids_risk_control_wording():
+    renderer = TweetMessageRenderer()
+    comps = renderer.build_image_send_failed_notice_components(
+        [_tweet_with_image()], rejected=False
+    )
+    text = getattr(comps[0], "text", "")
+    assert "图片发送失败" in text
+    assert "风控" not in text
+
+
+def test_notice_empty_without_downloaded_image():
+    renderer = TweetMessageRenderer()
+    tweet = TweetItem(text="hi", link="https://x.com/nasa/status/5", published="")
+    assert renderer.build_image_send_failed_notice_components([tweet]) == []
+
+
+def _rejection_adapter(attempts):
+    sender = SimpleNamespace(
+        renderer=SimpleNamespace(
+            build_direct_components=MagicMock(return_value=[]),
+            build_direct_image_items=MagicMock(
+                return_value=[(SimpleNamespace(path=None, url=""), "image")]
+            ),
+            build_direct_video_items=MagicMock(return_value=[]),
+            build_video_omitted_notice_components=MagicMock(return_value=[]),
+            build_image_send_failed_notice_components=MagicMock(
+                return_value=["NOTICE"]
+            ),
+        ),
+        _send_context_message=AsyncMock(side_effect=attempts),
+    )
+    adapter = DefaultDeliveryAdapter(sender, SimpleNamespace())
+    adapter._message_chain = MagicMock(side_effect=lambda components, **kw: components)
+    return adapter, sender
+
+
+@pytest.mark.asyncio
+async def test_scheduled_image_rejection_sends_notice_with_flag():
+    adapter, sender = _rejection_adapter(
+        [
+            SendAttempt(success=True),
+            SendAttempt(success=False, retryable=False, rejected=True, error="blocked"),
+            SendAttempt(success=True),
+        ]
+    )
+
+    await adapter._send_split_direct_videos_to_umo(
+        object(),
+        "aiocqhttp:GroupMessage:1",
+        "user",
+        "instance",
+        [_tweet_with_image()],
+        media_only=False,
+    )
+
+    builder = sender.renderer.build_image_send_failed_notice_components
+    builder.assert_called_once()
+    assert builder.call_args.kwargs.get("rejected") is True
+    # 正文 + 图片 + 提示
+    assert sender._send_context_message.await_count == 3
+
+
+@pytest.mark.asyncio
+async def test_media_only_skips_notice_because_batch_is_retried():
+    adapter, sender = _rejection_adapter(
+        [
+            SendAttempt(success=True),
+            SendAttempt(success=False, retryable=False, rejected=True, error="blocked"),
+        ]
+    )
+
+    await adapter._send_split_direct_videos_to_umo(
+        object(),
+        "aiocqhttp:GroupMessage:1",
+        "user",
+        "instance",
+        [_tweet_with_image()],
+        media_only=True,
+    )
+
+    sender.renderer.build_image_send_failed_notice_components.assert_not_called()
+    assert sender._send_context_message.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_successful_image_sends_no_notice():
+    adapter, sender = _rejection_adapter(
+        [SendAttempt(success=True), SendAttempt(success=True)]
+    )
+
+    await adapter._send_split_direct_videos_to_umo(
+        object(),
+        "aiocqhttp:GroupMessage:1",
+        "user",
+        "instance",
+        [_tweet_with_image()],
+        media_only=False,
+    )
+
+    sender.renderer.build_image_send_failed_notice_components.assert_not_called()

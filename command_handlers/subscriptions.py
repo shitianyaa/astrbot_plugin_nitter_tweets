@@ -8,32 +8,28 @@ from astrbot.core.star.filter.command import GreedyStr
 
 try:
     from ..config.subscriptions import (
-        ensure_default_import_group,
+        SubscriptionChange,
+        default_import_group,
         normalize_import_username,
-        set_import_group_queries,
-        set_import_group_users,
-        sync_import_config_groups,
     )
-    from ..media_support.html_backend import normalize_watch_query
     from ..scheduler import ScheduleGroup
-    from ..shared.group_ids import (
-        DEFAULT_GROUP_ID,
-        DEFAULT_GROUP_NAME,
-    )
+    from ..scheduler.subscriptions import change_subscriptions_locked
+    from ..shared.group_ids import DEFAULT_GROUP_ID, DEFAULT_GROUP_NAME
+    from ..shared.observability import safe_log
+    from ..shared.scheduler_access import check_lock
+    from ..shared.watch_query import normalize_watch_query
 except ImportError:
     from config.subscriptions import (
-        ensure_default_import_group,
+        SubscriptionChange,
+        default_import_group,
         normalize_import_username,
-        set_import_group_queries,
-        set_import_group_users,
-        sync_import_config_groups,
     )
-    from media_support.html_backend import normalize_watch_query
     from scheduler import ScheduleGroup
-    from shared.group_ids import (
-        DEFAULT_GROUP_ID,
-        DEFAULT_GROUP_NAME,
-    )
+    from scheduler.subscriptions import change_subscriptions_locked
+    from shared.group_ids import DEFAULT_GROUP_ID, DEFAULT_GROUP_NAME
+    from shared.observability import safe_log
+    from shared.scheduler_access import check_lock
+    from shared.watch_query import normalize_watch_query
 
 
 class SubscriptionCommandMixin:
@@ -120,147 +116,19 @@ class SubscriptionCommandMixin:
         self, event: AstrMessageEvent, args=GreedyStr
     ):
         """批量删除定时订阅账号，可指定分组。"""
-        event.stop_event()
-
-        raw_entries, group, group_error = self._parse_subscription_import_args(args)
-        if not raw_entries:
-            await event.send(
-                event.plain_result(
-                    "用法：/订阅删除 nasa,@BBCWorld\n"
-                    "指定分组：/订阅删除 nasa,@BBCWorld 科技"
-                )
-            )
-            return
-        if group_error:
-            await event.send(
-                event.plain_result(
-                    "未找到分组："
-                    f"{group_error}\n"
-                    "可用分组: "
-                    + self._format_limited_values(self._available_group_labels())
-                )
-            )
-            return
-        if group is not None and not group.is_blogger_group:
-            message = (
-                "该分组是标签分组，请使用 /标签删除；"
-                if group.is_tag_group
-                else "该分组是 List 分组，请通过 WebUI 修改 watch_lists；"
-            )
-            await event.send(event.plain_result(message + "/订阅删除 仅用于博主分组。"))
-            return
-        if len(raw_entries) > 50:
-            await event.send(
-                event.plain_result(
-                    f"单次最多删除 50 个账号，本次输入 {len(raw_entries)} 个；"
-                    "请分批删除。"
-                )
-            )
-            return
-
-        existing_users = (
-            group.users if group else self.scheduler.watch_users_info().users
+        await self._run_subscription_command(
+            event,
+            args,
+            tag=False,
+            delete=True,
+            usage="用法：/订阅删除 nasa,@BBCWorld\n指定分组：/订阅删除 nasa,@BBCWorld 科技",
         )
-        existing_by_key = {user.lower(): user for user in existing_users}
-        delete_keys: set[str] = set()
-        requested_users: list[str] = []
-        duplicate_requests: list[str] = []
-        invalid_entries: list[str] = []
-
-        for raw in raw_entries:
-            username = self._normalize_import_username(raw)
-            if not username:
-                invalid_entries.append(raw)
-                continue
-            username_key = username.lower()
-            if username_key in delete_keys:
-                duplicate_requests.append(raw)
-                continue
-            delete_keys.add(username_key)
-            requested_users.append(username)
-
-        removed = [
-            existing_by_key[user.lower()]
-            for user in requested_users
-            if user.lower() in existing_by_key
-        ]
-        missing = [
-            user for user in requested_users if user.lower() not in existing_by_key
-        ]
-        remaining_users = [
-            user for user in existing_users if user.lower() not in delete_keys
-        ]
-
-        if removed:
-            try:
-                self._set_import_group_users(group, remaining_users)
-            except RuntimeError as exc:
-                await event.send(event.plain_result(str(exc)))
-                return
-
-        save_error = ""
-        sync_error = ""
-        if removed:
-            save_config = getattr(self.config, "save_config", None)
-            if callable(save_config):
-                try:
-                    save_config()
-                except Exception as exc:
-                    save_error = str(exc)
-                    logger.warning(f"[NitterTweets] 保存订阅删除结果失败: {save_error}")
-            else:
-                save_error = "当前配置对象不支持 save_config()"
-            sync_error = await self._sync_import_config_groups()
-
-        group_label = self._import_group_label(group)
-        config_target = self._import_config_target(group)
-        lines = [
-            "Nitter 订阅删除",
-            f"删除分组: {group_label}",
-            f"输入项: {len(raw_entries)} 个",
-            f"删除: {len(removed)} 个",
-            f"原本未关注: {len(missing)} 个",
-            f"重复输入: {len(duplicate_requests)} 个",
-            f"无效: {len(invalid_entries)} 个",
-            f"操作后分组关注: {len(remaining_users)} 个",
-        ]
-        if removed:
-            lines.append(
-                "已删除账号: "
-                + self._format_limited_values([f"@{user}" for user in removed])
-            )
-            if save_error:
-                lines.append(f"保存结果: 已更新运行时配置，但保存失败：{save_error}")
-            else:
-                lines.append(f"保存结果: 已写入 {config_target}。")
-            if sync_error:
-                lines.append(f"同步结果: 配置已更新，但数据库同步失败：{sync_error}")
-        else:
-            lines.append("保存结果: 未改动配置，没有匹配到可删除账号。")
-        if missing:
-            lines.append(
-                "原本未关注账号: "
-                + self._format_limited_values([f"@{user}" for user in missing])
-            )
-        if duplicate_requests:
-            lines.append("重复输入: " + self._format_limited_values(duplicate_requests))
-        if invalid_entries:
-            lines.append("无效项: " + self._format_limited_values(invalid_entries))
-
-        logger.info(
-            "[NitterTweets] 订阅删除完成: "
-            f"group={group_label}, input={len(raw_entries)}, "
-            f"removed={len(removed)}, missing={len(missing)}, "
-            f"duplicate_input={len(duplicate_requests)}, "
-            f"invalid={len(invalid_entries)}, remaining={len(remaining_users)}, "
-            f"save_error={bool(save_error)}, sync_error={bool(sync_error)}"
-        )
-        await event.send(event.plain_result("\n".join(lines)))
 
     async def _cmd_tweets_dedup_impl(self, event: AstrMessageEvent):
         """规范化并去重定时订阅账号列表。"""
         event.stop_event()
-        info = self.scheduler.deduplicate_watch_users()
+        async with check_lock(self.scheduler):
+            info = self.scheduler.deduplicate_watch_users()
 
         lines = [
             "Nitter 订阅账号去重",
@@ -272,10 +140,8 @@ class SubscriptionCommandMixin:
         if info.changed:
             if info.saved:
                 lines.append("结果: 已规范化并保存到默认分组。")
-            elif info.save_error:
-                lines.append(f"结果: 已更新运行时配置，但保存失败：{info.save_error}")
             else:
-                lines.append("结果: 已更新运行时配置。")
+                lines.append(f"结果: 保存失败，已回滚：{info.save_error}")
         else:
             lines.append("结果: 默认分组订阅账号已经是去重后的规范列表。")
 
@@ -284,399 +150,190 @@ class SubscriptionCommandMixin:
                 "账号列表: "
                 + self._format_limited_values([f"@{user}" for user in info.users])
             )
+        prefix = "已移除" if info.saved else ""
         if info.duplicates:
-            lines.append("已移除重复: " + self._format_limited_values(info.duplicates))
+            lines.append(
+                f"{prefix}重复: " + self._format_limited_values(info.duplicates)
+            )
         if info.invalid_entries:
             lines.append(
-                "已移除无效: " + self._format_limited_values(info.invalid_entries)
+                f"{prefix}无效: " + self._format_limited_values(info.invalid_entries)
             )
 
         await event.send(event.plain_result("\n".join(lines)))
 
     async def _cmd_tweets_import_impl(self, event: AstrMessageEvent, args=GreedyStr):
         """批量导入定时订阅账号，可指定分组。"""
-        event.stop_event()
-
-        raw_entries, group, group_error = self._parse_subscription_import_args(args)
-        if not raw_entries:
-            await event.send(
-                event.plain_result(
-                    "用法：/订阅导入 nasa,@BBCWorld,SpaceX\n"
-                    "指定分组：/订阅导入 nasa,@BBCWorld 科技"
-                )
-            )
-            return
-        if group_error:
-            await event.send(
-                event.plain_result(
-                    "未找到分组："
-                    f"{group_error}\n"
-                    "可用分组: "
-                    + self._format_limited_values(self._available_group_labels())
-                )
-            )
-            return
-        if group is not None and not group.is_blogger_group:
-            message = (
-                "该分组是标签分组，请使用 /标签导入；"
-                if group.is_tag_group
-                else "该分组是 List 分组，请通过 WebUI 修改 watch_lists；"
-            )
-            await event.send(event.plain_result(message + "/订阅导入 仅用于博主分组。"))
-            return
-
-        existing_users = (
-            group.users if group else self.scheduler.watch_users_info().users
+        await self._run_subscription_command(
+            event,
+            args,
+            tag=False,
+            delete=False,
+            usage="用法：/订阅导入 nasa,@BBCWorld,SpaceX\n指定分组：/订阅导入 nasa,@BBCWorld 科技",
         )
-        seen = {user.lower() for user in existing_users}
-        added: list[str] = []
-        duplicates: list[str] = []
-        invalid_entries: list[str] = []
-
-        for raw in raw_entries:
-            username = self._normalize_import_username(raw)
-            if not username:
-                invalid_entries.append(raw)
-                continue
-            username_key = username.lower()
-            if username_key in seen:
-                duplicates.append(raw)
-                continue
-            seen.add(username_key)
-            added.append(username)
-
-        if added:
-            try:
-                self._set_import_group_users(group, [*existing_users, *added])
-            except RuntimeError as exc:
-                await event.send(event.plain_result(str(exc)))
-                return
-
-        save_error = ""
-        sync_error = ""
-        if added:
-            save_config = getattr(self.config, "save_config", None)
-            if callable(save_config):
-                try:
-                    save_config()
-                except Exception as exc:
-                    save_error = str(exc)
-                    logger.warning(f"[NitterTweets] 保存订阅导入结果失败: {save_error}")
-            else:
-                save_error = "当前配置对象不支持 save_config()"
-            sync_error = await self._sync_import_config_groups()
-
-        group_label = self._import_group_label(group)
-        config_target = self._import_config_target(group)
-        lines = [
-            "Nitter 订阅导入",
-            f"导入分组: {group_label}",
-            f"输入项: {len(raw_entries)} 个",
-            f"新增: {len(added)} 个",
-            f"已存在或重复输入: {len(duplicates)} 个",
-            f"无效: {len(invalid_entries)} 个",
-            f"操作后分组关注: {len(existing_users) + len(added)} 个",
-        ]
-        if added:
-            lines.append(
-                "新增账号: "
-                + self._format_limited_values([f"@{user}" for user in added])
-            )
-            if save_error:
-                lines.append(f"保存结果: 已更新运行时配置，但保存失败：{save_error}")
-            else:
-                lines.append(f"保存结果: 已写入 {config_target}。")
-            if sync_error:
-                lines.append(f"同步结果: 配置已更新，但数据库同步失败：{sync_error}")
-        else:
-            lines.append("保存结果: 未改动配置，没有可新增账号。")
-        if duplicates:
-            lines.append("已存在或重复输入: " + self._format_limited_values(duplicates))
-        if invalid_entries:
-            lines.append("无效项: " + self._format_limited_values(invalid_entries))
-
-        logger.info(
-            "[NitterTweets] 订阅导入完成: "
-            f"group={group_label}, input={len(raw_entries)}, "
-            f"added={len(added)}, duplicate_or_existing={len(duplicates)}, "
-            f"invalid={len(invalid_entries)}, "
-            f"total={len(existing_users) + len(added)}, "
-            f"save_error={bool(save_error)}, sync_error={bool(sync_error)}"
-        )
-        await event.send(event.plain_result("\n".join(lines)))
 
     async def _cmd_tag_import_impl(self, event: AstrMessageEvent, args=GreedyStr):
         """批量导入标签分组搜索订阅。"""
-        event.stop_event()
-
-        raw_entries, group, group_error = self._parse_subscription_import_args(args)
-        if not raw_entries:
-            await event.send(
-                event.plain_result(
-                    "用法：/标签导入 #圣娅,python programming 分组名\n"
-                    "必须指定标签分组；前导 # 为标签，否则为短语。"
-                )
-            )
-            return
-        if group_error:
-            await event.send(
-                event.plain_result(
-                    "未找到分组："
-                    f"{group_error}\n"
-                    "可用标签分组: "
-                    + self._format_limited_values(self._available_tag_group_labels())
-                )
-            )
-            return
-        if group is None or not group.is_tag_group:
-            await event.send(
-                event.plain_result(
-                    "请指定标签分组（group_type=tag）。\n"
-                    "可用标签分组: "
-                    + self._format_limited_values(self._available_tag_group_labels())
-                )
-            )
-            return
-        if len(raw_entries) > 50:
-            await event.send(
-                event.plain_result(
-                    f"单次最多导入 50 个查询，本次输入 {len(raw_entries)} 个；请分批导入。"
-                )
-            )
-            return
-
-        existing = [{"query": item.query, "type": item.type} for item in group.queries]
-        seen_keys = {item.account_key for item in group.queries}
-        added: list[dict[str, str]] = []
-        duplicates: list[str] = []
-        invalid_entries: list[str] = []
-
-        for raw in raw_entries:
-            query, kind = normalize_watch_query(raw, None)
-            if not query:
-                invalid_entries.append(raw)
-                continue
-            try:
-                from ..media_support.html_backend import seen_account_key_for_query
-            except ImportError:
-                from media_support.html_backend import seen_account_key_for_query
-
-            key = seen_account_key_for_query(query)
-            if key in seen_keys:
-                duplicates.append(raw)
-                continue
-            seen_keys.add(key)
-            added.append({"query": query, "type": kind})
-
-        if added:
-            try:
-                set_import_group_queries(
-                    self.config,
-                    self.scheduler.config_reader,
-                    group,
-                    [*existing, *added],
-                )
-            except RuntimeError as exc:
-                await event.send(event.plain_result(str(exc)))
-                return
-
-        save_error = ""
-        sync_error = ""
-        if added:
-            save_config = getattr(self.config, "save_config", None)
-            if callable(save_config):
-                try:
-                    save_config()
-                except Exception as exc:
-                    save_error = str(exc)
-                    logger.warning(f"[NitterTweets] 保存标签导入结果失败: {save_error}")
-            else:
-                save_error = "当前配置对象不支持 save_config()"
-            sync_error = await self._sync_import_config_groups()
-
-        group_label = self._import_group_label(group)
-        lines = [
-            "Nitter 标签导入",
-            f"导入分组: {group_label}",
-            f"输入项: {len(raw_entries)} 个",
-            f"新增: {len(added)} 个",
-            f"已存在或重复输入: {len(duplicates)} 个",
-            f"无效: {len(invalid_entries)} 个",
-            f"操作后查询数: {len(existing) + len(added)} 个",
-        ]
-        if added:
-            lines.append(
-                "新增查询: "
-                + self._format_limited_values(
-                    [f"{item['query']} ({item['type']})" for item in added]
-                )
-            )
-            if save_error:
-                lines.append(f"保存结果: 已更新运行时配置，但保存失败：{save_error}")
-            else:
-                lines.append(
-                    f"保存结果: 已写入 tweet_groups[{group.group_id}].watch_queries。"
-                )
-            if sync_error:
-                lines.append(f"同步结果: 配置已更新，但数据库同步失败：{sync_error}")
-        else:
-            lines.append("保存结果: 未改动配置，没有可新增查询。")
-        if duplicates:
-            lines.append("已存在或重复输入: " + self._format_limited_values(duplicates))
-        if invalid_entries:
-            lines.append("无效项: " + self._format_limited_values(invalid_entries))
-
-        logger.info(
-            "[NitterTweets] 标签导入完成: "
-            f"group={group_label}, input={len(raw_entries)}, added={len(added)}, "
-            f"dup={len(duplicates)}, invalid={len(invalid_entries)}"
+        await self._run_subscription_command(
+            event,
+            args,
+            tag=True,
+            delete=False,
+            usage="用法：/标签导入 #圣娅,python programming 分组名\n必须指定标签分组；前导 # 为标签，否则为短语。",
         )
-        await event.send(event.plain_result("\n".join(lines)))
 
     async def _cmd_tag_delete_impl(self, event: AstrMessageEvent, args=GreedyStr):
         """批量删除标签分组搜索订阅。"""
-        event.stop_event()
-
-        raw_entries, group, group_error = self._parse_subscription_import_args(args)
-        if not raw_entries:
-            await event.send(
-                event.plain_result(
-                    "用法：/标签删除 #圣娅,python programming 分组名\n"
-                    "必须指定标签分组。"
-                )
-            )
-            return
-        if group_error:
-            await event.send(
-                event.plain_result(
-                    "未找到分组："
-                    f"{group_error}\n"
-                    "可用标签分组: "
-                    + self._format_limited_values(self._available_tag_group_labels())
-                )
-            )
-            return
-        if group is None or not group.is_tag_group:
-            await event.send(
-                event.plain_result(
-                    "请指定标签分组（group_type=tag）。\n"
-                    "可用标签分组: "
-                    + self._format_limited_values(self._available_tag_group_labels())
-                )
-            )
-            return
-        if len(raw_entries) > 50:
-            await event.send(
-                event.plain_result(
-                    f"单次最多删除 50 个查询，本次输入 {len(raw_entries)} 个；请分批删除。"
-                )
-            )
-            return
-
-        try:
-            from ..media_support.html_backend import seen_account_key_for_query
-        except ImportError:
-            from media_support.html_backend import seen_account_key_for_query
-
-        existing_items = list(group.queries)
-        existing_by_key = {item.account_key: item for item in existing_items}
-        delete_keys: set[str] = set()
-        requested: list[str] = []
-        duplicates: list[str] = []
-        invalid_entries: list[str] = []
-
-        for raw in raw_entries:
-            query, _kind = normalize_watch_query(raw, None)
-            if not query:
-                invalid_entries.append(raw)
-                continue
-            key = seen_account_key_for_query(query)
-            if key in delete_keys:
-                duplicates.append(raw)
-                continue
-            delete_keys.add(key)
-            requested.append(query)
-
-        removed = [
-            existing_by_key[key] for key in delete_keys if key in existing_by_key
-        ]
-        missing = [
-            query
-            for query in requested
-            if seen_account_key_for_query(query) not in existing_by_key
-        ]
-        remaining = [
-            {"query": item.query, "type": item.type}
-            for item in existing_items
-            if item.account_key not in delete_keys
-        ]
-
-        if removed:
-            try:
-                set_import_group_queries(
-                    self.config,
-                    self.scheduler.config_reader,
-                    group,
-                    remaining,
-                )
-            except RuntimeError as exc:
-                await event.send(event.plain_result(str(exc)))
-                return
-
-        save_error = ""
-        sync_error = ""
-        if removed:
-            save_config = getattr(self.config, "save_config", None)
-            if callable(save_config):
-                try:
-                    save_config()
-                except Exception as exc:
-                    save_error = str(exc)
-                    logger.warning(f"[NitterTweets] 保存标签删除结果失败: {save_error}")
-            else:
-                save_error = "当前配置对象不支持 save_config()"
-            sync_error = await self._sync_import_config_groups()
-
-        group_label = self._import_group_label(group)
-        lines = [
-            "Nitter 标签删除",
-            f"删除分组: {group_label}",
-            f"输入项: {len(raw_entries)} 个",
-            f"删除: {len(removed)} 个",
-            f"原本未订阅: {len(missing)} 个",
-            f"重复输入: {len(duplicates)} 个",
-            f"无效: {len(invalid_entries)} 个",
-            f"操作后查询数: {len(remaining)} 个",
-        ]
-        if removed:
-            lines.append(
-                "已删除查询: "
-                + self._format_limited_values(
-                    [f"{item.query} ({item.type})" for item in removed]
-                )
-            )
-            if save_error:
-                lines.append(f"保存结果: 已更新运行时配置，但保存失败：{save_error}")
-            else:
-                lines.append(
-                    f"保存结果: 已写入 tweet_groups[{group.group_id}].watch_queries。"
-                )
-            if sync_error:
-                lines.append(f"同步结果: 配置已更新，但数据库同步失败：{sync_error}")
-        else:
-            lines.append("保存结果: 未改动配置，没有匹配到可删除查询。")
-        if missing:
-            lines.append("原本未订阅: " + self._format_limited_values(missing))
-        if duplicates:
-            lines.append("重复输入: " + self._format_limited_values(duplicates))
-        if invalid_entries:
-            lines.append("无效项: " + self._format_limited_values(invalid_entries))
-
-        logger.info(
-            "[NitterTweets] 标签删除完成: "
-            f"group={group_label}, removed={len(removed)}, missing={len(missing)}"
+        await self._run_subscription_command(
+            event,
+            args,
+            tag=True,
+            delete=True,
+            usage="用法：/标签删除 #圣娅,python programming 分组名\n必须指定标签分组。",
         )
-        await event.send(event.plain_result("\n".join(lines)))
+
+    async def _run_subscription_command(
+        self, event: AstrMessageEvent, args: str, *, tag: bool, delete: bool, usage: str
+    ) -> None:
+        event.stop_event()
+        async with check_lock(self.scheduler):
+            entries, group, group_error = self._parse_subscription_import_args(args)
+            message = self._subscription_input_error(
+                entries, group, group_error, tag=tag, delete=delete, usage=usage
+            )
+            if not message and group is not None:
+                try:
+                    change = await change_subscriptions_locked(
+                        self.config, self.scheduler, group, entries, delete=delete
+                    )
+                except RuntimeError as exc:
+                    message = str(exc)
+                else:
+                    message = self._format_subscription_change(
+                        group, change, len(entries), delete=delete
+                    )
+        await event.send(event.plain_result(message))
+
+    def _subscription_input_error(
+        self,
+        entries: list[str],
+        group: ScheduleGroup | None,
+        group_error: str,
+        *,
+        tag: bool,
+        delete: bool,
+        usage: str,
+    ) -> str:
+        if not entries:
+            return usage
+        action = "删除" if delete else "导入"
+        if group_error:
+            labels = (
+                self._available_tag_group_labels()
+                if tag
+                else self._available_group_labels()
+            )
+            return (
+                f"未找到分组：{group_error}\n可用{'标签' if tag else ''}分组: "
+                + self._format_limited_values(labels)
+            )
+        if tag and (group is None or not group.is_tag_group):
+            return (
+                "请指定标签分组（group_type=tag）。\n可用标签分组: "
+                + self._format_limited_values(self._available_tag_group_labels())
+            )
+        if not tag and group is not None and not group.is_blogger_group:
+            hint = (
+                f"该分组是标签分组，请使用 /标签{action}；"
+                if group.is_tag_group
+                else "该分组是 List 分组，请通过 WebUI 修改 watch_lists；"
+            )
+            return hint + f"/订阅{action} 仅用于博主分组。"
+        if (tag or delete) and len(entries) > 50:
+            source = "查询" if tag else "账号"
+            return f"单次最多{action} 50 个{source}，本次输入 {len(entries)} 个；请分批{action}。"
+        return ""
+
+    def _format_subscription_change(
+        self,
+        group: ScheduleGroup,
+        change: SubscriptionChange,
+        count: int,
+        *,
+        delete: bool,
+    ) -> str:
+        tag = group.is_tag_group
+        action = "删除" if delete else "导入"
+        title = ("标签" if tag else "订阅") + action
+        source = "查询" if tag else "账号"
+        missing_label = "原本未订阅" if tag else "原本未关注"
+        duplicate_label = "重复输入" if delete else "已存在或重复输入"
+        total_label = "操作后查询数" if tag else "操作后分组关注"
+        lines = [
+            f"Nitter {title}",
+            f"{action}分组: {self._import_group_label(group)}",
+            f"输入项: {count} 个",
+            f"{'删除' if delete else '新增'}: {len(change.affected)} 个",
+        ]
+        if delete:
+            lines.append(f"{missing_label}: {len(change.missing)} 个")
+        lines.extend(
+            [
+                f"{duplicate_label}: {len(change.duplicates)} 个",
+                f"无效: {len(change.invalid)} 个",
+                f"{total_label}: {change.total_after} 个",
+            ]
+        )
+        if change.save_error:
+            lines.append(f"保存结果: 保存失败，已回滚：{change.save_error}")
+        elif change.saved:
+            if tag:
+                items = [
+                    f"{query} ({kind})"
+                    for query, kind in map(normalize_watch_query, change.affected)
+                ]
+                target = f"tweet_groups[{group.group_id}].watch_queries"
+            else:
+                items = [f"@{user}" for user in change.affected]
+                target = self._import_config_target(group)
+            lines.append(
+                f"{'已删除' if delete else '新增'}{source}: "
+                + self._format_limited_values(items)
+            )
+            lines.append(f"保存结果: 已写入 {target}。")
+            if change.sync_error:
+                lines.append(
+                    f"同步结果: 配置已更新，但数据库同步失败：{change.sync_error}"
+                )
+        else:
+            reason = "没有匹配到可删除" if delete else "没有可新增"
+            lines.append(f"保存结果: 未改动配置，{reason}{source}。")
+        if change.missing:
+            missing = change.missing if tag else [f"@{user}" for user in change.missing]
+            lines.append(
+                f"{missing_label}{'' if tag else '账号'}: "
+                + self._format_limited_values(missing)
+            )
+        if change.duplicates:
+            lines.append(
+                f"{duplicate_label}: " + self._format_limited_values(change.duplicates)
+            )
+        if change.invalid:
+            lines.append("无效项: " + self._format_limited_values(change.invalid))
+
+        safe_log(
+            "info",
+            "subscription_change",
+            action=title,
+            group_id=group.group_id,
+            status=(
+                f"input={count}, affected={len(change.affected)}, "
+                f"missing={len(change.missing)}, duplicates={len(change.duplicates)}, "
+                f"invalid={len(change.invalid)}, total={change.total_after}, "
+                f"saved={change.saved}, sync_error={bool(change.sync_error)}"
+            ),
+        )
+        return "\n".join(lines)
 
     def _available_tag_group_labels(self) -> list[str]:
         groups = self.scheduler.config_reader.schedule_groups(log_invalid_targets=False)
@@ -706,7 +363,7 @@ class SubscriptionCommandMixin:
 
         entries = [item.strip() for item in entries_text.split(",") if item.strip()]
         if entries and group is None and not group_error:
-            group = self._ensure_default_import_group()
+            group = default_import_group(self.scheduler.config_reader)
         return entries, group, group_error
 
     def _resolve_import_group(self, group_name: str) -> ScheduleGroup | None:
@@ -848,25 +505,6 @@ class SubscriptionCommandMixin:
         if group is None:
             return f"tweet_groups[{DEFAULT_GROUP_ID}].watch_users"
         return f"tweet_groups[{group.group_id}].watch_users"
-
-    def _set_import_group_users(
-        self, group: ScheduleGroup | None, users: list[str]
-    ) -> None:
-        set_import_group_users(
-            self.config,
-            self.scheduler.config_reader,
-            group,
-            users,
-        )
-
-    def _ensure_default_import_group(self) -> ScheduleGroup:
-        return ensure_default_import_group(
-            self.config,
-            self.scheduler.config_reader,
-        )
-
-    async def _sync_import_config_groups(self) -> str:
-        return await sync_import_config_groups(self.scheduler)
 
     @staticmethod
     def _normalize_import_username(value: str) -> str:

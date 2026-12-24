@@ -1,4 +1,4 @@
-"""『web/config/schema』序列化测试:分组过滤、值兜底、排除规则。"""
+"""WebUI 配置序列化与 Dashboard 路由契约。"""
 
 from __future__ import annotations
 
@@ -8,11 +8,14 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from quart import Quart
 
 from media_support.html_backend.query import MAX_QUERY_LENGTH
 from plugin_api.api import NitterWebAPI
 from plugin_api.api_config import WebAPIConfigMixin
 from shared.utils import TweetItem
+
+# WebUI 配置序列化
 
 
 class _FakeConfig(dict):
@@ -99,6 +102,149 @@ def test_schema_skips_invisible_items():
     result = asyncio.run(_Host(config).build_config_schema())
     push = next(g for g in result["groups"] if g["key"] == "push")
     assert "target_blocked_users" not in {i["key"] for i in push["items"]}
+
+
+@pytest.mark.asyncio
+async def test_hidden_blacklist_cannot_be_overwritten_by_generic_config(make_config):
+    entries = [{"target_umo": "group:123", "blocked_users": ["@NASA", "bad name"]}]
+    config = make_config(push={"target_blocked_users": entries})
+    result = await _Host(config).update_config_items(
+        {"changes": {"default_limit": 7, "target_blocked_users": ["override"]}}
+    )
+    assert not result["success"]
+    assert config["push"]["target_blocked_users"] is entries
+    assert entries == [
+        {"target_umo": "group:123", "blocked_users": ["@NASA", "bad name"]}
+    ]
+    assert "basic" not in config
+    assert config.save_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_writable_policy_matches_schema_even_if_dedicated_fields_become_visible(
+    make_config,
+):
+    schema = {
+        "private": {
+            "type": "object",
+            "invisible": True,
+            "items": {"secret": {"type": "text"}},
+        },
+        "push": {
+            "type": "object",
+            "items": {
+                "internal": {"type": "list", "invisible": True},
+                "tweet_groups": {"type": "list"},
+                "target_blocked_users": {"type": "list"},
+                "future": {"type": "file"},
+                "manual_send_interval": {"type": "float"},
+            },
+        },
+    }
+    config = make_config()
+    host = _Host(config)
+    with patch("plugin_api.api_config._load_schema", return_value=schema):
+        panel = await host.build_config_schema()
+        assert panel["total"] == 1
+        assert [g["key"] for g in panel["groups"]] == ["push"]
+        assert {i["key"]: i["editable"] for i in panel["groups"][0]["items"]} == {
+            "tweet_groups": False,
+            "target_blocked_users": False,
+            "future": False,
+            "manual_send_interval": True,
+        }
+        for key in (
+            "secret",
+            "internal",
+            "tweet_groups",
+            "target_blocked_users",
+            "future",
+        ):
+            assert not (await host.update_config_item({"key": key, "value": "x"}))[
+                "success"
+            ]
+        assert config.save_calls == 0
+        assert (
+            await host.update_config_item({"key": "manual_send_interval", "value": 0})
+        )["success"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("instances", ["ok", {"url": "invalid"}]),
+        ("instances", [["nested"]]),
+        ("link_preview_groups", [True]),
+        ("link_preview_groups", [1]),
+        ("translation_provider_id", {}),
+        ("translate_prompt", ["text"]),
+        ("default_limit", True),
+        ("default_limit", 1.2),
+        ("default_limit", 0),
+        ("search_max_limit", -1),
+        ("cooldown_seconds", False),
+        ("cooldown_seconds", -0.1),
+        ("request_timeout", 0),
+        ("media_timeout", -1),
+        ("media_max_size_mb", 0),
+        ("html_max_pages", 0),
+        ("send_target_interval", -0.1),
+        ("send_user_interval", 61),
+        ("manual_send_interval", "nan"),
+        ("translate_batch_size", 0),
+        ("merge_tweet_threshold", 21),
+        ("max_media_per_tweet", 13),
+        ("max_video_duration_minutes", 8.1),
+    ],
+)
+async def test_invalid_field_rejects_whole_batch(make_config, key, value):
+    config = make_config()
+    result = await _Host(config).update_config_items(
+        {"changes": {"send_image_attachments": False, key: value}}
+    )
+    assert not result["success"] and key in result["error"]
+    assert config == {}
+    assert config.save_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_config_round_trips_numeric_boundaries_and_multiline_list(make_config):
+    config = make_config()
+    changes = {
+        "default_limit": 15,
+        "search_max_limit": 1,
+        "cooldown_seconds": 0,
+        "request_timeout": 3,
+        "html_max_pages": 10,
+        "merge_tweet_threshold": 0,
+        "send_target_interval": 0,
+        "send_user_interval": 60,
+        "manual_send_interval": 0,
+        "max_video_duration_minutes": 1,
+        "max_media_per_tweet": 0,
+        "media_timeout": 120,
+        "media_max_size_mb": 200,
+        "translate_batch_size": 100,
+    }
+    result = await _Host(config).update_config_items(
+        {"changes": {**changes, "link_preview_groups": " 12 \n\n 34 "}}
+    )
+    assert result["values"] == {**changes, "link_preview_groups": ["12", "34"]}
+    assert config.saved == 1
+
+
+def test_missing_save_config_never_reports_success_or_leaves_new_groups():
+    basic = {"default_limit": 5}
+    config = {"basic": basic}
+    result = asyncio.run(
+        _Host(config).save_config_and_reload(
+            {"changes": {"default_limit": 10, "send_image_attachments": False}}
+        )
+    )
+    assert not result["success"] and "save_config" in result["error"]
+    assert config == {"basic": {"default_limit": 5}}
+    assert config["basic"] is basic
 
 
 def test_update_coerces_and_writes_grouped_location():
@@ -606,3 +752,104 @@ def test_batch_and_preview_settings_round_trip_and_reject_invalid_values():
             )
         )["success"]
         assert config["ai_translation"]["translate_batch_enabled"] is True
+
+
+# Dashboard 路由
+
+
+@pytest.fixture
+def dashboard():
+    app = Quart(__name__)
+    api = NitterWebAPI(SimpleNamespace(scheduler=SimpleNamespace()))
+
+    def register(path, handler, methods, description):
+        app.add_url_rule(path, view_func=handler, methods=methods)
+
+    api.register(SimpleNamespace(register_web_api=register))
+    return api, app.test_client()
+
+
+PREFIX = "/astrbot_plugin_nitter_tweets/web/"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path,action",
+    [
+        ("groups/create", "create_group"),
+        ("groups/update", "update_group"),
+        ("groups/delete", "delete_group"),
+        ("targets/probe", "probe_targets"),
+        ("target-blacklists/update", "update_target_blacklist"),
+        ("history/orphans/delete", "delete_history_orphan"),
+        ("history/replay", "replay_history"),
+        ("subscriptions/import", "import_subscriptions"),
+        ("subscriptions/delete", "delete_subscriptions"),
+        ("mirror/probe", "probe_mirror"),
+        ("config/update", "update_config_item"),
+        ("config/save", "save_config_and_reload"),
+    ],
+)
+async def test_json_post_forwards_body_and_preserves_result(dashboard, path, action):
+    api, client = dashboard
+    data = {"group_id": "g", "entries": ["nasa"]}
+    payload = {"success": True, "error": "", "summary": {"saved": False}}
+    handler = AsyncMock(return_value=payload)
+    setattr(api, action, handler)
+    response = await client.post(PREFIX + path, json=data)
+    handler.assert_awaited_once_with(data)
+    assert response.status_code == 200
+    assert await response.get_json() == payload
+
+
+@pytest.mark.asyncio
+async def test_push_routes_preserve_validation_and_status(dashboard):
+    api, client = dashboard
+    api.scheduler.set_push_paused = AsyncMock(return_value="g")
+    api.scheduler.push_control_snapshot = AsyncMock(return_value={"paused": False})
+    for data in ([], {"paused": 0}, {"paused": "false"}):
+        response = await client.post(PREFIX + "push/pause", json=data)
+        assert response.status_code == 200
+        assert await response.get_json() == {
+            "success": False,
+            "error": "paused 必须是布尔值",
+        }
+    api.scheduler.set_push_paused.assert_not_awaited()
+
+    response = await client.post(
+        PREFIX + "push/pause", json={"group_id": " g ", "paused": False}
+    )
+    api.scheduler.set_push_paused.assert_awaited_once_with(
+        "g", False, origin="Dashboard"
+    )
+    assert await response.get_json() == {
+        "success": True,
+        "error": "",
+        "scope": "g",
+        "paused": False,
+    }
+    response = await client.get(PREFIX + "push/status")
+    assert await response.get_json() == {
+        "success": True,
+        "error": "",
+        "push_control": {"paused": False},
+    }
+
+
+@pytest.mark.asyncio
+async def test_seen_clear_validates_group_and_wraps_errors(dashboard):
+    api, client = dashboard
+    api.clear_seen = AsyncMock(side_effect=RuntimeError("storage unavailable"))
+    response = await client.post(PREFIX + "seen/clear", json={"group_name": "G"})
+    assert await response.get_json() == {
+        "success": False,
+        "error": "WebUI API 仅支持使用 group_id 指定分组",
+    }
+    api.clear_seen.assert_not_awaited()
+    response = await client.post(PREFIX + "seen/clear", json={"confirm": " CLEAR_ALL "})
+    api.clear_seen.assert_awaited_once_with("", confirm="CLEAR_ALL")
+    assert response.status_code == 200
+    assert await response.get_json() == {
+        "success": False,
+        "error": "操作失败，请查看 AstrBot 日志",
+    }

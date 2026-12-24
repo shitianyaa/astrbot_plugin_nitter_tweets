@@ -26,25 +26,40 @@ function buildConfigIndex() {
   }
 }
 
-/* 搜索命中判定：描述 / 键名 / 说明文字都参与匹配。分组名也参与，用户搜
-   "翻译"时 AI 翻译组即使没有单个字段命中，也要能在导航里定位到。 */
-function configItemMatches(item, q) {
-  if (!q) return true;
-  return (item.description || "").toLowerCase().includes(q)
-    || item.key.toLowerCase().includes(q)
-    || (item.hint || "").toLowerCase().includes(q);
+// 子标题只用于展示和搜索。字段仍归属原分组，未列出的新字段也要正常显示。
+function configSectionTitle(groupKey, key) {
+  if (groupKey === "basic") {
+    if (key === "auto_parse_tweet_links_enabled" || key.startsWith("link_preview_")
+        || key === "filter_manual_and_preview_sensitive_enabled") return "链接预览";
+    if (key === "request_timeout" || key.startsWith("http_proxy_")) return "网络与代理";
+    return "抓取与搜索";
+  }
+  if (groupKey === "push") {
+    if (key === "tweet_groups") return "订阅管理";
+    if (["send_target_interval", "send_user_interval", "manual_send_interval"].includes(key)) return "发送节奏";
+    return "消息内容与合并";
+  }
+  return "";
+}
+
+function configMatchReasons(item, q, title) {
+  const where = [];
+  if (title.toLowerCase().includes(q)) where.push("区块标题");
+  if ((item.description || "").toLowerCase().includes(q)) where.push("名称");
+  if (item.key.toLowerCase().includes(q)) where.push("键名");
+  if ((item.hint || "").toLowerCase().includes(q)) where.push("说明");
+  return where;
 }
 
 function configGroupMatches(group, q) {
   if (!q) return true;
   if ((group.name || "").toLowerCase().includes(q)) return true;
-  return (group.items || []).some(i => configItemMatches(i, q));
+  return configItemsOf(group, q).length > 0;
 }
 
-function configItemsOf(group) {
-  const q = state.configSearch.trim().toLowerCase();
+function configItemsOf(group, q = state.configSearch.trim().toLowerCase()) {
   if (!q) return group.items;
-  return group.items.filter(i => configItemMatches(i, q));
+  return group.items.filter(i => configMatchReasons(i, q, configSectionTitle(group.key, i.key)).length);
 }
 
 /* 搜索时该停在哪个分组：默认落在命中字段最多的分组（搜"翻译"应去 AI 翻译，
@@ -234,15 +249,20 @@ function configGroupHeadChildren(active) {
 function configFieldsChildren(active) {
   const items = configItemsOf(active);
   const q = state.configSearch.trim().toLowerCase();
-  // 搜索态下把命中片段摘出来：描述/键名/说明哪一处命中的，用户一眼能确认
-  const children = items.map(item => (q ? configItemWithMatch(item, q) : configItem(item)));
-  // 不用 `length ? null : panel`:replaceChildren 不接受 null(仅 h() 会跳过)
   if (!items.length) {
-    children.push(h("div", { class: "panel empty-note", text: q
+    return [h("div", { class: "panel empty-note", text: q
       ? `「${state.configSearch.trim()}」在本分组没有匹配项，左侧导航已标出命中的分组`
-      : "无匹配配置项" }));
+      : "无匹配配置项" })];
   }
-  return children;
+  const sections = new Map();
+  for (const item of items) {
+    const title = configSectionTitle(active.key, item.key);
+    if (!sections.has(title)) sections.set(title, []);
+    sections.get(title).push(q ? configItemWithMatch(item, q, title) : configItem(item));
+  }
+  return Array.from(sections).flatMap(([title, rows]) => title
+    ? h("section", { class: "config-section" }, [h("h4", { text: title }), ...rows])
+    : rows);
 }
 
 /* 导航高亮与右栏字段区的局部刷新：搜索输入、切组都走这里。
@@ -325,14 +345,9 @@ async function saveConfigDraft() {
   }
 }
 
-/* 保存后只重建被保存值影响的字段卡（服务器可能归一化了取值） */
+/* 同步服务端归一化后的控件和重置按钮，保留搜索命中说明。 */
 function refreshConfigRows(keys) {
-  for (const key of keys) {
-    const row = els.configView?.querySelector(`[data-config-key="${CSS.escape(key)}"]`);
-    const item = findConfigItem(key);
-    if (!row || !item) continue;
-    row.replaceChildren(...configItemChildren(item));
-  }
+  for (const key of keys) updateConfigItemUI(key);
 }
 
 function findConfigItem(key) {
@@ -386,11 +401,8 @@ function configItem(item) {
 
 /* 搜索态字段卡：在正常卡片下方追加一行「命中位置」，说明这个字段为什么出现在
    结果里（描述 / 键名 / 说明），避免用户搜完只看到一堆无关卡片。 */
-function configItemWithMatch(item, q) {
-  const where = [];
-  if ((item.description || "").toLowerCase().includes(q)) where.push("名称");
-  if (item.key.toLowerCase().includes(q)) where.push("键名");
-  if ((item.hint || "").toLowerCase().includes(q)) where.push("说明");
+function configItemWithMatch(item, q, title) {
+  const where = configMatchReasons(item, q, title);
   const node = configItem(item);
   node.classList.add("config-item-hit");
   node.appendChild(h("div", { class: "config-hit-why", text: `命中：${where.join(" / ")}` }));

@@ -15,7 +15,11 @@ except ImportError:
         MEDIA_STATUS_TRANSIENT_FAILURE,
     )
 
-from .cache import MediaCacheCleanupResult
+try:
+    from .cache import MediaCache, MediaCacheCleanupResult
+except ImportError:
+    from cache import MediaCache, MediaCacheCleanupResult
+
 from .client import NitterClient, SchedulerFetchResult
 from .fxtwitter_client import (
     FxTwitterClient,
@@ -23,6 +27,13 @@ from .fxtwitter_client import (
     FxTwitterNotFoundError,
 )
 from .nitter import NitterService
+from .routing import (
+    backend_supports_sensitive_filter,
+    backend_uses_fx,
+    backend_uses_nitter,
+    resolve_fetch_backend,
+    resolve_fxtwitter_client,
+)
 from .service import MediaPreparationResult, MediaService
 from .xdown import XdownMediaCandidate, XdownMediaParser
 
@@ -35,6 +46,7 @@ __all__ = [
     "MEDIA_STATUS_POLICY_SKIPPED",
     "MEDIA_STATUS_READY",
     "MEDIA_STATUS_TRANSIENT_FAILURE",
+    "MediaCache",
     "MediaCacheCleanupResult",
     "MediaPreparationResult",
     "MediaService",
@@ -43,4 +55,9 @@ __all__ = [
     "SchedulerFetchResult",
     "XdownMediaCandidate",
     "XdownMediaParser",
+    "backend_supports_sensitive_filter",
+    "backend_uses_fx",
+    "backend_uses_nitter",
+    "resolve_fetch_backend",
+    "resolve_fxtwitter_client",
 ]

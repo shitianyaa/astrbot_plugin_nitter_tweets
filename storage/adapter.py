@@ -18,6 +18,7 @@ try:
         PushHistoryGroupSummary,
         PushHistoryRecord,
         SQLiteStorage,
+        wait_for_sqlite,
     )
 except ImportError:
     from shared.group_ids import (
@@ -30,10 +31,15 @@ except ImportError:
         PushHistoryGroupSummary,
         PushHistoryRecord,
         SQLiteStorage,
+        wait_for_sqlite,
     )
 
 
 PLUGIN_NAME = "astrbot_plugin_nitter_tweets"
+
+
+async def _run_sqlite_worker(method, /, *args, **kwargs):
+    return await wait_for_sqlite(asyncio.to_thread(method, *args, **kwargs))
 
 
 def _plugin_data_dir() -> Path:
@@ -80,18 +86,23 @@ class StorageAdapter:
         configured_group_ids = {
             normalize_stable_group_id(group.group_id) for group in schedule_groups
         }
-        self._legacy_global_aliases_default = (
+        legacy_global_aliases_default = (
             DEFAULT_GROUP_ID in configured_group_ids
             and LEGACY_GLOBAL_GROUP_ID not in configured_group_ids
         )
 
         grouped_seen_map = await self.seen_store.get_grouped_seen_map()
         has_legacy_seen = self._has_seen_data(grouped_seen_map.groups)
-        await asyncio.to_thread(sqlite.migrate_kv_seen_data, grouped_seen_map.groups)
+        await _run_sqlite_worker(sqlite.migrate_kv_seen_data, grouped_seen_map.groups)
         if has_legacy_seen:
             await self.delete_legacy_seen_kv()
 
-        await asyncio.to_thread(sqlite.sync_config_groups, schedule_groups)
+        async def sync_groups():
+            await asyncio.to_thread(sqlite.sync_config_groups, schedule_groups)
+            self._legacy_global_aliases_default = legacy_global_aliases_default
+
+        # A cancellation after a successful commit must still publish its alias.
+        await wait_for_sqlite(sync_groups())
 
     async def get_group_seen_map(self, group_id: str) -> dict[str, list[str]]:
         """Get seen IDs for every user in a group."""
@@ -105,12 +116,9 @@ class StorageAdapter:
     ) -> None:
         """Save a group's seen map into SQLite."""
         sqlite = await self._ensure_sqlite_connected()
-        storage_group_id = self._storage_group_id(group_id)
-        for username, status_ids in seen_map.items():
-            if status_ids:
-                await asyncio.to_thread(
-                    sqlite.add_seen_ids, storage_group_id, username, status_ids
-                )
+        await _run_sqlite_worker(
+            sqlite.put_group_seen_map, self._storage_group_id(group_id), seen_map
+        )
 
     async def put_scan_baseline(
         self,
@@ -123,7 +131,7 @@ class StorageAdapter:
     ) -> None:
         """Persist one source's baseline IDs and watermark in one transaction."""
         sqlite = await self._ensure_sqlite_connected()
-        await asyncio.to_thread(
+        await _run_sqlite_worker(
             sqlite.put_scan_baseline,
             self._storage_group_id(group_id),
             username,
@@ -140,7 +148,7 @@ class StorageAdapter:
         self, group_id: str, paused: bool, reset_groups: list[str]
     ) -> None:
         sqlite = await self._ensure_sqlite_connected()
-        await asyncio.to_thread(
+        await _run_sqlite_worker(
             sqlite.set_push_pause,
             self._storage_group_id(group_id) if group_id else "",
             paused,
@@ -149,22 +157,16 @@ class StorageAdapter:
 
     async def reset_push_baselines(self, groups: list[str]) -> None:
         sqlite = await self._ensure_sqlite_connected()
-        await asyncio.to_thread(
+        await _run_sqlite_worker(
             sqlite.reset_push_baselines,
             [self._storage_group_id(group) for group in groups],
         )
 
     async def _schedule_call(self, method, group_id, *args):
         sqlite = await self._ensure_sqlite_connected()
-        work = asyncio.create_task(
-            asyncio.to_thread(method, sqlite, self._storage_group_id(group_id), *args)
+        return await _run_sqlite_worker(
+            method, sqlite, self._storage_group_id(group_id), *args
         )
-        try:
-            return await asyncio.shield(work)
-        except asyncio.CancelledError:
-            # Reconcile only after the transaction has committed or rolled back.
-            await work
-            raise
 
     async def get_schedule_sources(self, group_id):
         return await self._schedule_call(SQLiteStorage.get_schedule_sources, group_id)
@@ -225,7 +227,7 @@ class StorageAdapter:
         self, group_id="", target="", status_ids=None
     ) -> dict[str, int]:
         sqlite = await self._ensure_sqlite_connected()
-        return await asyncio.to_thread(
+        return await _run_sqlite_worker(
             sqlite.recover_schedule_deliveries,
             self._storage_group_id(group_id) if group_id else "",
             target,
@@ -254,7 +256,7 @@ class StorageAdapter:
     ) -> None:
         """Add seen IDs for a group/user pair."""
         sqlite = await self._ensure_sqlite_connected()
-        await asyncio.to_thread(
+        await _run_sqlite_worker(
             sqlite.add_seen_ids,
             self._storage_group_id(group_id),
             username,
@@ -271,7 +273,7 @@ class StorageAdapter:
 
     async def apply_baseline_reset(self, group_id: str, token: str) -> None:
         sqlite = await self._ensure_sqlite_connected()
-        await asyncio.to_thread(
+        await _run_sqlite_worker(
             sqlite.apply_baseline_reset, self._storage_group_id(group_id), token
         )
 
@@ -297,7 +299,7 @@ class StorageAdapter:
     ) -> None:
         """Set one user's scan anchor window and mark the source initialized."""
         sqlite = await self._ensure_sqlite_connected()
-        await asyncio.to_thread(
+        await _run_sqlite_worker(
             sqlite.set_scan_watermark,
             self._storage_group_id(group_id),
             username,
@@ -308,7 +310,7 @@ class StorageAdapter:
         """Clear SQLite seen records for a group, or all groups when omitted."""
         sqlite = await self._ensure_sqlite_connected()
         storage_group_id = self._storage_group_id(group_id) if group_id else None
-        return await asyncio.to_thread(sqlite.clear_seen_tweets, storage_group_id)
+        return await _run_sqlite_worker(sqlite.clear_seen_tweets, storage_group_id)
 
     async def count_seen_records_by_group(self) -> dict[str, int]:
         """Return read-only per-group seen tweet counts."""
@@ -335,14 +337,14 @@ class StorageAdapter:
     async def delete_group_runtime_data(self, group_id: str) -> dict[str, int]:
         """Delete one group's runtime rows from SQLite."""
         sqlite = await self._ensure_sqlite_connected()
-        return await asyncio.to_thread(
+        return await _run_sqlite_worker(
             sqlite.delete_group_runtime_data, self._storage_group_id(group_id)
         )
 
     async def delete_orphan_group_runtime_data(self, group_id: str) -> dict[str, int]:
         """Delete raw orphan group rows without legacy global aliasing."""
         sqlite = await self._ensure_sqlite_connected()
-        return await asyncio.to_thread(
+        return await _run_sqlite_worker(
             sqlite.delete_group_runtime_data,
             normalize_stable_group_id(group_id),
         )
@@ -360,7 +362,7 @@ class StorageAdapter:
     ) -> int:
         """Record one successful or partially delivered push."""
         sqlite = await self._ensure_sqlite_connected()
-        return await asyncio.to_thread(
+        return await _run_sqlite_worker(
             sqlite.record_push_history,
             self._storage_group_id(group_id),
             username,

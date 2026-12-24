@@ -4,13 +4,13 @@ from astrbot.api.event import AstrMessageEvent
 from astrbot.core.star.filter.command import GreedyStr
 
 try:
-    from ..config import config_set
-    from ..config.subscriptions import save_subscription_config
+    from ..config.subscriptions import save_target_blacklist
     from ..delivery import TweetSender
+    from ..shared.scheduler_access import target_blacklist_lock
 except ImportError:
-    from config import config_set
-    from config.subscriptions import save_subscription_config
+    from config.subscriptions import save_target_blacklist
     from delivery import TweetSender
+    from shared.scheduler_access import target_blacklist_lock
 
 
 class TargetBlacklistCommandMixin:
@@ -78,7 +78,7 @@ class TargetBlacklistCommandMixin:
 
         normalized: list[str] = []
         duplicates: list[str] = []
-        async with self.scheduler._target_blacklist_lock:
+        async with target_blacklist_lock(self.scheduler):
             try:
                 info = self.scheduler.config_reader.parse_target_blocked_users()
             except Exception as exc:
@@ -88,10 +88,7 @@ class TargetBlacklistCommandMixin:
                     )
                 )
                 return
-            current = {
-                target: list(users) for target, users in info.blocked_users.items()
-            }
-            users = current.setdefault(target_umo, [])
+            users = list(info.blocked_users.get(target_umo, []))
             seen = {username.casefold() for username in users}
             for raw_value, normalized_username in parsed_users:
                 key = normalized_username.casefold()
@@ -109,26 +106,9 @@ class TargetBlacklistCommandMixin:
                     users[:] = [item for item in users if item.casefold() != key]
                     seen.remove(key)
                     normalized.append(normalized_username)
-            if action == "remove" and not users:
-                current.pop(target_umo, None)
-            previous = {
-                target: list(items) for target, items in info.blocked_users.items()
-            }
-            serialized = self.scheduler.config_reader.serialize_target_blocked_users(
-                current
+            save_error = save_target_blacklist(
+                self.config, self.scheduler.config_reader, info, target_umo, users
             )
-            config_set(self.config, "target_blocked_users", serialized)
-            save_error = save_subscription_config(self.config)
-            if save_error:
-                config_set(
-                    self.config,
-                    "target_blocked_users",
-                    self.scheduler.config_reader.serialize_target_blocked_users(
-                        previous
-                    ),
-                )
-            else:
-                save_error = ""
 
         if save_error:
             await event.send(event.plain_result(f"保存失败：{save_error}"))

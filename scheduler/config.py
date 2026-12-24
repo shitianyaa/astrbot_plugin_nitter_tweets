@@ -8,10 +8,11 @@ from astrbot.api import logger
 try:
     from ..config import (
         MEDIA_ONLY_MODES,
+        TWEET_GROUP_TEMPLATE_KEY_FIELD,
         config_get,
-        migrate_default_group_config,
         parse_config_bool,
         resolve_media_only_mode,
+        resolve_tweet_group_type,
     )
     from ..shared import clamp_float, clamp_int, load_instances, normalize_username
     from ..shared.group_ids import (
@@ -24,13 +25,20 @@ try:
         normalize_group_id,
         normalize_stable_group_id,
     )
+    from ..shared.observability import safe_block_log
+    from ..shared.watch_query import (
+        encode_watch_query,
+        normalize_watch_query,
+        seen_account_key_for_query,
+    )
 except ImportError:
     from config import (
         MEDIA_ONLY_MODES,
+        TWEET_GROUP_TEMPLATE_KEY_FIELD,
         config_get,
-        migrate_default_group_config,
         parse_config_bool,
         resolve_media_only_mode,
+        resolve_tweet_group_type,
     )
     from shared import clamp_float, clamp_int, load_instances, normalize_username
     from shared.group_ids import (
@@ -42,6 +50,12 @@ except ImportError:
         is_default_group,
         normalize_group_id,
         normalize_stable_group_id,
+    )
+    from shared.observability import safe_block_log
+    from shared.watch_query import (
+        encode_watch_query,
+        normalize_watch_query,
+        seen_account_key_for_query,
     )
 
 
@@ -89,6 +103,8 @@ class WatchQueriesInfo:
     duplicates: list[str] = field(default_factory=list)
     invalid_entries: list[str] = field(default_factory=list)
     changed: bool = False
+    # Keep the original values separate from human-readable diagnostics.
+    raw_invalid_entries: list[object] = field(default_factory=list, repr=False)
 
 
 @dataclass(slots=True)
@@ -186,7 +202,6 @@ class ScheduleGroup:
 
 class SchedulerConfigReader:
     def __init__(self, config, context):
-        migrate_default_group_config(config, save=False)
         self.config = config
         self.context = context
 
@@ -220,10 +235,14 @@ class SchedulerConfigReader:
         )
 
     def schedule_groups(self, log_invalid_targets: bool = True) -> list[ScheduleGroup]:
-        groups: list[ScheduleGroup] = []
-        seen_group_ids: set[str] = set()
-
         raw_groups = config_get(self.config, "tweet_groups", []) or []
+        return [
+            group
+            for _, group in self._iter_schedule_groups(raw_groups, log_invalid_targets)
+        ]
+
+    def _iter_schedule_groups(self, raw_groups, log_invalid_targets: bool):
+        seen_group_ids: set[str] = set()
         if isinstance(raw_groups, dict):
             raw_groups = [raw_groups]
         elif not isinstance(raw_groups, list):
@@ -231,7 +250,7 @@ class SchedulerConfigReader:
                 "[NitterTweets] tweet_groups 必须是列表: "
                 f"type={type(raw_groups).__name__}"
             )
-            return groups
+            return
 
         for index, raw_group in enumerate(raw_groups, 1):
             group = self.parse_schedule_group(
@@ -251,70 +270,38 @@ class SchedulerConfigReader:
                 continue
 
             seen_group_ids.add(normalized_group_id)
-            groups.append(group)
+            yield raw_group, group
 
-        if any(group.is_tag_group and group.queries_info.changed for group in groups):
-            self._heal_watch_queries_config(groups)
-        return groups
-
-    def _heal_watch_queries_config(self, groups: list[ScheduleGroup]) -> None:
-        """Persist normalized watch_queries when type/query was auto-fixed."""
+    def heal_watch_queries_config(self) -> bool:
+        """Explicitly normalize valid tag queries, retaining unparseable input."""
         try:
             from ..config.compat import config_set
-            from ..media_support.html_backend import encode_watch_query
-        except ImportError:  # pragma: no cover
+            from ..config.subscriptions import PushConfigEdit
+        except ImportError:
             from config.compat import config_set
-            from media_support.html_backend import encode_watch_query
+            from config.subscriptions import PushConfigEdit
 
-        raw_groups = config_get(self.config, "tweet_groups", []) or []
-        if not isinstance(raw_groups, list):
-            return
-
-        by_id = {
-            g.group_id: g for g in groups if g.is_tag_group and g.queries_info.changed
-        }
-        if not by_id:
-            return
-
-        try:
-            from ..shared.group_ids import normalize_stable_group_id
-        except ImportError:  # pragma: no cover
-            from shared.group_ids import normalize_stable_group_id
-
-        changed_any = False
-        for raw in raw_groups:
-            if not isinstance(raw, dict):
+        edit = PushConfigEdit(self.config)
+        raw_groups = config_get(edit.draft, "tweet_groups", []) or []
+        changed = False
+        for raw, group in self._iter_schedule_groups(raw_groups, False):
+            if not group.is_tag_group or not group.queries_info.changed:
                 continue
-            raw_gid = str(raw.get("group_id") or "").strip()
-            # Match parse_schedule_group: stable id keeps explicit global, etc.
-            gid = normalize_stable_group_id(raw_gid) if raw_gid else ""
-            if not gid:
-                name = str(raw.get("name") or "").strip()
-                gid = normalize_stable_group_id(name) if name else ""
-            group = by_id.get(gid)
-            if group is None:
-                continue
-            # Persist plain strings so AstrBot WebUI list fields do not show
-            # "[object Object]" (list items are string-only in the schema UI).
-            # Type remains recoverable: leading # => tag, else phrase.
             healed = [
-                encode_watch_query(item.query, item.type)
-                for item in group.queries_info.queries
+                encode_watch_query(item.query, item.type) for item in group.queries
             ]
+            healed.extend(group.queries_info.raw_invalid_entries)
             if raw.get("watch_queries") != healed:
                 raw["watch_queries"] = healed
-                changed_any = True
+                changed = True
 
-        if not changed_any:
-            return
-        config_set(self.config, "tweet_groups", raw_groups)
-        save_config = getattr(self.config, "save_config", None)
-        if callable(save_config):
-            try:
-                save_config()
-                logger.info("[NitterTweets] 已回写规范化后的标签订阅 watch_queries")
-            except Exception as exc:  # pragma: no cover
-                logger.warning(f"[NitterTweets] 回写 watch_queries 失败: {exc}")
+        if not changed:
+            return False
+        config_set(edit.draft, "tweet_groups", raw_groups)
+        if edit.save():
+            return False
+        logger.info("[NitterTweets] 已回写规范化后的标签订阅 watch_queries")
+        return True
 
     def parse_schedule_group(
         self,
@@ -323,7 +310,11 @@ class SchedulerConfigReader:
         log_invalid_targets: bool = True,
     ) -> ScheduleGroup | None:
         if not isinstance(raw_group, dict):
-            logger.warning(f"[NitterTweets] 已忽略无效 tweet_groups 项: {raw_group!r}")
+            safe_block_log(
+                "warning",
+                "[NitterTweets] 已忽略无效 tweet_groups 项: "
+                f"type={type(raw_group).__name__}",
+            )
             return None
 
         name = str(raw_group.get("name") or "").strip()
@@ -343,36 +334,12 @@ class SchedulerConfigReader:
         if is_default_group(group_id):
             aliases = self.merge_unique_strings(aliases, DEFAULT_GROUP_ALIASES)
 
-        daily_check_times = self.parse_daily_times(
-            raw_group.get(
-                "daily_check_times",
-                self.default_group_legacy_config(group_id, "daily_check_times", []),
-            )
-        )
-        daily_check_enabled = bool(daily_check_times)
-        if "daily_check_enabled" in raw_group:
-            daily_check_enabled = self.parse_bool(
-                raw_group.get("daily_check_enabled"), False
-            ) and bool(daily_check_times)
-        elif is_default_group(group_id):
-            daily_check_enabled = self.parse_bool(
-                config_get(self.config, "daily_check_enabled", daily_check_enabled),
-                daily_check_enabled,
-            ) and bool(daily_check_times)
-        if not daily_check_enabled:
-            daily_check_times = []
-
+        daily_check_times = self.parse_daily_times(raw_group.get("daily_check_times"))
         filter_plain_text_default = self.default_group_legacy_config(
             group_id, "filter_plain_text_enabled", False
         )
 
-        group_type = self.parse_group_type(
-            raw_group.get("group_type"),
-            raw_group.get("watch_users"),
-            raw_group.get("watch_queries"),
-            raw_group.get("watch_lists"),
-            raw_group.get("__template_key"),
-        )
+        group_type = resolve_tweet_group_type(raw_group)
         users_info = self.parse_watch_users(raw_group.get("watch_users", []))
         queries_info = self.parse_watch_queries(raw_group.get("watch_queries", []))
         lists_info = self.parse_watch_lists(raw_group.get("watch_lists", []))
@@ -399,7 +366,7 @@ class SchedulerConfigReader:
             check_interval_minutes=clamp_int(
                 raw_group.get("check_interval_minutes", 30), 0, 1440
             ),
-            daily_check_enabled=daily_check_enabled,
+            daily_check_enabled=bool(daily_check_times),
             daily_check_times=daily_check_times,
             scheduled_fetch_limit=20,
             send_target_interval=clamp_float(
@@ -526,42 +493,17 @@ class SchedulerConfigReader:
         raw_lists=None,
         raw_template_key=None,
     ) -> str:
-        text = str(raw_type or "").strip().lower()
-        if text in {GROUP_TYPE_TAG, "search", "query", "keyword"}:
-            return GROUP_TYPE_TAG
-        if text in {GROUP_TYPE_LIST, "lists"}:
-            return GROUP_TYPE_LIST
-        if text in {GROUP_TYPE_BLOGGER, "user", "users"}:
-            return GROUP_TYPE_BLOGGER
-        template_key = str(raw_template_key or "").strip().lower()
-        if template_key == GROUP_TYPE_TAG:
-            return GROUP_TYPE_TAG
-        if template_key == GROUP_TYPE_LIST:
-            return GROUP_TYPE_LIST
-        # Legacy hand-written configs may omit group_type. Infer from content:
-        # - List-only → list
-        # - Query-only → tag
-        # - Otherwise → blogger (default)
-        if bool(raw_lists) and not bool(raw_users) and not bool(raw_queries):
-            return GROUP_TYPE_LIST
-        if bool(raw_queries) and not bool(raw_users) and not bool(raw_lists):
-            return GROUP_TYPE_TAG
-        return GROUP_TYPE_BLOGGER
+        return resolve_tweet_group_type(
+            {
+                "group_type": raw_type,
+                "watch_users": raw_users,
+                "watch_queries": raw_queries,
+                "watch_lists": raw_lists,
+                TWEET_GROUP_TEMPLATE_KEY_FIELD: raw_template_key,
+            }
+        )
 
     def parse_watch_queries(self, raw_queries) -> WatchQueriesInfo:
-        try:
-            from ..media_support.html_backend import (
-                encode_watch_query,
-                normalize_watch_query,
-                seen_account_key_for_query,
-            )
-        except ImportError:  # pragma: no cover
-            from media_support.html_backend import (
-                encode_watch_query,
-                normalize_watch_query,
-                seen_account_key_for_query,
-            )
-
         if isinstance(raw_queries, str):
             raw_queries = re.split(r"[\n]+", raw_queries)
         elif not isinstance(raw_queries, list):
@@ -572,36 +514,30 @@ class SchedulerConfigReader:
         seen_keys: set[str] = set()
         duplicates: list[str] = []
         invalid_entries: list[str] = []
+        raw_invalid_entries: list[object] = []
         changed = False
 
         for raw in raw_queries:
-            if raw is None:
+            if raw is None or (isinstance(raw, str) and not raw.strip()):
+                raw_invalid_entries.append(raw)
                 continue
             if isinstance(raw, dict):
-                query_raw = str(raw.get("query") or raw.get("q") or "").strip()
+                value = raw.get("query") or raw.get("q")
                 type_hint = str(raw.get("type") or raw.get("kind") or "").strip()
-                display = query_raw or "(object)"
-                # Object form is accepted for runtime, but disk prefers strings.
                 changed = True
             else:
-                query_raw = str(raw).strip()
+                value = raw
                 type_hint = ""
-                display = query_raw
-            if not query_raw and not display:
-                continue
+            query_raw = value.strip() if isinstance(value, str) else ""
+            display = query_raw or "(object)"
             raw_count += 1
-            # AstrBot list UI stringifies dicts as this literal; drop & re-enter.
             if query_raw.casefold() in {"[object object]", "object object"}:
-                invalid_entries.append("[object Object]（请重新填写 #标签 或短语）")
-                changed = True
-                continue
-            if not query_raw:
-                invalid_entries.append(display)
-                changed = True
-                continue
+                display = "[object Object]（请重新填写 #标签 或短语）"
+                query_raw = ""
             query, kind = normalize_watch_query(query_raw, type_hint or None)
             if not query:
                 invalid_entries.append(display)
+                raw_invalid_entries.append(raw)
                 changed = True
                 continue
             canonical = encode_watch_query(query, kind)
@@ -624,6 +560,7 @@ class SchedulerConfigReader:
             queries=queries,
             duplicates=duplicates,
             invalid_entries=invalid_entries,
+            raw_invalid_entries=raw_invalid_entries,
             changed=changed,
         )
 
@@ -649,7 +586,11 @@ class SchedulerConfigReader:
                 continue
             raw_count += 1
 
-            if not list_id_str.isdigit():
+            if (
+                not list_id_str.isascii()
+                or not list_id_str.isdigit()
+                or len(list_id_str) > 20
+            ):
                 invalid_entries.append(list_id_str)
                 changed = True
                 continue
@@ -785,9 +726,10 @@ class SchedulerConfigReader:
                 invalid = repr(raw)
                 result.invalid_targets.append(invalid)
                 if log_invalid:
-                    logger.warning(
+                    safe_block_log(
+                        "warning",
                         "[NitterTweets] 无效推送目标: "
-                        f"group={group_id}, target={invalid}"
+                        f"group={group_id}, type={type(raw).__name__}",
                     )
                 continue
 
@@ -798,8 +740,9 @@ class SchedulerConfigReader:
             if umo is None:
                 result.invalid_targets.append(raw)
                 if log_invalid:
-                    logger.warning(
-                        f"[NitterTweets] 无效推送目标: group={group_id}, target={raw!r}"
+                    safe_block_log(
+                        "warning",
+                        f"[NitterTweets] 无效推送目标: group={group_id}, target={raw!r}",
                     )
                 continue
             if umo not in seen:
@@ -826,7 +769,9 @@ class SchedulerConfigReader:
                 if platform_id:
                     return platform_id
         except Exception as exc:
-            logger.debug(f"[NitterTweets] 平台自动检测失败: {exc}")
+            safe_block_log(
+                "debug", f"[NitterTweets] 平台自动检测失败: {type(exc).__name__}: {exc}"
+            )
 
         try:
             manager = getattr(self.context, "platform_manager", None)
@@ -836,7 +781,10 @@ class SchedulerConfigReader:
             if platform_id:
                 return platform_id
         except Exception as exc:
-            logger.debug(f"[NitterTweets] 平台管理器查找失败: {exc}")
+            safe_block_log(
+                "debug",
+                f"[NitterTweets] 平台管理器查找失败: {type(exc).__name__}: {exc}",
+            )
 
         return ""
 
@@ -913,13 +861,13 @@ class SchedulerConfigReader:
                 return f"{platform}:FriendMessage:{ident}"
             return None
 
-        if len(parts) == 1 and target.isdigit():
+        if len(parts) == 1 and target.isascii() and target.isdigit():
             return f"{default_platform}:GroupMessage:{target}"
         return None
 
     def parse_daily_times(self, raw_times=None) -> list[tuple[int, int]]:
         if raw_times is None:
-            raw_times = config_get(self.config, "daily_check_times", []) or []
+            return []
         if isinstance(raw_times, str):
             raw_times = re.split(r"[\n,，]+", raw_times)
         elif not isinstance(raw_times, list):
@@ -934,12 +882,14 @@ class SchedulerConfigReader:
                 hour_s, minute_s = value.split(":", 1)
                 hour, minute = int(hour_s), int(minute_s)
             except (TypeError, ValueError):
-                logger.warning(f"[NitterTweets] 无效每日检查时间: {raw!r}")
+                safe_block_log("warning", f"[NitterTweets] 无效每日检查时间: {raw!r}")
                 continue
             if 0 <= hour < 24 and 0 <= minute < 60:
                 times.append((hour, minute))
             else:
-                logger.warning(f"[NitterTweets] 每日检查时间超出范围: {raw!r}")
+                safe_block_log(
+                    "warning", f"[NitterTweets] 每日检查时间超出范围: {raw!r}"
+                )
         return times
 
     @staticmethod

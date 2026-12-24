@@ -1,13 +1,22 @@
+"""日志脱敏、诊断缓冲区与时间显示。"""
+
 from __future__ import annotations
 
 import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
+
 from command_handlers.manual import ManualCommandMixin
 from media_support.client import NitterClient
+from media_support.html_backend.parser import parse_timeline_html
+from media_support.status_link import StatusLink
+from media_support.status_resolve import _tweet_from_fx
+from rendering.tweets import TweetMessageRenderer as R
 from scheduler.models import ScheduledCheckResult
 from scheduler.runner_send import SchedulerSendMixin
+from shared import log_buffer
 from shared.observability import (
     format_elapsed,
     redact_instance_urls,
@@ -16,6 +25,9 @@ from shared.observability import (
     sanitize_diagnostic,
     sanitize_sensitive_text,
 )
+from shared.utils import format_tweet_published
+
+# 日志脱敏与任务摘要
 
 
 def test_format_elapsed_converts_ms_and_seconds():
@@ -473,6 +485,7 @@ def test_log_destinations_keep_diagnostics_without_media_or_credentials(monkeypa
 
 def test_delivery_trace_isolated_between_tasks_and_previews():
     import asyncio
+
     from shared.delivery_trace import (
         record_warning,
         take_delivery_trace,
@@ -554,9 +567,7 @@ def test_failed_fetch_avoids_false_no_update_and_repeated_reasons():
     assert "独立错误" in summary
 
 
-def test_recovered_fetch_has_one_info_summary(monkeypatch):
-    from scheduler.runner import NitterTweetScheduler
-
+def test_recovered_fetch_has_one_info_summary(monkeypatch, make_scheduler):
     logger = MagicMock()
     monkeypatch.setattr("shared.observability.logger", logger)
     result = ScheduledCheckResult(
@@ -565,7 +576,7 @@ def test_recovered_fetch_has_one_info_summary(monkeypatch):
         source_attempts={"alice": ["FxTwitter=失败: HTTP 500", "单账号RSS=成功"]},
         source_instance_numbers={"alice": 2},
     )
-    object.__new__(NitterTweetScheduler)._log_check_result(result)
+    make_scheduler()._log_check_result(result)
     logger.warning.assert_not_called()
     logger.info.assert_called_once()
     message = logger.info.call_args.args[0]
@@ -575,3 +586,200 @@ def test_recovered_fetch_has_one_info_summary(monkeypatch):
         "单账号RSS"
     )
     assert "HTTP 500" in message
+
+
+# 日志环形缓冲区
+
+
+class TestLogBuffer:
+    @pytest.fixture(autouse=True)
+    def _reset_buffer(self):
+        log_buffer.clear()
+        yield
+        log_buffer.clear()
+
+    def test_level_name_maps_standard_levels(self):
+        assert log_buffer.level_name(10) == "debug"
+        assert log_buffer.level_name(20) == "info"
+        assert log_buffer.level_name(30) == "warning"
+        assert log_buffer.level_name(40) == "error"
+        assert log_buffer.level_name(50) == "critical"
+
+    def test_level_name_falls_back_to_info_for_unknown_input(self):
+        assert log_buffer.level_name(0) == "info"
+        assert log_buffer.level_name(None) == "info"
+        assert log_buffer.level_name("not-a-level") == "info"
+
+    def test_level_name_accepts_level_name_strings(self):
+        """运行时模块禁止 import logging，调用方传的是级别名字符串。
+
+        回归：level_name 曾只做 int() 转换，字符串 "warning" 转换失败被降级成
+        info，导致面板终端里所有 warning/error 事件都显示成 INFO。
+        """
+        assert log_buffer.level_name("debug") == "debug"
+        assert log_buffer.level_name("info") == "info"
+        assert log_buffer.level_name("warning") == "warning"
+        assert log_buffer.level_name("error") == "error"
+        assert log_buffer.level_name("critical") == "critical"
+        assert log_buffer.level_name("warn") == "warning"
+        assert log_buffer.level_name("WARNING") == "warning"
+
+    def test_append_accepts_level_name_strings(self):
+        log_buffer.append("warning", ["实例超时"])
+        log_buffer.append("error", ["boom"])
+
+        entries = log_buffer.snapshot()
+        assert [e["level"] for e in entries] == ["warning", "error"]
+
+    def test_append_records_sanitized_lines_with_monotonic_seq(self):
+        log_buffer.append(20, ["first line", "second line"])
+        log_buffer.append(40, ["boom"])
+
+        entries = log_buffer.snapshot()
+        assert [e["seq"] for e in entries] == [1, 2]
+        assert entries[0]["level"] == "info"
+        assert entries[0]["lines"] == ["first line", "second line"]
+        assert entries[1]["level"] == "error"
+        assert all(isinstance(e["ts"], float) for e in entries)
+
+    def test_append_skips_entries_without_content(self):
+        log_buffer.append(20, [])
+        log_buffer.append(20, ["   ", ""])
+        assert log_buffer.snapshot() == []
+
+    def test_snapshot_after_seq_returns_only_newer_entries(self):
+        for i in range(3):
+            log_buffer.append(20, [f"line {i}"])
+
+        assert [e["lines"][0] for e in log_buffer.snapshot(1)] == ["line 1", "line 2"]
+        assert log_buffer.snapshot(3) == []
+
+    def test_ring_buffer_evicts_oldest_beyond_capacity(self):
+        for i in range(log_buffer.MAX_ENTRIES + 5):
+            log_buffer.append(20, [f"line {i}"])
+
+        entries = log_buffer.snapshot()
+        assert len(entries) == log_buffer.MAX_ENTRIES
+        # 最早的 5 条被淘汰，窗口从第 6 条开始
+        assert entries[0]["lines"] == ["line 5"]
+        assert entries[-1]["lines"] == [f"line {log_buffer.MAX_ENTRIES + 4}"]
+
+    def test_snapshot_limit_keeps_newest(self):
+        for i in range(10):
+            log_buffer.append(20, [f"line {i}"])
+
+        entries = log_buffer.snapshot(0, limit=3)
+        assert [e["lines"][0] for e in entries] == ["line 7", "line 8", "line 9"]
+
+    def test_clear_resets_sequence(self):
+        log_buffer.append(20, ["before"])
+        log_buffer.clear()
+        log_buffer.append(20, ["after"])
+
+        entries = log_buffer.snapshot()
+        assert len(entries) == 1
+        assert entries[0]["seq"] == 1
+        assert entries[0]["lines"] == ["after"]
+
+    def test_debug_ring_is_independent_and_sequence_is_global(self):
+        log_buffer.append("warning", ["main warning"])
+        for i in range(log_buffer.MAX_DEBUG_ENTRIES + 5):
+            log_buffer.append("debug", [str(i)])
+        log_buffer.append("error", ["main error"])
+        assert [e["lines"] for e in log_buffer.snapshot()] == [
+            ["main warning"],
+            ["main error"],
+        ]
+        debug = log_buffer.snapshot(ring="debug")
+        assert len(debug) == log_buffer.MAX_DEBUG_ENTRIES
+        assert debug[0]["lines"] == ["5"]
+        assert debug[-1]["seq"] < log_buffer.snapshot()[-1]["seq"]
+        assert log_buffer.snapshot(ring="invalid") == log_buffer.snapshot()
+        log_buffer.clear()
+        assert log_buffer.snapshot(ring="debug") == []
+        assert log_buffer.next_seq() == 1
+
+    def test_snapshot_returns_copies(self):
+        log_buffer.append(20, ["original"])
+        entries = log_buffer.snapshot()
+        entries[0]["lines"].append("mutated")
+
+        assert log_buffer.snapshot()[0]["lines"] == ["original"]
+
+
+# 推文发布时间与时区
+
+
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        ("Tue Jul 28 05:15:34 +0000 2026", "2026-07-28 13:15:34"),
+        ("2026-07-28 13:15:34", "2026-07-28 13:15:34"),
+        ("Jul 28, 2026 · 5:15 AM UTC", "2026-07-28 13:15:00"),
+        ("Jul 23, 2026", "2026-07-23 08:00:00"),
+        ("", ""),
+        ("not-a-date", "not-a-date"),
+    ],
+)
+def test_format_tweet_published(raw, expected):
+    assert format_tweet_published(raw) == expected
+
+
+def test_status_resolve_fx_uses_shanghai():
+    link = StatusLink("Moliww", "1", "https://x.com/Moliww/status/1")
+    tw = _tweet_from_fx(
+        link,
+        {
+            "tweet": {
+                "text": "#BlueArchive",
+                "created_at": "Tue Jul 28 05:15:34 +0000 2026",
+                "author": {"screen_name": "Moliww"},
+                "url": link.canonical_url,
+                "media": {"all": []},
+            }
+        },
+    )
+    assert tw is not None
+    assert tw.published == "2026-07-28 13:15:34"
+
+
+def test_html_list_parser_normalizes_title():
+    html = """
+    <div class="timeline-item">
+      <a href="/Moliww/status/2081971805074620572">link</a>
+      <div class="tweet-content">#BlueArchive</div>
+      <span class="tweet-date"><a title="Jul 28, 2026 · 5:15 AM UTC">date</a></span>
+    </div>
+    """
+    page = parse_timeline_html(html, "https://nitter.example")
+    assert page.tweets, "expected at least one parsed item"
+    assert page.tweets[0].published == "2026-07-28 13:15:00"
+
+
+def test_client_rss_format_pub_date_delegates_to_shared():
+    from media_support.client import NitterClient
+
+    assert (
+        NitterClient._format_pub_date("Tue Jul 28 05:15:34 +0000 2026")
+        == "2026-07-28 13:15:34"
+    )
+    assert NitterClient._format_pub_date("2026-07-28 13:15:34") == "2026-07-28 13:15:34"
+    assert NitterClient._format_pub_date("") == ""
+
+
+def test_renderer_header_converts_utc_string():
+    tw = SimpleNamespace(
+        status_id="1",
+        username="nasa",
+        text="hi",
+        x_url="https://x.com/nasa/status/1",
+        link="https://x.com/nasa/status/1",
+        published="Tue Jul 28 05:15:34 +0000 2026",
+        media=[],
+        translation="",
+        ai_warnings=[],
+        media_warnings=[],
+        is_repost=False,
+    )
+    out = R.format_tweet(0, "nasa", tw, omit_status_url=True, link_style="plain")
+    assert out == "@nasa · 2026-07-28 13:15\n\nhi"

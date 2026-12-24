@@ -1,7 +1,11 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
 from html.parser import HTMLParser
+
+try:
+    from ..shared import XdownMediaCandidate as XdownMediaCandidate
+except ImportError:
+    from shared import XdownMediaCandidate as XdownMediaCandidate
 
 from .extensions import (
     ANIMATED_IMAGE_SUFFIXES,
@@ -70,15 +74,3 @@ class XdownMediaParser(HTMLParser):
         if suffix_matches(url, IMAGE_SUFFIXES):
             return MEDIA_TYPE_IMAGE
         return ""
-
-
-@dataclass(slots=True)
-class XdownMediaCandidate:
-    kind: str
-    url: str
-    label: str = ""
-    resolution: int | None = None
-    duration_seconds: float | None = None
-    fallback_url: str = ""
-    size_bytes: int | None = None
-    bitrate: int | None = None

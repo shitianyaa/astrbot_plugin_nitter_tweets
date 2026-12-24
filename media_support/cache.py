@@ -9,14 +9,22 @@ from typing import ClassVar
 
 from astrbot.api import logger
 
-from .extensions import MEDIA_TYPE_IMAGE, MEDIA_TYPE_VIDEO, classify_media_path
+try:
+    from .extensions import MEDIA_TYPE_IMAGE, MEDIA_TYPE_VIDEO, classify_media_path
+except ImportError:
+    from extensions import MEDIA_TYPE_IMAGE, MEDIA_TYPE_VIDEO, classify_media_path
 
 try:
     from ..shared import TweetItem, TweetMedia
-    from ..shared.observability import LOG_PREFIX, safe_log
+    from ..shared.observability import LOG_PREFIX, safe_block_log, safe_log
 except ImportError:
     from shared import TweetItem, TweetMedia
-    from shared.observability import LOG_PREFIX, safe_log
+    from shared.observability import LOG_PREFIX, safe_block_log, safe_log
+
+
+# 同一进程中的所有服务和旧版 Mixin 必须在同一把锁下读写租约。
+_LEASE_LOCK = Lock()
+_ACTIVE_LEASES: dict[Path, int] = {}
 
 
 @dataclass(slots=True)
@@ -40,10 +48,13 @@ class MediaCacheStats:
     bytes: int = 0
 
 
-class MediaCacheMixin:
+class _MediaCacheOperations:
+    cache_dir: Path
+    legacy_cache_dir: Path | None = None
+
     _protected_cache_dirs = frozenset({"staged"})
-    _lease_lock = Lock()
-    _active_leases: ClassVar[dict[Path, int]] = {}
+    _lease_lock = _LEASE_LOCK
+    _active_leases: ClassVar[dict[Path, int]] = _ACTIVE_LEASES
 
     @classmethod
     def register_media_path(cls, path: Path | str) -> None:
@@ -105,8 +116,9 @@ class MediaCacheMixin:
             except (OSError, ValueError) as exc:
                 error = exc
         if error is not None:
-            logger.warning(
-                f"[NitterTweets] 删除临时媒体文件失败: path={value}, error={error}"
+            safe_block_log(
+                "warning",
+                f"[NitterTweets] 删除临时媒体文件失败: path={value}, error={error}",
             )
 
     @classmethod
@@ -143,8 +155,9 @@ class MediaCacheMixin:
             key = cls._lease_key(value)
         except (TypeError, ValueError, OSError) as exc:
             result.failed += 1
-            logger.warning(
-                f"[NitterTweets] 无效媒体缓存路径: path={path!r}, error={exc}"
+            safe_block_log(
+                "warning",
+                f"[NitterTweets] 无效媒体缓存路径: path={path!r}, error={exc}",
             )
             return True
 
@@ -168,8 +181,9 @@ class MediaCacheMixin:
             cls._record_removed_media_file(result, value, media)
         if error is not None:
             result.failed += 1
-            logger.warning(
-                f"[NitterTweets] 删除媒体文件失败: path={value}, error={error}"
+            safe_block_log(
+                "warning",
+                f"[NitterTweets] 删除媒体文件失败: path={value}, error={error}",
             )
             # The current sender has released its lease. Keeping the path on
             # the media object lets a later cleanup retry instead of leaking a
@@ -204,10 +218,11 @@ class MediaCacheMixin:
             else:
                 logger.debug(message)
 
-    def clear_cache(self) -> MediaCacheCleanupResult:
-        result = MediaCacheCleanupResult()
+    def _cache_dirs(self) -> Iterator[Path]:
         seen_dirs: set[Path] = set()
         for cache_dir in (self.cache_dir, self.legacy_cache_dir):
+            if cache_dir is None:
+                continue
             cache_dir = Path(cache_dir)
             try:
                 resolved = cache_dir.resolve()
@@ -216,6 +231,11 @@ class MediaCacheMixin:
             if resolved in seen_dirs:
                 continue
             seen_dirs.add(resolved)
+            yield cache_dir
+
+    def clear_cache(self) -> MediaCacheCleanupResult:
+        result = MediaCacheCleanupResult()
+        for cache_dir in self._cache_dirs():
             self._clear_cache_dir(cache_dir, result)
         logger.info(
             "[NitterTweets] 媒体缓存清理完成: "
@@ -229,16 +249,7 @@ class MediaCacheMixin:
     def cache_stats(self) -> MediaCacheStats:
         """只读统计缓存目录存量(不删除、不登记日志);供面板维护区展示。"""
         stats = MediaCacheStats()
-        seen_dirs: set[Path] = set()
-        for cache_dir in (self.cache_dir, self.legacy_cache_dir):
-            cache_dir = Path(cache_dir)
-            try:
-                resolved = cache_dir.resolve()
-            except (OSError, RuntimeError):
-                resolved = cache_dir
-            if resolved in seen_dirs:
-                continue
-            seen_dirs.add(resolved)
+        for cache_dir in self._cache_dirs():
             self._stat_cache_dir(cache_dir, stats)
         return stats
 
@@ -337,8 +348,9 @@ class MediaCacheMixin:
                     result.skipped_dirs += 1
                 else:
                     result.failed += 1
-                logger.warning(
-                    f"[NitterTweets] 清理媒体缓存失败: path={path}, error={exc}"
+                safe_block_log(
+                    "warning",
+                    f"[NitterTweets] 清理媒体缓存失败: path={path}, error={exc}",
                 )
 
     @staticmethod
@@ -364,3 +376,15 @@ class MediaCacheMixin:
             result.removed_videos += 1
         else:
             result.removed_other += 1
+
+
+class MediaCache(_MediaCacheOperations):
+    """普通媒体缓存。目录按实例配置，文件租约按进程共享。"""
+
+    def __init__(self, cache_dir: Path, legacy_cache_dir: Path | None = None):
+        self.cache_dir = cache_dir
+        self.legacy_cache_dir = legacy_cache_dir
+
+
+class MediaCacheMixin(_MediaCacheOperations):
+    """兼容自行设置缓存目录的旧调用方，不接管其构造函数。"""

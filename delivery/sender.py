@@ -2,7 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import copy
+from functools import cached_property, wraps
 
 try:
     from ..shared.delivery_trace import (
@@ -56,18 +60,25 @@ try:
         resolve_send_image_attachments,
         resolve_send_video_attachments,
     )
-    from ..rendering import TweetMessageRenderer
+    from ..rendering import TweetBatch, TweetMessageRenderer
     from ..shared import TweetItem
     from ..shared.observability import safe_block_log
+    from . import sender_capabilities as capabilities
+    from . import sender_helpers as helpers
     from .media_transport import MediaTransportPolicy, TransportConfig, TransportMemo
-    from .outcomes import UNCERTAIN_DELIVERY_WARNING, SendAttempt, SendOutcome
+    from .outcomes import (
+        UNCERTAIN_DELIVERY_WARNING,
+        DeliveryResult,
+        MergedSendOutcome,
+        SendAttempt,
+        SendOutcome,
+        send_chunk_with_receipts,
+    )
     from .platforms import PlatformDeliveryRegistry, PlatformResolver
-    from .sender_capabilities import SenderCapabilitiesMixin
-    from .sender_direct import SenderDirectMixin
-    from .sender_forward import SenderForwardMixin
-    from .sender_helpers import SenderHelpersMixin
-    from .sender_merged import SenderMergedForwardMixin
-    from .sender_transport import SenderTransportMixin
+    from .sender_direct import DirectDeliveryCoordinator
+    from .sender_forward import ForwardDeliveryCoordinator
+    from .sender_merged import MergedForwardCoordinator
+    from .sender_transport import TransportDeliveryCoordinator
 except ImportError:
     from config import (
         config_get,
@@ -77,43 +88,43 @@ except ImportError:
         resolve_send_video_attachments,
     )
     from delivery import (
+        DeliveryResult,
+        MergedSendOutcome,
         PlatformDeliveryRegistry,
         PlatformResolver,
         SendAttempt,
         SendOutcome,
     )
+    from delivery import sender_capabilities as capabilities
+    from delivery import sender_helpers as helpers
     from delivery.media_transport import (
         MediaTransportPolicy,
         TransportConfig,
         TransportMemo,
     )
-    from delivery.outcomes import UNCERTAIN_DELIVERY_WARNING
-    from delivery.sender_capabilities import SenderCapabilitiesMixin
-    from delivery.sender_direct import SenderDirectMixin
-    from delivery.sender_forward import SenderForwardMixin
-    from delivery.sender_helpers import SenderHelpersMixin
-    from delivery.sender_merged import SenderMergedForwardMixin
-    from delivery.sender_transport import SenderTransportMixin
-    from rendering import TweetMessageRenderer
+    from delivery.outcomes import UNCERTAIN_DELIVERY_WARNING, send_chunk_with_receipts
+    from delivery.sender_direct import DirectDeliveryCoordinator
+    from delivery.sender_forward import ForwardDeliveryCoordinator
+    from delivery.sender_merged import MergedForwardCoordinator
+    from delivery.sender_transport import TransportDeliveryCoordinator
+    from rendering import TweetBatch, TweetMessageRenderer
     from shared import TweetItem
     from shared.observability import safe_block_log
 
 
-class TweetSender(
-    SenderCapabilitiesMixin,
-    SenderDirectMixin,
-    SenderForwardMixin,
-    SenderMergedForwardMixin,
-    SenderTransportMixin,
-    SenderHelpersMixin,
-):
+def _delegate_signature(method):
+    """委托沿用协作者的参数签名和注解，保留门面方法自己的名称。"""
+    return wraps(method, assigned=("__doc__", "__annotations__"))
+
+
+class TweetSender:
+    """统一发送门面。协作者按当前实例绑定，浅副本只使用自己的渲染器与媒体开关。"""
+
     FORWARD_TWEET_CHUNK_SIZE = 8
     # When NapCat/OneBot rejects a forward (often retcode 1200 / res_id fail),
     # recursively split the tweet list and retry smaller merges.
     FORWARD_SPLIT_MIN_TWEETS = 1
     UNCERTAIN_DELIVERY_WARNING = UNCERTAIN_DELIVERY_WARNING
-    forward_reject_plain_fallback_enabled: bool = False
-    last_send_rejected: bool = False
 
     def __init__(self, config=None):
         config = config or {}
@@ -124,7 +135,6 @@ class TweetSender(
             config_get(config, "forward_reject_plain_fallback_enabled", False),
             False,
         )
-        self.last_send_rejected = False
         self.send_batch_summary_enabled = parse_config_bool(
             config_get(config, "send_batch_summary_enabled", True),
             True,
@@ -141,6 +151,123 @@ class TweetSender(
         )
         # Instance state, not module-global: keeps parallel senders and tests isolated.
         self.transport_memo = TransportMemo()
+
+    @property
+    def _direct(self) -> DirectDeliveryCoordinator:
+        return DirectDeliveryCoordinator(self)
+
+    @property
+    def _forward(self) -> ForwardDeliveryCoordinator:
+        return ForwardDeliveryCoordinator(self)
+
+    @property
+    def _merged(self) -> MergedForwardCoordinator:
+        return MergedForwardCoordinator(self)
+
+    @property
+    def _transport(self) -> TransportDeliveryCoordinator:
+        return TransportDeliveryCoordinator(self)
+
+    @cached_property
+    def _send_rejection(self) -> ContextVar[bool | None]:
+        # 只存不可变值，子任务继承上下文后也不会改写父任务的状态。
+        return ContextVar("tweet_send_rejected", default=None)
+
+    @property
+    def last_send_rejected(self) -> bool:
+        """发送中只读当前作用域，发送外兼容旧调用方的单次结果断言。"""
+        rejected = self._send_rejection.get()
+        if rejected is None:
+            return self.__dict__.get("_last_send_rejected", False)
+        return rejected
+
+    @last_send_rejected.setter
+    def last_send_rejected(self, value: bool) -> None:
+        if self._send_rejection.get() is None:
+            self._last_send_rejected = bool(value)
+        else:
+            self._send_rejection.set(bool(value))
+
+    @contextmanager
+    def _rejection_scope(self, *, publish: bool = False) -> Iterator[None]:
+        """仅正常结束的公开发送更新兼容值，拆包、异常和取消均恢复外层。"""
+        state = self._send_rejection
+        token = state.set(False)
+        try:
+            yield
+            if publish:
+                self._last_send_rejected = self.last_send_rejected
+        finally:
+            state.reset(token)
+
+    _count_attached_videos = staticmethod(helpers.count_attached_videos)
+    _count_batch_tweets = staticmethod(helpers.count_batch_tweets)
+    _has_attached_videos = staticmethod(helpers.has_attached_videos)
+    _has_attached_images = staticmethod(helpers.has_attached_images)
+    _notify_sent_progress = staticmethod(helpers.notify_sent_progress)
+    _notify_delivered = staticmethod(helpers.notify_delivered)
+    _send_chunked_bool = staticmethod(helpers.send_chunked_bool)
+    _status_ids_from_tweets = staticmethod(helpers.status_ids_from_tweets)
+    _dedupe_status_ids = staticmethod(helpers.dedupe_status_ids)
+    _normalized_delivery_status = staticmethod(helpers.normalized_delivery_status)
+    _batches_without_status_ids = staticmethod(helpers.batches_without_status_ids)
+
+    @classmethod
+    def event_target(cls, event) -> str:
+        return cls._event_target(event)
+
+    @classmethod
+    def _event_target(cls, event) -> str:
+        return helpers.event_target(event, cls._event_platform)
+
+    def _merged_forward_has_video(self, batches: list[TweetBatch]) -> bool:
+        return helpers.merged_forward_has_video(batches, self.send_video_attachments)
+
+    def _should_use_merge_for_count(self, tweet_count: int) -> bool:
+        return helpers.should_use_merge_for_count(
+            tweet_count, self.merge_tweet_threshold
+        )
+
+    def _should_chunk_forward_tweets(self, tweet_count: int) -> bool:
+        return helpers.should_chunk_forward_tweets(
+            tweet_count, self.FORWARD_TWEET_CHUNK_SIZE
+        )
+
+    def _split_tweets_for_forward_retry(
+        self, tweets: list[TweetItem]
+    ) -> list[list[TweetItem]] | None:
+        return helpers.split_tweets_for_forward_retry(
+            tweets, self.FORWARD_SPLIT_MIN_TWEETS
+        )
+
+    def _tweet_chunks(self, tweets: list[TweetItem]) -> list[list[TweetItem]]:
+        return helpers.tweet_chunks(tweets, self.FORWARD_TWEET_CHUNK_SIZE)
+
+    @classmethod
+    def _status_ids_from_batches(cls, batches: list[TweetBatch]) -> tuple[str, ...]:
+        ids: list[str] = []
+        for _username, _instance, tweets in batches:
+            ids.extend(cls._status_ids_from_tweets(tweets))
+        return tuple(ids)
+
+    def _batch_chunks(self, batches: list[TweetBatch]) -> list[list[TweetBatch]]:
+        return helpers.batch_chunks(
+            batches, self.FORWARD_TWEET_CHUNK_SIZE, self._tweet_chunks
+        )
+
+    def _split_batches_for_forward_retry(
+        self, batches: list[TweetBatch]
+    ) -> list[list[TweetBatch]] | None:
+        return helpers.split_batches_for_forward_retry(
+            batches, self.FORWARD_SPLIT_MIN_TWEETS, self._count_batch_tweets(batches)
+        )
+
+    @classmethod
+    def _merged_replay_uncertain(cls, outcome: MergedSendOutcome) -> bool:
+        return (
+            outcome.mode == "uncertain_delivery"
+            or cls._normalized_delivery_status(outcome) == "uncertain"
+        )
 
     @staticmethod
     def resolve_link_style(platform_name: str = "") -> str:
@@ -190,11 +317,7 @@ class TweetSender(
         on_sent_progress=None,
         force_media: bool = False,
     ) -> bool:
-        self.last_send_rejected = False
-        sender = self._sender_for_media(force_media)
-        if sender is not self:
-            sender.last_send_rejected = False
-        accepted = await sender._send_with_current_media_flags(
+        result = await self.send_with_result(
             event,
             username,
             instance,
@@ -207,10 +330,44 @@ class TweetSender(
             hide_original_when_translated=hide_original_when_translated,
             link_style=link_style,
             on_sent_progress=on_sent_progress,
+            force_media=force_media,
         )
-        if sender is not self:
-            self.last_send_rejected = sender.last_send_rejected
-        return accepted
+        return bool(result.accepted)
+
+    async def send_with_result(
+        self,
+        event,
+        username: str,
+        instance: str,
+        tweets: list[TweetItem],
+        notices: list[str] | None = None,
+        header_text: str = "",
+        tweet_start_index: int = 1,
+        media_only: bool = False,
+        omit_status_url: bool = True,
+        hide_original_when_translated: bool = False,
+        link_style: str = "plain",
+        on_sent_progress=None,
+        force_media: bool = False,
+    ) -> DeliveryResult:
+        # 先建立作用域，强制媒体的浅副本与原 sender 共用本次调用的 ContextVar。
+        with self._rejection_scope(publish=True):
+            sender = self._sender_for_media(force_media)
+            accepted = await sender._send_with_current_media_flags(
+                event,
+                username,
+                instance,
+                tweets,
+                notices=notices,
+                header_text=header_text,
+                tweet_start_index=tweet_start_index,
+                media_only=media_only,
+                omit_status_url=omit_status_url,
+                hide_original_when_translated=hide_original_when_translated,
+                link_style=link_style,
+                on_sent_progress=on_sent_progress,
+            )
+            return DeliveryResult(bool(accepted), self.last_send_rejected)
 
     async def _send_with_current_media_flags(
         self,
@@ -227,7 +384,6 @@ class TweetSender(
         link_style: str = "plain",
         on_sent_progress=None,
     ) -> bool:
-        self.last_send_rejected = False
         sent_count = 0
         total = len(tweets)
 
@@ -303,6 +459,53 @@ class TweetSender(
             record_delivered(total - sent_count)
         return accepted
 
+    def supports_merged_forward_for_umo(self, context, umo: str) -> bool:
+        return self._delivery_adapter_for_umo(context, umo).supports_merged_forward
+
+    def _delivery_adapter_for_umo(self, context, umo: str):
+        profile = self.platform_resolver.from_umo(context, umo)
+        return self.delivery_registry.adapter_for(self, profile)
+
+    def _delivery_adapter_for_event(self, event):
+        profile = self.platform_resolver.from_event(event)
+        return self.delivery_registry.adapter_for(self, profile)
+
+    @classmethod
+    def _should_split_direct_videos_for_umo(cls, context, umo: str) -> bool:
+        return capabilities.should_split_direct_videos_for_umo(context, umo)
+
+    @classmethod
+    def _should_split_direct_videos_for_event(cls, event) -> bool:
+        return capabilities.should_split_direct_videos_for_event(event)
+
+    @classmethod
+    def _platform_inst_from_context(cls, context, platform_id: str):
+        return capabilities.platform_inst_from_context(context, platform_id)
+
+    @classmethod
+    def _event_platform(cls, event) -> str:
+        return capabilities.event_platform(event)
+
+    async def _send_onebot_forward(self, event, raw_nodes: list[dict]) -> bool:
+        return await capabilities.send_onebot_forward(
+            self._delivery_adapter_for_event(event), event, raw_nodes
+        )
+
+    async def _send_onebot_umo_forward(
+        self,
+        context,
+        umo: str,
+        raw_nodes: list[dict],
+        label: str,
+    ) -> SendAttempt:
+        return await capabilities.send_onebot_umo_forward(
+            self._delivery_adapter_for_umo(context, umo), context, umo, raw_nodes, label
+        )
+
+    @classmethod
+    def _onebot_call_action_for_umo(cls, context, umo: str):
+        return capabilities.onebot_call_action_for_umo(context, umo)
+
     def should_merge_for_event(self, event, tweet_count: int) -> bool:
         return self._delivery_adapter_for_event(
             event
@@ -324,8 +527,51 @@ class TweetSender(
         hide_original_when_translated: bool = False,
         link_style: str = "plain",
     ) -> bool:
-        return (
-            await self.send_to_umo_with_outcome(
+        result = await self.send_to_umo_with_result(
+            context,
+            umo,
+            username,
+            instance,
+            tweets,
+            group_label=group_label,
+            header_text=header_text,
+            batch_summary=batch_summary,
+            tweet_start_index=tweet_start_index,
+            media_only=media_only,
+            omit_status_url=omit_status_url,
+            hide_original_when_translated=hide_original_when_translated,
+            link_style=link_style,
+        )
+        return bool(result.accepted)
+
+    async def send_to_target(self, context, target: str, *args, **kwargs) -> bool:
+        result = await self.send_to_target_with_result(context, target, *args, **kwargs)
+        return bool(result.accepted)
+
+    async def send_to_target_with_result(
+        self, context, target: str, *args, **kwargs
+    ) -> DeliveryResult:
+        """主动发送的 target 为完整 UMO，其余参数与 send_to_umo 相同。"""
+        return await self.send_to_umo_with_result(context, target, *args, **kwargs)
+
+    async def send_to_umo_with_result(
+        self,
+        context,
+        umo: str,
+        username: str,
+        instance: str,
+        tweets: list[TweetItem],
+        group_label: str = "",
+        header_text: str = "",
+        batch_summary: str = "",
+        tweet_start_index: int = 1,
+        media_only: bool = False,
+        omit_status_url: bool = True,
+        hide_original_when_translated: bool = False,
+        link_style: str = "plain",
+    ) -> DeliveryResult:
+        with self._rejection_scope(publish=True):
+            outcome = await self._send_to_umo(
                 context,
                 umo,
                 username,
@@ -340,9 +586,8 @@ class TweetSender(
                 hide_original_when_translated=hide_original_when_translated,
                 link_style=link_style,
             )
-        ).success
+            return DeliveryResult(bool(outcome.success), self.last_send_rejected)
 
-    @log_delivery_result
     async def send_to_umo_with_outcome(
         self,
         context,
@@ -359,6 +604,27 @@ class TweetSender(
         hide_original_when_translated: bool = False,
         link_style: str = "plain",
     ) -> SendOutcome:
+        with self._rejection_scope(publish=True):
+            return await self._send_to_umo(
+                context,
+                umo,
+                username,
+                instance,
+                tweets,
+                group_label=group_label,
+                header_text=header_text,
+                batch_summary=batch_summary,
+                tweet_start_index=tweet_start_index,
+                media_only=media_only,
+                omit_status_url=omit_status_url,
+                hide_original_when_translated=hide_original_when_translated,
+                link_style=link_style,
+            )
+
+    @log_delivery_result
+    async def _send_to_umo(
+        self, context, umo, username, instance, tweets, *, link_style, **options
+    ) -> SendOutcome:
         adapter = self._delivery_adapter_for_umo(context, umo)
         if link_style == "plain":
             link_style = self.resolve_link_style(getattr(adapter, "name", ""))
@@ -367,59 +633,201 @@ class TweetSender(
         )
         record_route(adapter, merged)
         if not merged:
-            return await self._send_direct_to_umo(
-                context,
-                umo,
-                username,
-                instance,
-                tweets,
-                group_label=group_label,
-                header_text=header_text,
-                batch_summary=batch_summary,
-                tweet_start_index=tweet_start_index,
-                media_only=media_only,
-                omit_status_url=omit_status_url,
-                hide_original_when_translated=hide_original_when_translated,
-                link_style=link_style,
-            )
-
-        if self._should_chunk_forward_tweets(len(tweets)):
-            return await self._send_forward_chunks_to_umo(
-                context,
-                umo,
-                username,
-                instance,
-                tweets,
-                group_label=group_label,
-                header_text=header_text,
-                batch_summary=batch_summary,
-                tweet_start_index=tweet_start_index,
-                media_only=media_only,
-                omit_status_url=omit_status_url,
-                hide_original_when_translated=hide_original_when_translated,
-                link_style=link_style,
-            )
-
-        return await self._send_forward_chunk_to_umo(
-            context,
-            umo,
-            username,
-            instance,
-            tweets,
-            group_label=group_label,
-            header_text=header_text,
-            batch_summary=batch_summary,
-            tweet_start_index=tweet_start_index,
-            media_only=media_only,
-            omit_status_url=omit_status_url,
-            hide_original_when_translated=hide_original_when_translated,
-            link_style=link_style,
+            send = self._send_direct_to_umo
+        elif self._should_chunk_forward_tweets(len(tweets)):
+            send = self._send_forward_chunks_to_umo
+        else:
+            send = self._send_forward_chunk_to_umo
+        return await send(
+            context, umo, username, instance, tweets, link_style=link_style, **options
         )
+
+    @log_delivery_result
+    async def send_merged_to_umo(
+        self,
+        context,
+        umo: str,
+        batches: list[TweetBatch],
+        group_label: str = "",
+        batch_summary: str = "",
+        media_only: bool = False,
+        omit_status_url: bool = True,
+        hide_original_when_translated: bool = False,
+        link_style: str = "plain",
+        *,
+        replay: bool = False,
+    ) -> MergedSendOutcome:
+        with self._rejection_scope(publish=True):
+            adapter = self._delivery_adapter_for_umo(context, umo)
+            if link_style == "plain":
+                link_style = self.resolve_link_style(getattr(adapter, "name", ""))
+            tweet_count = self._count_batch_tweets(batches)
+            merged = (
+                adapter.supports_merged_forward
+                and self._should_use_merge_for_count(tweet_count)
+            )
+            record_route(adapter, merged)
+            if not merged:
+                return await self._send_merged_direct_to_umo(
+                    context,
+                    umo,
+                    batches,
+                    group_label,
+                    batch_summary,
+                    media_only=media_only,
+                    omit_status_url=omit_status_url,
+                    hide_original_when_translated=hide_original_when_translated,
+                    link_style=link_style,
+                )
+
+            return await self._send_merged_forward_to_umo(
+                context,
+                umo,
+                batches,
+                group_label,
+                batch_summary,
+                media_only=media_only,
+                omit_status_url=omit_status_url,
+                hide_original_when_translated=hide_original_when_translated,
+                link_style=link_style,
+                replay=replay,
+                tweet_count=tweet_count,
+            )
+
+    @_delegate_signature(send_merged_to_umo)
+    async def send_merged_to_umo_with_outcome(
+        self, *args, **kwargs
+    ) -> MergedSendOutcome:
+        return await self.send_merged_to_umo(*args, **kwargs)
+
+    async def _send_merged_forward_to_umo(
+        self,
+        context,
+        umo: str,
+        batches: list[TweetBatch],
+        group_label: str = "",
+        batch_summary: str = "",
+        *,
+        tweet_count: int | None = None,
+        **options,
+    ) -> MergedSendOutcome:
+        if tweet_count is None:
+            tweet_count = self._count_batch_tweets(batches)
+        send = (
+            self._send_merged_forward_chunks_to_umo
+            if self._should_chunk_forward_tweets(tweet_count)
+            else self._send_merged_forward_chunk_to_umo
+        )
+        return await send(context, umo, batches, group_label, batch_summary, **options)
 
     async def send_summary_to_umo(self, context, umo: str, summary: str) -> SendOutcome:
-        return await self._delivery_adapter_for_umo(context, umo).send_summary_to_umo(
-            context, umo, summary
+        with self._rejection_scope(publish=True):
+            adapter = self._delivery_adapter_for_umo(context, umo)
+            return await adapter.send_summary_to_umo(context, umo, summary)
+
+    async def _send_umo_chunk(self, status_ids: tuple[str, ...], send):
+        # 主动发送仍由原回执协议结算。只汇总拒收标记，不改写调度器使用的 outcome。
+        with self._rejection_scope():
+            outcome = await send_chunk_with_receipts(status_ids, send)
+            rejected = self.last_send_rejected
+        if rejected:
+            self.last_send_rejected = True
+        return outcome
+
+    @_delegate_signature(DirectDeliveryCoordinator.send_event)
+    async def _send_direct_event(self, *args, **kwargs) -> bool:
+        return await self._direct.send_event(*args, **kwargs)
+
+    @_delegate_signature(DirectDeliveryCoordinator.send_default_event)
+    async def _send_default_direct_event(self, *args, **kwargs) -> bool:
+        return await self._direct.send_default_event(*args, **kwargs)
+
+    @_delegate_signature(DirectDeliveryCoordinator.send_to_umo)
+    async def _send_direct_to_umo(self, *args, **kwargs) -> SendOutcome:
+        return await self._direct.send_to_umo(*args, **kwargs)
+
+    @_delegate_signature(DirectDeliveryCoordinator.send_default_to_umo)
+    async def _send_default_direct_to_umo(self, *args, **kwargs) -> SendOutcome:
+        return await self._direct.send_default_to_umo(*args, **kwargs)
+
+    @_delegate_signature(DirectDeliveryCoordinator.send_merged_to_umo)
+    async def _send_merged_direct_to_umo(self, *args, **kwargs) -> MergedSendOutcome:
+        return await self._direct.send_merged_to_umo(*args, **kwargs)
+
+    def _classify_forward_send_exception(
+        self,
+        exc: Exception,
+        label: str,
+        target: str,
+        *,
+        tweet_count: int | None = None,
+    ) -> str:
+        return self._forward.classify_exception(
+            exc, label, target, tweet_count=tweet_count
         )
+
+    @_delegate_signature(ForwardDeliveryCoordinator.send_event_part)
+    async def _send_event_forward_part(self, *args, **kwargs) -> DeliveryResult:
+        return await self._forward.send_event_part(*args, **kwargs)
+
+    @_delegate_signature(ForwardDeliveryCoordinator.send_event_chunks)
+    async def _send_event_forward_chunks(self, *args, **kwargs) -> bool:
+        return await self._forward.send_event_chunks(*args, **kwargs)
+
+    @_delegate_signature(ForwardDeliveryCoordinator.send_event_chunk)
+    async def _send_event_forward_chunk(self, *args, **kwargs) -> bool:
+        return await self._forward.send_event_chunk(*args, **kwargs)
+
+    @_delegate_signature(ForwardDeliveryCoordinator.send_chunks_to_umo)
+    async def _send_forward_chunks_to_umo(self, *args, **kwargs) -> SendOutcome:
+        return await self._forward.send_chunks_to_umo(*args, **kwargs)
+
+    @_delegate_signature(ForwardDeliveryCoordinator.send_chunk_to_umo)
+    async def _send_forward_chunk_to_umo(self, *args, **kwargs) -> SendOutcome:
+        return await self._forward.send_chunk_to_umo(*args, **kwargs)
+
+    @_delegate_signature(MergedForwardCoordinator.send_chunks_to_umo)
+    async def _send_merged_forward_chunks_to_umo(
+        self, *args, **kwargs
+    ) -> MergedSendOutcome:
+        return await self._merged.send_chunks_to_umo(*args, **kwargs)
+
+    @_delegate_signature(MergedForwardCoordinator.send_chunk_to_umo)
+    async def _send_merged_forward_chunk_to_umo(
+        self, *args, **kwargs
+    ) -> MergedSendOutcome:
+        return await self._merged.send_chunk_to_umo(*args, **kwargs)
+
+    def _forward_transport_ladder(self, adapter, tweets) -> tuple[str, ...]:
+        return self._transport.forward_ladder(adapter, tweets)
+
+    async def _forward_segment_builder(self, tweets, encoding: str):
+        return await self._transport.segment_builder(tweets, encoding)
+
+    async def _collect_base64_payloads(self, tweets) -> dict[str, str]:
+        return await self._transport.collect_base64_payloads(tweets)
+
+    async def _retry_forward_with_transport(
+        self,
+        adapter_factory,
+        tweets,
+        *,
+        rebuild_and_send,
+        last_error=None,
+        last_attempt=None,
+    ):
+        return await self._transport.retry_forward(
+            adapter_factory,
+            tweets,
+            rebuild_and_send=rebuild_and_send,
+            last_error=last_error,
+            last_attempt=last_attempt,
+        )
+
+    async def _send_umo_chain(
+        self, context, umo: str, chain: MessageChain, label: str
+    ) -> SendAttempt:
+        return await self._send_context_message(context, umo, chain, label)
 
     async def _send_context_message(
         self,

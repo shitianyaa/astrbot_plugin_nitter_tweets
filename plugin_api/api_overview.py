@@ -18,6 +18,7 @@ try:
         resolve_send_image_attachments,
         resolve_send_video_attachments,
     )
+    from ..media_support.routing import backend_supports_sensitive_filter
     from ..scheduler import ScheduleGroup
     from ..shared import format_subscription_count, safe_block_log
 except ImportError:
@@ -28,6 +29,7 @@ except ImportError:
         resolve_send_image_attachments,
         resolve_send_video_attachments,
     )
+    from media_support.routing import backend_supports_sensitive_filter
     from scheduler import ScheduleGroup
     from shared import format_subscription_count, safe_block_log
 
@@ -454,7 +456,8 @@ class WebAPIOverviewMixin:
             "filter_reposts_enabled": group_filter_reposts_enabled,
             "filter_sensitive_enabled": group.filter_sensitive_enabled,
             "filter_sensitive_available": (
-                group.is_blogger_group and self.scheduler.fetch_backend != "nitter"
+                group.is_blogger_group
+                and backend_supports_sensitive_filter(self.scheduler.fetch_backend)
             ),
             "filter_plain_text_enabled": group.filter_plain_text_enabled,
             "media_only_enabled": group.media_only_mode,

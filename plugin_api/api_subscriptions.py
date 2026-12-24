@@ -8,153 +8,80 @@ from __future__ import annotations
 from typing import Any
 
 try:
-    from ..config.subscriptions import (
-        ensure_default_import_group,
-        normalize_import_username,
-        set_import_group_users,
-        sync_import_config_groups,
-    )
+    from ..config.subscriptions import default_import_group
     from ..scheduler import ScheduleGroup
+    from ..scheduler.subscriptions import change_subscriptions_locked
+    from ..shared.scheduler_access import check_lock
 except ImportError:
-    from config.subscriptions import (
-        ensure_default_import_group,
-        normalize_import_username,
-        set_import_group_users,
-        sync_import_config_groups,
-    )
+    from config.subscriptions import default_import_group
     from scheduler import ScheduleGroup
+    from scheduler.subscriptions import change_subscriptions_locked
+    from shared.scheduler_access import check_lock
 
 
 class WebAPISubscriptionsMixin:
     """subscriptions 批量维护。"""
 
     async def import_subscriptions(self, data: dict[str, Any]) -> dict[str, Any]:
-        entries = self._subscription_entries(data)
-        if not entries:
-            return self._error("请填写要导入的关注账号")
-
-        group, error = self._subscription_group(data)
-        if error:
-            return self._error(error)
-
-        existing_users = list(group.users)
-        seen = {user.lower() for user in existing_users}
-        added: list[str] = []
-        duplicates: list[str] = []
-        invalid: list[str] = []
-
-        for raw in entries:
-            username = normalize_import_username(raw)
-            if not username:
-                invalid.append(raw)
-                continue
-            key = username.lower()
-            if key in seen:
-                duplicates.append(raw)
-                continue
-            seen.add(key)
-            added.append(username)
-
-        if added:
-            set_import_group_users(
-                self.config,
-                self.scheduler.config_reader,
-                group,
-                [*existing_users, *added],
-            )
-            save_error = self._save_config()
-            sync_error = await sync_import_config_groups(self.scheduler)
-        else:
-            save_error = ""
-            sync_error = ""
-
-        return self._ok(
-            message=self._subscription_message(
-                "导入", bool(added), save_error, sync_error
-            ),
-            summary={
-                "group": self._group_payload_label(group),
-                "input_count": len(entries),
-                "added": added,
-                "duplicates": duplicates,
-                "invalid": invalid,
-                "total_after": len(existing_users) + len(added),
-                "saved": bool(added),
-                "save_error": save_error,
-                "sync_error": sync_error,
-            },
-        )
+        return await self._change_subscriptions(data, delete=False)
 
     async def delete_subscriptions(self, data: dict[str, Any]) -> dict[str, Any]:
+        return await self._change_subscriptions(data, delete=True)
+
+    async def _change_subscriptions(
+        self, data: dict[str, Any], *, delete: bool
+    ) -> dict[str, Any]:
+        action = "删除" if delete else "导入"
         entries = self._subscription_entries(data)
         if not entries:
-            return self._error("请填写要删除的关注账号")
-        if len(entries) > 50:
+            return self._error(f"请填写要{action}的关注账号")
+        if delete and len(entries) > 50:
             return self._error(
                 f"单次最多删除 50 个关注账号，本次输入 {len(entries)} 个"
             )
 
-        group, error = self._subscription_group(data)
-        if error:
-            return self._error(error)
-
-        existing_users = list(group.users)
-        existing_by_key = {user.lower(): user for user in existing_users}
-        delete_keys: set[str] = set()
-        requested: list[str] = []
-        duplicates: list[str] = []
-        invalid: list[str] = []
-
-        for raw in entries:
-            username = normalize_import_username(raw)
-            if not username:
-                invalid.append(raw)
-                continue
-            key = username.lower()
-            if key in delete_keys:
-                duplicates.append(raw)
-                continue
-            delete_keys.add(key)
-            requested.append(username)
-
-        removed = [
-            existing_by_key[user.lower()]
-            for user in requested
-            if user.lower() in existing_by_key
-        ]
-        missing = [user for user in requested if user.lower() not in existing_by_key]
-        remaining = [user for user in existing_users if user.lower() not in delete_keys]
-
-        if removed:
-            set_import_group_users(
-                self.config,
-                self.scheduler.config_reader,
-                group,
-                remaining,
+        async with check_lock(self.scheduler):
+            group, error = self._subscription_group(data)
+            if group is None:
+                return self._error(error)
+            if not group.is_blogger_group:
+                return self._error("仅博主分组支持导入或删除关注账号")
+            change = await change_subscriptions_locked(
+                self.config, self.scheduler, group, entries, delete=delete
             )
-            save_error = self._save_config()
-            sync_error = await sync_import_config_groups(self.scheduler)
-        else:
-            save_error = ""
-            sync_error = ""
+            if change.saved:
+                # The label includes the account count, even if SQLite sync failed.
+                group = (
+                    self.scheduler.config_reader.schedule_group(
+                        group.group_id, log_invalid_targets=False
+                    )
+                    or group
+                )
 
-        return self._ok(
-            message=self._subscription_message(
-                "删除", bool(removed), save_error, sync_error
-            ),
-            summary={
-                "group": self._group_payload_label(group),
-                "input_count": len(entries),
-                "removed": removed,
-                "missing": missing,
-                "duplicates": duplicates,
-                "invalid": invalid,
-                "total_after": len(remaining),
-                "saved": bool(removed),
-                "save_error": save_error,
-                "sync_error": sync_error,
-            },
-        )
+        summary = {
+            "group": self._group_payload_label(group),
+            "input_count": len(entries),
+            "duplicates": change.duplicates,
+            "invalid": change.invalid,
+            "total_after": change.total_after,
+            "saved": change.saved,
+            "save_error": change.save_error,
+            "sync_error": change.sync_error,
+        }
+        if delete:
+            summary.update(removed=change.affected, missing=change.missing)
+        else:
+            summary["added"] = change.affected
+        if change.save_error:
+            message = f"配置保存失败，已回滚本次{action}：{change.save_error}"
+            return {**self._error(message), "message": message, "summary": summary}
+        if change.sync_error:
+            message = f"{action}完成，配置已保存，但数据库同步失败：{change.sync_error}"
+        elif change.saved:
+            message = f"{action}完成"
+        else:
+            message = f"{action}完成，配置未改动"
+        return self._ok(message=message, summary=summary)
 
     def _subscription_group(
         self, data: dict[str, Any]
@@ -164,28 +91,10 @@ class WebAPISubscriptionsMixin:
         )
         if group_id:
             return self._resolve_group(group_id)
-        return ensure_default_import_group(
-            self.config,
-            self.scheduler.config_reader,
-        ), ""
+        return default_import_group(self.scheduler.config_reader), ""
 
     def _subscription_entries(self, data: dict[str, Any]) -> list[str]:
         raw = data.get("entries", data.get("users", ""))
         if isinstance(raw, list):
             return [str(item).strip() for item in raw if str(item).strip()]
         return [item.strip() for item in str(raw or "").split(",") if item.strip()]
-
-    @staticmethod
-    def _subscription_message(
-        action: str,
-        changed: bool,
-        save_error: str = "",
-        sync_error: str = "",
-    ) -> str:
-        if not changed:
-            return f"{action}完成，配置未改动"
-        if save_error:
-            return f"{action}完成，但配置保存失败：{save_error}"
-        if sync_error:
-            return f"{action}完成，但数据库同步失败：{sync_error}"
-        return f"{action}完成"

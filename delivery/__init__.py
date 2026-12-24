@@ -2,7 +2,7 @@ from .base import DeliveryAdapter
 from .default import DefaultDeliveryAdapter
 from .lark import LarkDeliveryAdapter
 from .onebot import OneBotDeliveryAdapter
-from .outcomes import MergedSendOutcome, SendAttempt, SendOutcome
+from .outcomes import DeliveryResult, MergedSendOutcome, SendAttempt, SendOutcome
 from .platforms import (
     PlatformDeliveryRegistry,
     PlatformProfile,
@@ -17,6 +17,7 @@ from .telegram import TelegramDeliveryAdapter
 __all__ = [
     "DefaultDeliveryAdapter",
     "DeliveryAdapter",
+    "DeliveryResult",
     "LarkDeliveryAdapter",
     "MergedSendOutcome",
     "OneBotDeliveryAdapter",

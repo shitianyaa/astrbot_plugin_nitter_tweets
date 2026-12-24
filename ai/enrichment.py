@@ -246,17 +246,7 @@ class TweetTranslator:
     @staticmethod
     def _load_prompt(config) -> str:
         prompt = str(config_get(config, "translate_prompt", "") or "").strip()
-        if prompt:
-            return prompt
-        old_system = str(
-            config_get(config, "translate_system_prompt", "") or ""
-        ).strip()
-        old_template = str(
-            config_get(config, "translate_prompt_template", "") or ""
-        ).strip()
-        if old_system or old_template:
-            return "\n\n".join(p for p in (old_system, old_template) if p).strip()
-        return DEFAULT_TRANSLATE_PROMPT
+        return prompt or DEFAULT_TRANSLATE_PROMPT
 
     @staticmethod
     def _clean(text: str) -> str:

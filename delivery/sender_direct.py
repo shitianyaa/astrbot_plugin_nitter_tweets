@@ -1,9 +1,16 @@
-"""直发路径：事件直发、UMO 直发和多账号合并直发降级。
-
-`TweetSender` 的 mixin：只通过 `self` / `cls` 协作，不 import 宿主类。
-"""
+"""直发路径：事件直发、UMO 直发和多账号合并直发降级。"""
 
 from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    try:
+        from .sender import TweetSender
+    except ImportError:
+        from delivery.sender import TweetSender
+
 
 try:
     from ..shared.observability import safe_block_log
@@ -38,10 +45,13 @@ except ImportError:
     from shared import TweetItem
 
 
-class SenderDirectMixin:
+@dataclass(frozen=True, slots=True)
+class DirectDeliveryCoordinator:
     """不走合并转发的发送路径。"""
 
-    async def _send_direct_event(
+    sender: TweetSender
+
+    async def send_event(
         self,
         event,
         username: str,
@@ -55,7 +65,8 @@ class SenderDirectMixin:
         hide_original_when_translated: bool = False,
         link_style: str = "plain",
     ) -> bool:
-        return await self._delivery_adapter_for_event(event).send_event(
+        sender = self.sender
+        return await sender._delivery_adapter_for_event(event).send_event(
             event,
             username,
             instance,
@@ -69,7 +80,7 @@ class SenderDirectMixin:
             link_style=link_style,
         )
 
-    async def _send_default_direct_event(
+    async def send_default_event(
         self,
         event,
         username: str,
@@ -83,8 +94,9 @@ class SenderDirectMixin:
         hide_original_when_translated: bool = False,
         link_style: str = "plain",
     ) -> bool:
-        profile = self.platform_resolver.from_event(event)
-        return await DefaultDeliveryAdapter(self, profile).send_event(
+        sender = self.sender
+        profile = sender.platform_resolver.from_event(event)
+        return await DefaultDeliveryAdapter(sender, profile).send_event(
             event,
             username,
             instance,
@@ -98,7 +110,7 @@ class SenderDirectMixin:
             link_style=link_style,
         )
 
-    async def _send_direct_to_umo(
+    async def send_to_umo(
         self,
         context,
         umo: str,
@@ -114,7 +126,8 @@ class SenderDirectMixin:
         hide_original_when_translated: bool = False,
         link_style: str = "plain",
     ) -> SendOutcome:
-        adapter = self._delivery_adapter_for_umo(context, umo)
+        sender = self.sender
+        adapter = sender._delivery_adapter_for_umo(context, umo)
         record_route(adapter, False)
         return await adapter.send_to_umo(
             context,
@@ -132,7 +145,7 @@ class SenderDirectMixin:
             link_style=link_style,
         )
 
-    async def _send_default_direct_to_umo(
+    async def send_default_to_umo(
         self,
         context,
         umo: str,
@@ -148,8 +161,9 @@ class SenderDirectMixin:
         hide_original_when_translated: bool = False,
         link_style: str = "plain",
     ) -> SendOutcome:
-        profile = self.platform_resolver.from_umo(context, umo)
-        return await DefaultDeliveryAdapter(self, profile).send_to_umo(
+        sender = self.sender
+        profile = sender.platform_resolver.from_umo(context, umo)
+        return await DefaultDeliveryAdapter(sender, profile).send_to_umo(
             context,
             umo,
             username,
@@ -165,7 +179,7 @@ class SenderDirectMixin:
             link_style=link_style,
         )
 
-    async def _send_merged_direct_to_umo(
+    async def send_merged_to_umo(
         self,
         context,
         umo: str,
@@ -178,12 +192,13 @@ class SenderDirectMixin:
         hide_original_when_translated: bool = False,
         link_style: str = "plain",
     ) -> MergedSendOutcome:
-        omitted_videos = self._count_attached_videos(batches)
-        attempt = await self._send_context_message(
+        sender = self.sender
+        omitted_videos = sender._count_attached_videos(batches)
+        attempt = await sender._send_context_message(
             context,
             umo,
             build_message_chain(
-                self.renderer.build_merged_direct_components(
+                sender.renderer.build_merged_direct_components(
                     batches,
                     start_index=tweet_start_index,
                     group_label=group_label,
@@ -220,11 +235,11 @@ class SenderDirectMixin:
             )
 
         if omitted_videos:
-            retry_attempt = await self._send_context_message(
+            retry_attempt = await sender._send_context_message(
                 context,
                 umo,
                 build_message_chain(
-                    self.renderer.build_merged_direct_components(
+                    sender.renderer.build_merged_direct_components(
                         batches,
                         start_index=tweet_start_index,
                         exclude_videos=True,
@@ -267,13 +282,13 @@ class SenderDirectMixin:
             attempt = retry_attempt
 
         record_plain_fallback()
-        fallback = await self._send_context_message(
+        fallback = await sender._send_context_message(
             context,
             umo,
             build_message_chain(
                 [
                     Plain(
-                        self.renderer.format_merged_plain(
+                        sender.renderer.format_merged_plain(
                             batches,
                             start_index=tweet_start_index,
                             group_label=group_label,

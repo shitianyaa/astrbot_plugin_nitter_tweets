@@ -1,20 +1,29 @@
-"""Release safety tests never call GitHub or mutate real release state."""
+"""发版门禁、打包和帮助图测试，隔离 GitHub 与实际发布状态。"""
 
 from __future__ import annotations
 
+import ast
+import base64
+import html
 import re
 import subprocess
 import time
+import unicodedata
 import zipfile
 from datetime import date
+from html.parser import HTMLParser
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
+import pyromark
 import pytest
 import yaml
+from PIL import Image
 
-from scripts.check import runtime_contracts
 from scripts import reuse_pr_gate
+from scripts.check import _check_runtime_tree, runtime_contracts
 from scripts.release import (
+    PLUGIN,
     GitHub,
     ReleaseInfo,
     build_archive,
@@ -23,6 +32,8 @@ from scripts.release import (
     release_info,
 )
 from scripts.reuse_pr_gate import WORKFLOW, passing_pr_gate
+
+# 发版门禁与构建工具
 
 ROOT = Path(__file__).resolve().parents[1]
 SHA = "a" * 40
@@ -213,12 +224,23 @@ def test_empty_notes_rejected(tmp_path):
         release_info(root)
 
 
-def test_package_is_deterministic_and_excludes_untracked_cache(tmp_path, monkeypatch):
+@pytest.fixture(scope="module")
+def workspace_archive(tmp_path_factory):
+    return build_archive(ROOT, tmp_path_factory.mktemp("workspace"))
+
+
+@pytest.fixture(scope="module")
+def head_archive(tmp_path_factory):
+    return build_archive(ROOT, tmp_path_factory.mktemp("head"), ref="HEAD")
+
+
+def test_package_is_deterministic_and_excludes_untracked_cache(
+    workspace_archive, tmp_path, monkeypatch
+):
     monkeypatch.chdir(tmp_path)
-    first = build_archive(ROOT, Path("first"))
-    second = build_archive(ROOT, tmp_path / "second")
-    assert first.read_bytes() == second.read_bytes()
-    with zipfile.ZipFile(first) as archive:
+    second = build_archive(ROOT, Path("second"))
+    assert workspace_archive.read_bytes() == second.read_bytes()
+    with zipfile.ZipFile(second) as archive:
         names = archive.namelist()
         assert any(name.endswith("/main.py") for name in names)
         assert any(name.endswith("/pages/dashboard/boot.js") for name in names)
@@ -226,20 +248,38 @@ def test_package_is_deterministic_and_excludes_untracked_cache(tmp_path, monkeyp
             "__pycache__" in name or "/tests/" in name or name.endswith(".pyc")
             for name in names
         )
-    package_smoke(first, first.parent)
+    package_smoke(second, second.parent)
 
 
-def test_packaged_tree_uses_ref_not_dirty_working_bytes(tmp_path):
-    ref = (
-        subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD"])
-        .decode()
-        .strip()
-    )
-    archive = build_archive(ROOT, tmp_path, ref=ref)
+@pytest.mark.parametrize("fixture", ["workspace_archive", "head_archive"])
+def test_package_excludes_dashboard_fonts_and_keeps_assets(request, fixture):
+    archive = request.getfixturevalue(fixture)
     with zipfile.ZipFile(archive) as source:
-        assert source.read(
-            "astrbot_plugin_nitter_tweets/main.py"
-        ) == subprocess.check_output(["git", "-C", str(ROOT), "show", f"{ref}:main.py"])
+        names = {name.removeprefix(f"{PLUGIN}/") for name in source.namelist()}
+    assert not any(name.startswith("pages/dashboard/fonts/") for name in names)
+    assert {
+        "pages/dashboard/index.html",
+        "pages/dashboard/boot.js",
+        "pages/dashboard/style.css",
+        "rendering/assets/tweet_help.png",
+    } <= names
+
+
+def test_source_archive_excludes_dashboard_fonts():
+    assert not (ROOT / "pages/dashboard/fonts").exists()
+    attributes = (ROOT / ".gitattributes").read_text(encoding="utf-8")
+    assert "pages/dashboard/fonts/ export-ignore" in attributes.splitlines()
+
+
+def test_packaged_tree_uses_ref_not_dirty_working_bytes(
+    head_archive, workspace_archive
+):
+    with zipfile.ZipFile(head_archive) as source:
+        assert source.read(f"{PLUGIN}/main.py") == subprocess.check_output(
+            ["git", "-C", str(ROOT), "show", "HEAD:main.py"]
+        )
+    with zipfile.ZipFile(workspace_archive) as source:
+        assert source.read(f"{PLUGIN}/main.py") == (ROOT / "main.py").read_bytes()
 
 
 class FakeGitHub(GitHub):
@@ -553,6 +593,105 @@ def test_runtime_ast_checks_absolute_logging_not_relative(monkeypatch, tmp_path)
         runtime_contracts(root)
 
 
+@pytest.mark.parametrize(
+    ("name", "code", "dependency"),
+    [
+        (
+            "shared/util.py",
+            "import os, config.reader as reader",
+            "L0 shared -> L1 config",
+        ),
+        ("shared/util.py", "from .. import storage", "L0 shared -> L1 storage"),
+        ("shared/util.py", "from ai import batch", "L0 shared -> L2 ai"),
+        ("shared/util.py", "import main", "L0 shared -> L3 main"),
+        (
+            "config/reader.py",
+            "from ..media_support import client",
+            "L1 config -> L2 media_support",
+        ),
+        (
+            "config/sub/reader.py",
+            "from ... import rendering",
+            "L1 config -> L2 rendering",
+        ),
+        (
+            "storage/db.py",
+            "def load():\n    import delivery.sender",
+            "L1 storage -> L2 delivery",
+        ),
+        (
+            "storage/db.py",
+            "from ..scheduler import runner",
+            "L1 storage -> L3 scheduler",
+        ),
+        (
+            "config/groups.py",
+            f"import {PLUGIN}.plugin_api.api",
+            "L1 config -> L3 plugin_api",
+        ),
+        (
+            "config/groups.py",
+            f"from {PLUGIN} import command_handlers",
+            "L1 config -> L3 command_handlers",
+        ),
+        (
+            "config/groups.py",
+            "if TYPE_CHECKING:\n    pass\nelse:\n    import main",
+            "L1 config -> L3 main",
+        ),
+    ],
+)
+def test_runtime_layer_rejects_upward_imports(name, code, dependency):
+    with pytest.raises(ValueError, match=dependency) as error:
+        _check_runtime_tree(name, ast.parse(code))
+    assert f"{name}:{len(code.splitlines())}" in str(error.value)
+
+
+@pytest.mark.parametrize(
+    ("name", "code"),
+    [
+        ("main.py", "from .delivery import sender"),
+        ("scheduler/config.py", "from ..media_support import client"),
+        ("delivery/sender.py", "from config import config_get"),
+        ("storage/db.py", "def load():\n    from ..shared import utils"),
+        ("shared/util.py", "from . import config\nfrom .storage import records"),
+        ("shared/util.py", "from external.config import scheduler"),
+        (
+            "config/groups.py",
+            "if TYPE_CHECKING:\n    from ..scheduler import ScheduleGroup",
+        ),
+        ("storage/db.py", "if typing.TYPE_CHECKING:\n    import plugin_api"),
+    ],
+)
+def test_runtime_layer_allows_downward_local_and_type_imports(name, code):
+    _check_runtime_tree(name, ast.parse(code))
+
+
+@pytest.mark.parametrize(
+    ("symbol", "code"),
+    [
+        ("migrate_legacy_grouped_config", "from config import {} as old"),
+        ("migrate_default_group_config", "def {}(): pass"),
+        ("migrate_group_content_policy", "async def {}(): pass"),
+        ("migrate_group_schedule", "def run():\n    compat.{}()"),
+        ("_cleanup_legacy_media_cache_once", "{}()"),
+        ("_cleanup_legacy_media_cache_once", "getattr(plugin, '{}')()"),
+        ("MEDIA_CACHE_CLEANUP_MIGRATION_KEY", "{} = 'key'"),
+        ("MEDIA_CACHE_SEND_DELETE_MIGRATION_KEY", "key = compat.{}"),
+        ("LEGACY_CONFIG_MIGRATION_KEY", "import config.{} as old"),
+        ("DEFAULT_GROUP_CONFIG_MIGRATION_KEY", "key = {}"),
+    ],
+)
+def test_runtime_rejects_retired_migration_symbols(symbol, code):
+    with pytest.raises(ValueError, match=f"Retired migration symbol {symbol}"):
+        _check_runtime_tree("main.py", ast.parse(code.format(symbol)))
+
+
+def test_runtime_ignores_retired_names_in_documentation_and_data():
+    code = '"""Removed migrate_group_schedule"""\nlabel = "LEGACY_CONFIG_MIGRATION_KEY"'
+    _check_runtime_tree("main.py", ast.parse(code))
+
+
 def test_gate_rejects_missing_node(monkeypatch):
     import shutil
 
@@ -609,10 +748,12 @@ def test_missing_local_dashboard_asset_is_rejected():
         )
 
 
-def test_archive_refuses_to_overwrite_output(tmp_path):
-    build_archive(ROOT, tmp_path)
+def test_archive_refuses_to_overwrite_output(tmp_path, workspace_archive):
+    existing = tmp_path / workspace_archive.name
+    existing.write_bytes(b"existing archive")
     with pytest.raises(ValueError, match="already exists"):
         build_archive(ROOT, tmp_path)
+    assert existing.read_bytes() == b"existing archive"
 
 
 def test_pytest_config_makes_repository_importable_without_python_m():
@@ -664,6 +805,143 @@ def test_readme_includes_qq_official_screenshot():
     assert "./docs/assets/readme/qq-official-markdown.png" in readme
 
 
+DOCUMENTS = {
+    "README.md",
+    "AGENTS.md",
+    "CHANGELOG.md",
+    "CLAUDE.md",
+    "docs/configuration.md",
+    "docs/subscriptions.md",
+    "docs/troubleshooting.md",
+    "docs/architecture.md",
+    "docs/development.md",
+}
+
+
+def test_documentation_inventory_and_entrypoint_budgets():
+    # 兼顾 CI 和未暂存的工作区，跳过已从工作区移除的索引条目。
+    paths = subprocess.check_output(
+        [
+            "git",
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "-z",
+            "--",
+            "*.md",
+        ],
+        cwd=ROOT,
+    ).decode("utf-8")
+    assert {
+        name
+        for name in paths.split("\0")
+        if name
+        and not name.startswith(("Temp/", "Progress/", ".agents/"))
+        and (ROOT / name).is_file()
+    } == DOCUMENTS
+    for directory in ("docs/project", "docs/dev"):
+        assert not (ROOT / directory).exists(), directory
+    for name, limit in (("AGENTS.md", 170), ("CLAUDE.md", 5)):
+        lines = (ROOT / name).read_text(encoding="utf-8").splitlines()
+        assert len(lines) <= limit, name
+
+
+class _MarkdownReader(HTMLParser):
+    """用渲染后的可见标题生成锚点，同时覆盖 Markdown 和内嵌 HTML 链接。"""
+
+    def __init__(self, markdown: str):
+        super().__init__()
+        self.links: list[str] = []
+        self.anchors: set[str] = set()
+        self.heading: list[str] | None = None
+        # AstrBot 的 telegramify-markdown 已依赖 pyromark。代码示例会被转义。
+        self.feed(
+            pyromark.html(
+                markdown,
+                options=pyromark.Options.ENABLE_TABLES
+                | pyromark.Options.ENABLE_STRIKETHROUGH,
+            )
+        )
+        self.close()
+
+    def handle_starttag(self, tag, attrs):
+        if re.fullmatch(r"h[1-6]", tag):
+            self.heading = []
+        for key, value in attrs:
+            if key in {"href", "src"} and value:
+                self.links.append(value)
+
+    def handle_data(self, data):
+        if self.heading is not None:
+            self.heading.append(data)
+
+    def handle_endtag(self, tag):
+        if self.heading is None or not re.fullmatch(r"h[1-6]", tag):
+            return
+        title = "".join(self.heading).lower()
+        self.heading = None
+        base = "".join(
+            c for c in title if c in " -_" or unicodedata.category(c)[0] in "LMN"
+        ).replace(" ", "-")
+        anchor = base
+        suffix = 0
+        while anchor in self.anchors:
+            suffix += 1
+            anchor = f"{base}-{suffix}"
+        self.anchors.add(anchor)
+
+
+def test_markdown_reader_handles_duplicate_headings_and_ignores_examples():
+    page = _MarkdownReader(
+        "## 一键部署 **Nitter**！\n## 一键部署 NITTER\n## 一键部署 Nitter\n"
+        "## `get_id`（v3.0）\n[转到][ref] ![图片](a.png) <img src='b.jpg'>\n\n"
+        "[ref]: ./doc.md#intro\n\n`[示例](x)`\n~~~md\n# 隐藏\n[示例](y)\n~~~\n"
+        "\n    [示例](z)\n"
+    )
+    assert page.anchors == {
+        "一键部署-nitter",
+        "一键部署-nitter-1",
+        "一键部署-nitter-2",
+        "get_idv30",
+    }
+    assert page.links == ["./doc.md#intro", "a.png", "b.jpg"]
+
+
+def test_documentation_local_links_and_heading_anchors():
+    pages = {}
+    for name in sorted(DOCUMENTS):
+        source = ROOT / name
+        markdown = source.read_text(encoding="utf-8")
+        if name == "CHANGELOG.md":
+            # 旧版 Telegram 消息格式示例漏了反引号。只标记这处示例，保留原始发布记录。
+            markdown = markdown.replace(
+                "Telegram 首行改为 [@作者](链接)",
+                "Telegram 首行改为 `[@作者](链接)`",
+                1,
+            )
+        pages[source] = _MarkdownReader(markdown)
+    errors = []
+    for source, page in pages.items():
+        for link in page.links:
+            url = urlsplit(link)
+            if url.scheme or url.netloc:
+                continue
+            target = (
+                (source.parent / unquote(url.path)).resolve() if url.path else source
+            )
+            location = f"{source.relative_to(ROOT)} -> {unquote(link)}"
+            if not target.is_relative_to(ROOT) or not target.is_file():
+                errors.append(f"目标文件不存在或越界 {location}")
+            elif url.fragment and target.suffix.lower() == ".md":
+                if (
+                    target not in pages
+                    or unquote(url.fragment) not in pages[target].anchors
+                ):
+                    errors.append(f"标题锚点不存在 {location}")
+    assert not errors, "\n".join(errors)
+
+
 def test_release_workflow_is_fail_closed_and_pr_safe():
     text = (ROOT / ".github/workflows/release-from-changelog.yml").read_text(
         encoding="utf-8"
@@ -671,7 +949,7 @@ def test_release_workflow_is_fail_closed_and_pr_safe():
     workflow = yaml.safe_load(text)
     # PyYAML's YAML 1.1 loader treats the unquoted GitHub key `on` as True.
     events = workflow.get("on", workflow.get(True))
-    assert events["pull_request"]["branches"] == ["main"]
+    assert events["pull_request"]["branches"] == ["main", "refactor/v3"]
     assert events["push"]["branches"] == ["main"]
     assert "pull_request_target" not in events
     dispatch = events["workflow_dispatch"]
@@ -686,8 +964,9 @@ def test_release_workflow_is_fail_closed_and_pr_safe():
         "pull-requests": "read",
     }
     assert release["needs"] == "check"
-    assert "refs/heads/main" in release["if"]
-    assert "should_release" in release["if"]
+    assert release["if"] == (
+        "github.ref == 'refs/heads/main' && needs.check.outputs.should_release == 'true'"
+    )
     assert release["permissions"] == {"contents": "write"}
     gate = next(
         step for step in check["steps"] if "scripts/check.py" in step.get("run", "")
@@ -727,3 +1006,151 @@ def test_manual_dispatch_does_not_publish_by_default():
     )[0]
     assert "PUBLISH_INPUT: ${{ inputs.publish }}" in candidate
     assert 'if [ "$PUBLISH_INPUT" = true ]' in candidate
+
+
+# 帮助图内容与生成工具
+
+
+@pytest.fixture(scope="module")
+def help_source():
+    """Load the poster's pure builders without requiring a browser installation."""
+    tree = ast.parse(
+        (ROOT / "scripts/render_tweet_help.py").read_text(encoding="utf-8")
+    )
+    constants = {"ROOT", "WIDTH", "POSTER", "GROUPS", "CSS"}
+    nodes = [
+        node
+        for node in tree.body
+        if (
+            isinstance(node, ast.Assign)
+            and any(
+                isinstance(target, ast.Name) and target.id in constants
+                for target in node.targets
+            )
+        )
+        or (isinstance(node, ast.FunctionDef) and node.name in {"esc", "build_html"})
+    ]
+    namespace = {
+        "__file__": str(ROOT / "scripts/render_tweet_help.py"),
+        "Path": Path,
+        "base64": base64,
+        "html": html,
+    }
+    exec(
+        compile(ast.Module(body=nodes, type_ignores=[]), "tweet_help", "exec"),
+        namespace,
+    )
+    return namespace
+
+
+def test_help_commands_match_registered_handlers(help_source):
+    tree = ast.parse((ROOT / "main.py").read_text(encoding="utf-8"))
+    plugin = next(node for node in tree.body if isinstance(node, ast.ClassDef))
+    groups = {}
+    commands = []
+    for method in plugin.body:
+        if not isinstance(method, ast.AsyncFunctionDef):
+            continue
+        for decorator in method.decorator_list:
+            if not isinstance(decorator, ast.Call) or not isinstance(
+                decorator.func, ast.Attribute
+            ):
+                continue
+            if decorator.func.attr == "command_group":
+                groups[method.name] = ast.literal_eval(decorator.args[0])
+            elif decorator.func.attr == "command":
+                command = ast.literal_eval(decorator.args[0])
+                parent = decorator.func.value
+                if isinstance(parent, ast.Name) and parent.id in groups:
+                    command = f"{groups[parent.id]} {command}"
+                commands.append(command)
+
+    entries = [entry for group in help_source["GROUPS"] for entry in group["entries"]]
+    displayed = [help_source["POSTER"]["help_command"].removeprefix("/")] + [
+        entry["id"] for entry in entries
+    ]
+    assert len(displayed) == len(set(displayed)) == len(commands)
+    assert set(displayed) == set(commands)
+    assert all("example" not in entry for entry in entries)
+
+
+@pytest.mark.parametrize(
+    ("command", "arguments"),
+    [
+        ("推文", "<用户名> [数量]"),
+        ("推图", "<用户名> [数量] [图片/视频]"),
+        ("推文搜索", "<关键词或标签> [-数量] [-top/-last]"),
+        ("推文搜图", "<关键词或标签> [-数量] [-top/-last]"),
+        ("订阅导出", "[分组名]"),
+        ("订阅导入", "<用户名列表> [分组名]"),
+        ("订阅删除", "<用户名列表> [分组名]"),
+        ("标签导入", "<标签或关键词列表> <分组名>"),
+        ("标签删除", "<标签或关键词列表> <分组名>"),
+        ("推文黑名单 添加", "<用户名列表>"),
+        ("推文黑名单 删除", "<用户名列表>"),
+        ("推文黑名单 查看", ""),
+        ("推文检查", "[分组名]"),
+        ("推文暂停", "[分组名]"),
+        ("推文恢复", "[分组名]"),
+        ("镜像测试", "[用户名] [数量] <实例URL>"),
+        ("推文记录清理", "[分组名]"),
+        ("推特热搜", ""),
+        ("订阅列表", ""),
+        ("订阅去重", ""),
+        ("推文状态", ""),
+        ("推文缓存清理", ""),
+    ],
+)
+def test_help_parameter_contract(help_source, command, arguments):
+    usages = {
+        entry["id"]: entry["usage"]
+        for group in help_source["GROUPS"]
+        for entry in group["entries"]
+    }
+    assert usages[command] == f"/{command} {arguments}".rstrip()
+
+
+class _UsageReader(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.in_usage = False
+        self.usages = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "p" and dict(attrs).get("class") == "usage":
+            self.in_usage = True
+
+    def handle_endtag(self, tag):
+        if tag == "p":
+            self.in_usage = False
+
+    def handle_data(self, data):
+        if self.in_usage:
+            self.usages.append(data)
+
+
+def test_help_html_preserves_literal_parameter_brackets(help_source):
+    document = help_source["build_html"]()
+    reader = _UsageReader()
+    reader.feed(document)
+    expected = [
+        entry["usage"] for group in help_source["GROUPS"] for entry in group["entries"]
+    ]
+    assert reader.usages == expected
+    assert "&lt;用户名&gt;" in document
+    assert "<用户名>" not in document
+    assert "sans-serif" in document
+    assert "data:font/woff2" not in document
+    assert "data:image/png;base64," in document
+
+
+def test_bundled_help_is_fixed_width_palette_png(help_source):
+    with Image.open(ROOT / "rendering/assets/tweet_help.png") as image:
+        assert image.format == "PNG"
+        assert image.mode == "P"
+        assert image.width == help_source["WIDTH"] == 1440
+        assert image.height > 0
+        assert len(image.getpalette()) == 768
+        assert image.getcolors(maxcolors=256) is not None
+    with Image.open(ROOT / "rendering/assets/tweet_help.png") as image:
+        image.verify()

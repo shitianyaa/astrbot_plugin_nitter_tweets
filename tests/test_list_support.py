@@ -3,6 +3,8 @@
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
+
 import media_support.html_backend.pool as pool_module
 from command_handlers.subscriptions import SubscriptionCommandMixin
 from config import config_get
@@ -51,47 +53,30 @@ def _pool(*, filter_reposts: bool = True, max_pages: int = 2) -> HtmlNitterPool:
 class TestListConfigParsing:
     """Test List ID validation and config parsing."""
 
-    def test_valid_list_ids(self):
-        """Valid numeric List IDs (15-20 digits) are accepted."""
-        reader = SchedulerConfigReader({}, None)
-        result = reader.parse_watch_lists(
-            [
-                "1553232306718257152",  # 19 digits (valid CF test list)
-                "123456789012345",  # 15 digits (min)
-                "12345678901234567890",  # 20 digits (max)
-                "18446744073709551615",  # uint64 max
-            ]
-        )
-        assert len(result.list_ids) == 4
-        assert result.list_ids == [
-            "1553232306718257152",
+    def test_list_id_boundaries(self):
+        valid = [
+            "12345",
             "123456789012345",
+            "1553232306718257152",
             "12345678901234567890",
-            "18446744073709551615",
+            str((1 << 64) - 1),
         ]
-        assert result.raw_count == 4
-        assert len(result.invalid_entries) == 0
-
-    def test_invalid_list_ids(self):
-        """Invalid List IDs (non-numeric, zero, too long, empty) are rejected."""
-        reader = SchedulerConfigReader({}, None)
-        result = reader.parse_watch_lists(
-            [
-                "abc123",  # non-numeric
-                "0",  # zero is not a valid ID
-                "18446744073709551616",  # uint64 overflow
-                "123456789012345678901",  # too long (> 20 digits)
-                "",  # empty
-                "   ",  # whitespace only
-            ]
+        invalid = [
+            "abc123",
+            "²",
+            "٣٤٥",
+            "-1",
+            "0",
+            str(1 << 64),
+            "0" * 20 + "1",
+            "1" * 25,
+        ]
+        result = SchedulerConfigReader({}, None).parse_watch_lists(
+            [*valid, "", *invalid, "   "]
         )
-        assert len(result.list_ids) == 0
-        assert result.raw_count == 4  # empty/whitespace not counted
-        assert len(result.invalid_entries) == 4
-        assert "abc123" in result.invalid_entries
-        assert "0" in result.invalid_entries
-        assert "18446744073709551616" in result.invalid_entries
-        assert "123456789012345678901" in result.invalid_entries
+        assert result.list_ids == valid
+        assert result.invalid_entries == invalid
+        assert result.raw_count == len(valid) + len(invalid)
 
     def test_duplicate_list_ids(self):
         """Duplicate List IDs are filtered and tracked."""
@@ -119,61 +104,6 @@ class TestListConfigParsing:
         assert "1553232306718257152" in result.list_ids
         assert "123456789012345" in result.list_ids
         assert "999999999999999" in result.list_ids
-
-    def test_legacy_short_numeric_list_id_is_accepted(self):
-        reader = SchedulerConfigReader({}, None)
-        result = reader.parse_watch_lists(["12345"])
-        assert result.list_ids == ["12345"]
-        assert result.invalid_entries == []
-
-
-class TestListGroupTypeResolution:
-    """Test group_type=list resolution and filtering."""
-
-    def test_explicit_list_type(self):
-        """Explicit group_type=list is recognized."""
-        reader = SchedulerConfigReader({}, None)
-        resolved = reader.parse_group_type(
-            raw_type="list",
-            raw_users=None,
-            raw_queries=None,
-            raw_lists=["1553232306718257152"],
-        )
-        assert resolved == GROUP_TYPE_LIST
-
-    def test_list_alias_types(self):
-        """'lists' is recognized as GROUP_TYPE_LIST."""
-        reader = SchedulerConfigReader({}, None)
-        resolved = reader.parse_group_type(
-            raw_type="lists",
-            raw_users=None,
-            raw_queries=None,
-            raw_lists=["1553232306718257152"],
-        )
-        assert resolved == GROUP_TYPE_LIST
-
-    def test_list_inferred_from_watch_lists_only(self):
-        """watch_lists alone (no users/queries) infers list type."""
-        reader = SchedulerConfigReader({}, None)
-        resolved = reader.parse_group_type(
-            raw_type=None,
-            raw_users=[],
-            raw_queries=[],
-            raw_lists=["1553232306718257152"],
-        )
-        assert resolved == GROUP_TYPE_LIST
-
-    def test_list_template_key(self):
-        """__template_key=list sets list type."""
-        reader = SchedulerConfigReader({}, None)
-        resolved = reader.parse_group_type(
-            raw_type=None,
-            raw_users=None,
-            raw_queries=None,
-            raw_lists=None,
-            raw_template_key="list",
-        )
-        assert resolved == GROUP_TYPE_LIST
 
 
 class TestListGroupFiltering:
@@ -314,142 +244,40 @@ def test_list_pagination_uses_cursor_and_global_repost_filter(monkeypatch):
     assert unfiltered.retweet_filtered == 0
 
 
-def test_list_pagination_scans_past_limit_until_watermark(monkeypatch):
-    pool = _pool(filter_reposts=False, max_pages=3)
+@pytest.mark.parametrize("source", ["list", "search"])
+@pytest.mark.parametrize("anchor,max_pages,complete", [("7", 3, True), ("1", 2, False)])
+def test_pagination_scans_until_watermark_or_page_limit(
+    monkeypatch, source, anchor, max_pages, complete
+):
+    pool = _pool(filter_reposts=False, max_pages=max_pages)
     pool._get_html = MagicMock(side_effect=[b"page-1", b"page-2"])
     pages = {
-        "page-1": SimpleNamespace(
-            tweets=[_tweet("10"), _tweet("9")],
-            next_cursor="cursor-2",
-            raw_item_count=2,
-        ),
-        "page-2": SimpleNamespace(
-            tweets=[_tweet("8"), _tweet("7"), _tweet("6")],
-            next_cursor="cursor-3",
-            raw_item_count=3,
-        ),
+        f"page-{i}": SimpleNamespace(
+            tweets=[_tweet(sid) for sid in ids],
+            next_cursor=f"cursor-{i + 1}",
+            raw_item_count=len(ids),
+        )
+        for i, ids in enumerate(
+            [["10", "9"], ["8", "7", "6"] if complete else ["8", "7"]], 1
+        )
     }
     monkeypatch.setattr(
-        pool_module,
-        "parse_timeline_html",
-        lambda body, _base, source="", **_kw: pages[body],
+        pool_module, "parse_timeline_html", lambda body, _base, **kw: pages[body]
     )
+    if source == "list":
+        tweets = pool._paginate_list(
+            "https://a.example", "12345", 2, anchor_ids=[anchor]
+        )
+    else:
+        tweets = pool._paginate_search(
+            "https://a.example", "#foo", 2, kind="tag", anchor_ids=[anchor]
+        )
 
-    tweets = pool._paginate_list(
-        "https://a.example",
-        "12345",
-        2,
-        anchor_ids=["7"],
-    )
-
-    assert [tweet.status_id for tweet in tweets] == ["10", "9", "8", "7"]
-    assert tweets.scan_complete is True
-    assert tweets.anchor_status_ids == ["10", "9"]
     assert pool._get_html.call_count == 2
-
-
-def test_list_pagination_marks_scan_incomplete_at_page_limit(monkeypatch):
-    pool = _pool(filter_reposts=False, max_pages=2)
-    pool._get_html = MagicMock(side_effect=[b"page-1", b"page-2"])
-    pages = {
-        "page-1": SimpleNamespace(
-            tweets=[_tweet("10"), _tweet("9")],
-            next_cursor="cursor-2",
-            raw_item_count=2,
-        ),
-        "page-2": SimpleNamespace(
-            tweets=[_tweet("8"), _tweet("7")],
-            next_cursor="cursor-3",
-            raw_item_count=2,
-        ),
-    }
-    monkeypatch.setattr(
-        pool_module,
-        "parse_timeline_html",
-        lambda body, _base, source="", **_kw: pages[body],
-    )
-
-    tweets = pool._paginate_list(
-        "https://a.example",
-        "12345",
-        2,
-        anchor_ids=["1"],
-    )
-
     assert [tweet.status_id for tweet in tweets] == ["10", "9", "8", "7"]
-    assert tweets.scan_complete is False
-    assert tweets.anchor_status_ids == ["10", "9"]
-    assert tweets.limited(2).scan_complete is False
-    assert tweets.limited(2).anchor_status_ids == ["10", "9"]
-
-
-def test_search_pagination_scans_past_limit_until_watermark(monkeypatch):
-    pool = _pool(filter_reposts=False, max_pages=3)
-    pool._get_html = MagicMock(side_effect=[b"page-1", b"page-2"])
-    pages = {
-        "page-1": SimpleNamespace(
-            tweets=[_tweet("10"), _tweet("9")],
-            next_cursor="cursor-2",
-            raw_item_count=2,
-        ),
-        "page-2": SimpleNamespace(
-            tweets=[_tweet("8"), _tweet("7")],
-            next_cursor="cursor-3",
-            raw_item_count=2,
-        ),
-    }
-    monkeypatch.setattr(
-        pool_module,
-        "parse_timeline_html",
-        lambda body, _base, source="", **_kw: pages[body],
-    )
-
-    tweets = pool._paginate_search(
-        "https://a.example",
-        "#foo",
-        2,
-        kind="tag",
-        anchor_ids=["7"],
-    )
-
-    assert [tweet.status_id for tweet in tweets] == ["10", "9", "8", "7"]
-    assert tweets.scan_complete is True
-    assert tweets.anchor_status_ids == ["10", "9"]
-    assert pool._get_html.call_count == 2
-
-
-def test_search_pagination_marks_scan_incomplete_at_page_limit(monkeypatch):
-    pool = _pool(filter_reposts=False, max_pages=2)
-    pool._get_html = MagicMock(side_effect=[b"page-1", b"page-2"])
-    pages = {
-        "page-1": SimpleNamespace(
-            tweets=[_tweet("10"), _tweet("9")],
-            next_cursor="cursor-2",
-            raw_item_count=2,
-        ),
-        "page-2": SimpleNamespace(
-            tweets=[_tweet("8"), _tweet("7")],
-            next_cursor="cursor-3",
-            raw_item_count=2,
-        ),
-    }
-    monkeypatch.setattr(
-        pool_module,
-        "parse_timeline_html",
-        lambda body, _base, source="", **_kw: pages[body],
-    )
-
-    tweets = pool._paginate_search(
-        "https://a.example",
-        "#foo",
-        2,
-        kind="tag",
-        anchor_ids=["1"],
-    )
-
-    assert [tweet.status_id for tweet in tweets] == ["10", "9", "8", "7"]
-    assert tweets.scan_complete is False
-    assert tweets.anchor_status_ids == ["10", "9"]
+    for result in (tweets, tweets.limited(2)):
+        assert result.scan_complete is complete
+        assert result.anchor_status_ids == ["10", "9"]
 
 
 def test_list_empty_host_rotates_to_later_hit():
