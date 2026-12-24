@@ -12,6 +12,7 @@ import pytest
 from astrbot.core.config.astrbot_config import AstrBotConfig
 
 import tests.scheduler_test_helpers as base
+from config import migrate_plugin_config
 from plugin_api.target_blacklist import WebAPITargetBlacklistMixin
 from scheduler import NitterTweetScheduler
 from scheduler.config import SchedulerConfigReader
@@ -218,8 +219,7 @@ class TargetBlacklistTest(unittest.IsolatedAsyncioTestCase):
             schema["push"]["items"]["target_blocked_users"]["type"], "list"
         )
         self.assertNotIn("target_blocked_users", schema)
-        self.assertEqual(schema["_target_blocked_users_list_migrated"]["type"], "bool")
-        self.assertTrue(schema["_target_blocked_users_list_migrated"]["invisible"])
+        self.assertTrue(schema["push"]["items"]["target_blocked_users"]["invisible"])
 
     def test_serialize_target_blocked_users_round_trips_through_parser(self):
         reader = SchedulerConfigReader({}, context=None)
@@ -260,8 +260,7 @@ class TargetBlacklistTest(unittest.IsolatedAsyncioTestCase):
             config = AstrBotConfig(str(path), schema=schema)
             self.assertEqual(config["push"]["target_blocked_users"], stored)
 
-    def test_astrbot_config_integrity_keeps_legacy_dict_blacklist(self):
-        """Real AstrBotConfig integrity check also retains legacy dict shape before migration."""
+    def test_legacy_dict_blacklist_survives_host_upgrade_and_reload(self):
         stored = {
             "aiocqhttp:GroupMessage:123": ["NASA"],
             "telegram:FriendMessage:9": ["OpenAI"],
@@ -275,10 +274,16 @@ class TargetBlacklistTest(unittest.IsolatedAsyncioTestCase):
             )
             config = AstrBotConfig(str(path), schema=schema)
             self.assertEqual(config["push"]["target_blocked_users"], stored)
+            self.assertTrue(migrate_plugin_config(config))
+            reloaded = AstrBotConfig(str(path), schema=schema)
+            self.assertFalse(migrate_plugin_config(reloaded))
+            self.assertEqual(reloaded, config)
+            self.assertIsInstance(reloaded["push"]["target_blocked_users"], list)
+            self.assertEqual(
+                SchedulerConfigReader(reloaded, None).target_blocked_users(), stored
+            )
 
     def test_migrate_target_blocked_users_converts_dict_to_list(self):
-        from config.compat import _migrate_target_blocked_users_to_list
-
         config = {
             "push": {
                 "target_blocked_users": {
@@ -286,18 +291,16 @@ class TargetBlacklistTest(unittest.IsolatedAsyncioTestCase):
                 }
             }
         }
-        changed = _migrate_target_blocked_users_to_list(config)
+        changed = migrate_plugin_config(config)
         self.assertTrue(changed)
         self.assertEqual(
             config["push"]["target_blocked_users"],
             [{"target_umo": "aiocqhttp:GroupMessage:123", "blocked_users": ["NASA"]}],
         )
         # Second call is a no-op.
-        self.assertFalse(_migrate_target_blocked_users_to_list(config))
+        self.assertFalse(migrate_plugin_config(config))
 
     def test_migrate_target_blocked_users_normalizes_raw_values(self):
-        from config.compat import _migrate_target_blocked_users_to_list
-
         config = {
             "push": {
                 "target_blocked_users": {
@@ -308,7 +311,7 @@ class TargetBlacklistTest(unittest.IsolatedAsyncioTestCase):
                 }
             }
         }
-        changed = _migrate_target_blocked_users_to_list(config)
+        changed = migrate_plugin_config(config)
         self.assertTrue(changed)
         self.assertEqual(
             config["push"]["target_blocked_users"],
@@ -332,93 +335,24 @@ class TargetBlacklistTest(unittest.IsolatedAsyncioTestCase):
             ],
         )
 
-    def test_migrate_target_blacklist_promotes_non_empty_legacy_value(self):
-        from config.compat import (
-            LEGACY_CONFIG_MIGRATION_KEY,
-            MAX_VIDEO_DURATION_GROUP_MIGRATION_KEY,
-            TARGET_BLOCKED_USERS_LIST_MIGRATION_KEY,
-            config_get,
-            migrate_legacy_grouped_config,
-        )
-
-        class SavingConfig(dict):
-            save_calls = 0
-
-            def save_config(self):
-                self.save_calls += 1
-
-        config = SavingConfig(
-            {
-                "push": {"target_blocked_users": []},
-                "target_blocked_users": {"aiocqhttp:GroupMessage:123": "NASA\nOpenAI"},
-                LEGACY_CONFIG_MIGRATION_KEY: True,
-                MAX_VIDEO_DURATION_GROUP_MIGRATION_KEY: True,
-            }
-        )
-
-        self.assertTrue(migrate_legacy_grouped_config(config))
-        expected = [
-            {
-                "target_umo": "aiocqhttp:GroupMessage:123",
-                "blocked_users": ["NASA", "OpenAI"],
-            }
-        ]
-        self.assertEqual(config["push"]["target_blocked_users"], expected)
-        self.assertEqual(config_get(config, "target_blocked_users"), expected)
-        self.assertTrue(config[TARGET_BLOCKED_USERS_LIST_MIGRATION_KEY])
-        self.assertEqual(config.save_calls, 1)
-
-    def test_migrate_target_blacklist_keeps_non_empty_canonical_value(self):
-        from config.compat import (
-            MAX_VIDEO_DURATION_GROUP_MIGRATION_KEY,
-            migrate_legacy_grouped_config,
-        )
-
-        canonical = [
-            {
-                "target_umo": "aiocqhttp:GroupMessage:123",
-                "blocked_users": ["NASA"],
-            }
-        ]
-        config = {
-            "push": {"target_blocked_users": list(canonical)},
-            "target_blocked_users": {
-                "aiocqhttp:GroupMessage:123": ["OpenAI"],
-            },
-            MAX_VIDEO_DURATION_GROUP_MIGRATION_KEY: True,
-        }
-
-        self.assertTrue(migrate_legacy_grouped_config(config))
-        self.assertEqual(config["push"]["target_blocked_users"], canonical)
-
-    def test_migrate_target_blacklist_persists_marker_for_current_list(self):
-        from config.compat import (
-            LEGACY_CONFIG_MIGRATION_KEY,
-            MAX_VIDEO_DURATION_GROUP_MIGRATION_KEY,
-            TARGET_BLOCKED_USERS_LIST_MIGRATION_KEY,
-            migrate_legacy_grouped_config,
-        )
-
-        class SavingConfig(dict):
-            save_calls = 0
-
-            def save_config(self):
-                self.save_calls += 1
-
-        config = SavingConfig(
-            {
-                "push": {"target_blocked_users": []},
-                "target_blocked_users": [],
-                LEGACY_CONFIG_MIGRATION_KEY: True,
-                MAX_VIDEO_DURATION_GROUP_MIGRATION_KEY: True,
-            }
-        )
-
-        self.assertTrue(migrate_legacy_grouped_config(config))
-        self.assertTrue(config[TARGET_BLOCKED_USERS_LIST_MIGRATION_KEY])
-        self.assertEqual(config.save_calls, 1)
-        self.assertFalse(migrate_legacy_grouped_config(config))
-        self.assertEqual(config.save_calls, 1)
+    def test_host_drops_flat_blacklist_without_overriding_grouped_data(self):
+        schema = json.loads((_ROOT / "_conf_schema.json").read_text(encoding="utf-8"))
+        target = "aiocqhttp:GroupMessage:123"
+        canonical = [{"target_umo": target, "blocked_users": ["NASA"]}]
+        with TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "blacklist.json"
+            for current in ([], canonical):
+                stored = {
+                    "push": {"target_blocked_users": current},
+                    "target_blocked_users": {target: ["OpenAI"]},
+                }
+                path.write_text(json.dumps(stored), encoding="utf-8")
+                config = AstrBotConfig(str(path), schema=schema)
+                self.assertNotIn("target_blocked_users", config)
+                self.assertTrue(migrate_plugin_config(config))
+                reloaded = AstrBotConfig(str(path), schema=schema)
+                self.assertFalse(migrate_plugin_config(reloaded))
+                self.assertEqual(reloaded["push"]["target_blocked_users"], current)
 
     def test_bare_digit_is_not_treated_as_target_umo(self):
         """Bare digits stay usernames, not group targets (no ambiguity)."""
@@ -563,7 +497,6 @@ class TargetBlacklistTest(unittest.IsolatedAsyncioTestCase):
 
         config = FailingConfig(
             {
-                "_group_content_policy_migrated": True,
                 "push": {
                     "target_blocked_users": [
                         {

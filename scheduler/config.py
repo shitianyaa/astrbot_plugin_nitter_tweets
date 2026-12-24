@@ -10,7 +10,6 @@ try:
         MEDIA_ONLY_MODES,
         TWEET_GROUP_TEMPLATE_KEY_FIELD,
         config_get,
-        migrate_default_group_config,
         parse_config_bool,
         resolve_media_only_mode,
         resolve_tweet_group_type,
@@ -26,6 +25,7 @@ try:
         normalize_group_id,
         normalize_stable_group_id,
     )
+    from ..shared.observability import safe_block_log
     from ..shared.watch_query import (
         encode_watch_query,
         normalize_watch_query,
@@ -36,7 +36,6 @@ except ImportError:
         MEDIA_ONLY_MODES,
         TWEET_GROUP_TEMPLATE_KEY_FIELD,
         config_get,
-        migrate_default_group_config,
         parse_config_bool,
         resolve_media_only_mode,
         resolve_tweet_group_type,
@@ -52,6 +51,7 @@ except ImportError:
         normalize_group_id,
         normalize_stable_group_id,
     )
+    from shared.observability import safe_block_log
     from shared.watch_query import (
         encode_watch_query,
         normalize_watch_query,
@@ -202,7 +202,6 @@ class ScheduleGroup:
 
 class SchedulerConfigReader:
     def __init__(self, config, context):
-        migrate_default_group_config(config, save=False)
         self.config = config
         self.context = context
 
@@ -331,25 +330,7 @@ class SchedulerConfigReader:
         if is_default_group(group_id):
             aliases = self.merge_unique_strings(aliases, DEFAULT_GROUP_ALIASES)
 
-        daily_check_times = self.parse_daily_times(
-            raw_group.get(
-                "daily_check_times",
-                self.default_group_legacy_config(group_id, "daily_check_times", []),
-            )
-        )
-        daily_check_enabled = bool(daily_check_times)
-        if "daily_check_enabled" in raw_group:
-            daily_check_enabled = self.parse_bool(
-                raw_group.get("daily_check_enabled"), False
-            ) and bool(daily_check_times)
-        elif is_default_group(group_id):
-            daily_check_enabled = self.parse_bool(
-                config_get(self.config, "daily_check_enabled", daily_check_enabled),
-                daily_check_enabled,
-            ) and bool(daily_check_times)
-        if not daily_check_enabled:
-            daily_check_times = []
-
+        daily_check_times = self.parse_daily_times(raw_group.get("daily_check_times"))
         filter_plain_text_default = self.default_group_legacy_config(
             group_id, "filter_plain_text_enabled", False
         )
@@ -381,7 +362,7 @@ class SchedulerConfigReader:
             check_interval_minutes=clamp_int(
                 raw_group.get("check_interval_minutes", 30), 0, 1440
             ),
-            daily_check_enabled=daily_check_enabled,
+            daily_check_enabled=bool(daily_check_times),
             daily_check_times=daily_check_times,
             scheduled_fetch_limit=20,
             send_target_interval=clamp_float(
@@ -871,7 +852,7 @@ class SchedulerConfigReader:
 
     def parse_daily_times(self, raw_times=None) -> list[tuple[int, int]]:
         if raw_times is None:
-            raw_times = config_get(self.config, "daily_check_times", []) or []
+            return []
         if isinstance(raw_times, str):
             raw_times = re.split(r"[\n,，]+", raw_times)
         elif not isinstance(raw_times, list):
@@ -886,12 +867,14 @@ class SchedulerConfigReader:
                 hour_s, minute_s = value.split(":", 1)
                 hour, minute = int(hour_s), int(minute_s)
             except (TypeError, ValueError):
-                logger.warning(f"[NitterTweets] 无效每日检查时间: {raw!r}")
+                safe_block_log("warning", f"[NitterTweets] 无效每日检查时间: {raw!r}")
                 continue
             if 0 <= hour < 24 and 0 <= minute < 60:
                 times.append((hour, minute))
             else:
-                logger.warning(f"[NitterTweets] 每日检查时间超出范围: {raw!r}")
+                safe_block_log(
+                    "warning", f"[NitterTweets] 每日检查时间超出范围: {raw!r}"
+                )
         return times
 
     @staticmethod

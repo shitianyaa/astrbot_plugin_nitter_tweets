@@ -128,31 +128,6 @@
       }
     }
   },
-  "schedule": {
-    "type": "object",
-    "description": "旧版后台检查迁移",
-    "invisible": true,
-    "items": {
-      "schedule_enabled": {
-        "type": "bool",
-        "default": false,
-        "invisible": true,
-        "description": "启用后台检查"
-      },
-      "check_interval_minutes": {
-        "type": "int",
-        "default": 30,
-        "invisible": true,
-        "description": "检查间隔（分钟）"
-      },
-      "notify_no_updates": {
-        "type": "bool",
-        "default": false,
-        "invisible": true,
-        "description": "无更新时也发送提示"
-      }
-    }
-  },
   "push": {
     "description": "订阅与发送",
     "type": "object",
@@ -707,78 +682,11 @@
       }
     }
   },
-  "watch_users": {
-    "description": "旧版顶层关注账号（升级迁移专用）",
-    "type": "list",
-    "default": [],
-    "invisible": true
-  },
-  "push_targets": {
-    "description": "旧版顶层推送目标（升级迁移专用）",
-    "type": "list",
-    "default": [],
-    "invisible": true
-  },
-  "_legacy_grouped_config_migrated": {
-    "description": "Legacy grouped config migration completed",
-    "type": "bool",
-    "default": false,
+  "_config_version": {
+    "description": "配置结构版本",
+    "type": "int",
+    "default": 0,
     "invisible": true,
-    "hint": "Internal migration marker. Do not edit manually."
-  },
-  "_group_content_policy_migrated": {
-    "description": "Subscription content policy migration completed",
-    "type": "bool",
-    "default": false,
-    "invisible": true,
-    "hint": "Internal migration marker. Do not edit manually."
-  },
-  "_default_group_config_migrated": {
-    "description": "Default group config migration completed",
-    "type": "bool",
-    "default": false,
-    "invisible": true,
-    "hint": "Internal migration marker. Do not edit manually."
-  },
-  "_media_cache_cleanup_v16_migrated": {
-    "description": "Media cache cleanup migration completed",
-    "type": "bool",
-    "default": false,
-    "invisible": true,
-    "hint": "Internal migration marker. Do not edit manually."
-  },
-  "_media_cache_send_delete_migrated": {
-    "description": "Media cache send-delete migration completed",
-    "type": "bool",
-    "default": false,
-    "invisible": true,
-    "hint": "Internal migration marker. Do not edit manually."
-  },
-  "_max_video_duration_grouped_config_migrated": {
-    "description": "Max video duration grouped config migration completed",
-    "type": "bool",
-    "default": false,
-    "invisible": true,
-    "hint": "Internal migration marker. Do not edit manually."
-  },
-  "_video_resolution_preference_migrated": {
-    "description": "Video resolution preference migration completed",
-    "type": "bool",
-    "default": false,
-    "invisible": true,
-    "hint": "Internal migration marker. Do not edit manually."
-  },
-  "_target_blocked_users_list_migrated": {
-    "description": "Target blocked users list migration completed",
-    "type": "bool",
-    "default": false,
-    "invisible": true,
-    "hint": "Internal migration marker. Do not edit manually."
-  },
-  "_group_schedule_migrated": {
-    "type": "bool",
-    "default": false,
-    "invisible": true,
-    "description": "分组检查与翻译设置已迁移"
+    "hint": "内部配置迁移版本号，请勿手动修改。"
   }
 }

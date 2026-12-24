@@ -23,10 +23,6 @@ from astrbot.api import logger
 
 try:
     from ..ai import translation_task
-    from ..config import (
-        migrate_default_group_config,
-        migrate_group_content_policy,
-    )
     from ..shared import (
         TweetItem,
         format_subscription_source,
@@ -59,10 +55,6 @@ try:
     from .runner_status import SchedulerStatusMixin
 except ImportError:
     from ai import translation_task
-    from config import (
-        migrate_default_group_config,
-        migrate_group_content_policy,
-    )
     from scheduler.config import (
         ScheduleGroup,
         SchedulerConfigReader,
@@ -127,6 +119,7 @@ class NitterTweetScheduler(
         translator,
         *,
         plugin_reenabled: bool = False,
+        config_upgrade_pending: bool = False,
     ):
         self.owner = owner
         self.context = context
@@ -135,8 +128,7 @@ class NitterTweetScheduler(
         self.media = media
         self.sender = sender
         self.translator = translator
-        migrate_default_group_config(config)
-        migrate_group_content_policy(config)
+        self._config_upgrade_pending = config_upgrade_pending
         self.config_reader = SchedulerConfigReader(config, context)
         self.storage = StorageAdapter(owner, config, context)
         self._task: asyncio.Task | None = None
@@ -163,6 +155,12 @@ class NitterTweetScheduler(
         self._init_push_control()
 
     def start(self, reason: str = "") -> None:
+        if self._config_upgrade_pending:
+            safe_block_log(
+                "warning",
+                "[NitterTweets] 配置升级未完成，为防误推本次加载不启动自动调度，请修复后重载插件",
+            )
+            return
         if self._task is not None and not self._task.done():
             logger.info(
                 "[NitterTweets] 调度器已在运行 "
@@ -260,7 +258,7 @@ class NitterTweetScheduler(
 
     @property
     def schedule_enabled(self) -> bool:
-        return any(
+        return not self._config_upgrade_pending and any(
             group.enabled and group.has_schedule
             for group in self._schedule_groups(log_invalid_targets=False)
         )
@@ -1783,9 +1781,6 @@ class NitterTweetScheduler(
 
     def _get_platform(self) -> str:
         return self.config_reader.platform()
-
-    def _parse_daily_times(self) -> list[tuple[int, int]]:
-        return self.config_reader.parse_daily_times()
 
     def _schedule_groups(self, log_invalid_targets: bool = True) -> list[ScheduleGroup]:
         return self.config_reader.schedule_groups(

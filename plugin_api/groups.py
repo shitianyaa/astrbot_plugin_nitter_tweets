@@ -84,6 +84,7 @@ class WebUIGroupEditor:
                 "translate_enabled": False,
                 "notify_no_updates": False,
                 "daily_check_times": [],
+                "daily_check_enabled": True,
                 "filter_reposts_enabled": True,
                 "filter_sensitive_enabled": False,
                 "filter_plain_text_enabled": False,
@@ -182,6 +183,7 @@ class WebUIGroupEditor:
         raw_group["group_type"] = existing_type
         if daily_check_times is not None:
             raw_group["daily_check_times"] = daily_check_times
+            raw_group["daily_check_enabled"] = True
         raw_group["push_targets"] = push_targets
         # 卡片启停只提交 enabled。省略的开关保留原值和调度端的缺省行为。
         for key, default in (

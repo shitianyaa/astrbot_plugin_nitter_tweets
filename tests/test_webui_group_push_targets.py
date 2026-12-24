@@ -80,6 +80,7 @@ def test_sensitive_filter_create_update_and_partial_save(group_type):
     gid = created["group_id"]
     raw = _group_raw(config)
     assert raw["check_interval_minutes"] == 30
+    assert raw["daily_check_enabled"] is True and raw["daily_check_times"] == []
     assert (
         not raw["enabled"]
         and not raw["translate_enabled"]
@@ -314,6 +315,7 @@ def test_update_group_partial_skips_stale_daily_check_times_validation():
                 "group_type": "blogger",
                 "watch_users": ["nasa"],
                 "daily_check_times": ["09:00", "not-a-time"],
+                "daily_check_enabled": False,
             }
         ]
     )
@@ -324,10 +326,32 @@ def test_update_group_partial_skips_stale_daily_check_times_validation():
     assert raw["enabled"] is False
     # 脏值原样留着，等用户在抽屉里自己修
     assert raw["daily_check_times"] == ["09:00", "not-a-time"]
+    assert raw["daily_check_enabled"] is False
 
     rejected = editor.update_group({"group_id": "g", "daily_check_times": ["25:00"]})
     assert rejected["success"] is False
     assert "每日检查时间格式无效" in rejected["error"]
+
+
+@pytest.mark.parametrize("times", [[], ["10:20"]])
+def test_explicit_daily_times_reset_stale_switch_and_overview_uses_valid_times(times):
+    editor, config = _partial_update_editor(
+        [
+            {
+                "group_id": "daily",
+                "daily_check_enabled": False,
+                "daily_check_times": ["09:30"],
+            }
+        ]
+    )
+    result = editor.update_group({"group_id": "daily", "daily_check_times": times})
+    assert result["success"] is True
+    raw = _group_raw(config)
+    assert raw["daily_check_enabled"] is True and raw["daily_check_times"] == times
+    group = editor.scheduler.config_reader.schedule_group("daily")
+    overview = NitterWebAPI(editor.plugin)._serialize_group(group)
+    assert overview["daily_check_enabled"] is bool(times)
+    assert overview["daily_check_times"] == times
 
 
 def test_update_group_partial_enabled_works_without_stored_name():
@@ -885,7 +909,6 @@ def test_webui_default_group_alias_cannot_bypass_delete_protection():
 def test_dashboard_update_preserves_inactive_mixed_legacy_watch_lists():
     config = _FakeConfig(
         {
-            "_default_group_config_migrated": True,
             "push": {
                 "tweet_groups": [
                     {

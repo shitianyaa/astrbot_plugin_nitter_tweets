@@ -20,14 +20,10 @@ try:
         TargetBlacklistCommandMixin,
     )
     from .config import (
-        MEDIA_CACHE_CLEANUP_MIGRATION_KEY,
-        MEDIA_CACHE_SEND_DELETE_MIGRATION_KEY,
         config_get,
+        config_upgrade_pending,
         fetch_proxy_url,
-        migrate_default_group_config,
-        migrate_group_content_policy,
-        migrate_group_schedule,
-        migrate_legacy_grouped_config,
+        migrate_plugin_config,
         parse_config_bool,
     )
     from .delivery import TweetSender
@@ -46,14 +42,10 @@ except ImportError:
         TargetBlacklistCommandMixin,
     )
     from config import (
-        MEDIA_CACHE_CLEANUP_MIGRATION_KEY,
-        MEDIA_CACHE_SEND_DELETE_MIGRATION_KEY,
         config_get,
+        config_upgrade_pending,
         fetch_proxy_url,
-        migrate_default_group_config,
-        migrate_group_content_policy,
-        migrate_group_schedule,
-        migrate_legacy_grouped_config,
+        migrate_plugin_config,
         parse_config_bool,
     )
     from delivery import TweetSender
@@ -82,10 +74,7 @@ class NitterTweetsPlugin(
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
         self.config = config
-        migrate_legacy_grouped_config(self.config)
-        migrate_default_group_config(self.config)
-        migrate_group_content_policy(self.config)
-        migrate_group_schedule(self.config)
+        migrate_plugin_config(self.config)
         self.nitter = NitterService(config, session_dir=self._html_session_dir())
         self.fxtwitter = FxTwitterClient(proxy_url=fetch_proxy_url(config, "api"))
         for key, values in self.nitter.ignored_legacy_instances.items():
@@ -100,7 +89,6 @@ class NitterTweetsPlugin(
                 "RSS、搜索和 List 功能将不可用"
             )
         self.media = MediaService(config)
-        self._cleanup_legacy_media_cache_once()
         self.sender = TweetSender(config)
         self.translator = TweetTranslator(context, config)
         # AstrBot 4.26 unbinds the old registration before creating a new
@@ -124,6 +112,7 @@ class NitterTweetsPlugin(
             self.media,
             self.sender,
             self.translator,
+            config_upgrade_pending=config_upgrade_pending(config),
             plugin_reenabled=any(
                 getattr(item, "activated", None) is False
                 for item in (previous, registration)
@@ -169,42 +158,6 @@ class NitterTweetsPlugin(
             return f"{parsed.scheme}://{host}{port}" if parsed.scheme and host else host
         except ValueError:
             return "<invalid>"
-
-    def _cleanup_legacy_media_cache_once(self) -> None:
-        if parse_config_bool(
-            self.config.get(MEDIA_CACHE_CLEANUP_MIGRATION_KEY, False), False
-        ):
-            return
-
-        try:
-            result = self.media.clear_cache()
-        except Exception as exc:
-            logger.warning(
-                f"[NitterTweets] 升级清理普通媒体缓存失败，下次启动将重试: error={exc}"
-            )
-            return
-
-        if result.failed > 0:
-            logger.warning(
-                "[NitterTweets] 升级清理普通媒体缓存存在失败文件，"
-                "下次启动将重试: "
-                f"removed={result.removed}, failed={result.failed}, "
-                f"skipped_dirs={result.skipped_dirs}"
-            )
-            return
-
-        self.config[MEDIA_CACHE_CLEANUP_MIGRATION_KEY] = True
-        # Preserve the legacy marker for older tooling/config inspectors.  It
-        # is intentionally not consulted when deciding whether to run cleanup.
-        self.config[MEDIA_CACHE_SEND_DELETE_MIGRATION_KEY] = True
-        save_config = getattr(self.config, "save_config", None)
-        if callable(save_config):
-            save_config()
-        logger.info(
-            "[NitterTweets] 升级迁移已完成一次普通媒体缓存清理: "
-            f"removed={result.removed}, failed={result.failed}, "
-            f"skipped_dirs={result.skipped_dirs}"
-        )
 
     async def initialize(self):
         logger.info(

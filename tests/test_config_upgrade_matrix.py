@@ -7,6 +7,11 @@ import json
 from pathlib import Path
 
 import pytest
+from astrbot.core.config.astrbot_config import AstrBotConfig
+
+from config import CONFIG_VERSION_KEY, CURRENT_CONFIG_VERSION, migrate_plugin_config
+from scheduler.config import SchedulerConfigReader
+from shared import observability
 
 SCHEMA = json.loads(
     (Path(__file__).resolve().parents[1] / "_conf_schema.json").read_text(
@@ -80,6 +85,8 @@ def sample_config(version: str) -> dict:
                 check_interval_minutes=0 if kind == "blogger" else 17,
                 notify_no_updates=kind == "tag",
                 translate_enabled=kind == "blogger",
+                filter_reposts_enabled=kind != "tag",
+                hide_original_when_translated=kind == "list",
             )
         groups.append(group)
 
@@ -162,19 +169,24 @@ def sample_config(version: str) -> dict:
     return stored
 
 
-def _run_startup_migrations(config: dict) -> None:
-    """Mirror the configuration-only steps in NitterTweetsPlugin.__init__."""
-    from config import (
-        migrate_default_group_config,
-        migrate_group_content_policy,
-        migrate_group_schedule,
-        migrate_legacy_grouped_config,
-    )
+@pytest.fixture(params=["simulated", "astrbot"])
+def load_config(request, tmp_path):
+    """Reload from the last persisted JSON, including real AstrBot save locks."""
+    path = tmp_path / "plugin.json"
 
-    migrate_legacy_grouped_config(config)
-    migrate_default_group_config(config)
-    migrate_group_content_policy(config)
-    migrate_group_schedule(config)
+    class SimulatedConfig(dict):
+        def save_config(self):
+            path.write_text(json.dumps(self), encoding="utf-8")
+
+    def load(stored=None):
+        if stored is not None:
+            path.write_text(json.dumps(stored), encoding="utf-8")
+        if request.param == "astrbot":
+            return AstrBotConfig(str(path), schema=SCHEMA)
+        stored = json.loads(path.read_text(encoding="utf-8-sig"))
+        return SimulatedConfig(simulate_host_cleanup(stored, SCHEMA))
+
+    return load
 
 
 def test_host_whitelist_only_descends_into_objects():
@@ -200,11 +212,10 @@ def test_host_whitelist_only_descends_into_objects():
 
 @pytest.mark.parametrize("version", VERSIONS)
 def test_host_simulation_matches_astrbot_and_snapshot_is_independent(tmp_path, version):
-    host = pytest.importorskip("astrbot.core.config.astrbot_config")
     stored = sample_config(version)
     path = tmp_path / "plugin.json"
     path.write_text(json.dumps(stored), encoding="utf-8")
-    cfg = host.AstrBotConfig(str(path), schema=SCHEMA)
+    cfg = AstrBotConfig(str(path), schema=SCHEMA)
     expected = simulate_host_cleanup(stored, SCHEMA)
     # Converting to dict first excludes the host's non-copyable save locks.
     snapshot = copy.deepcopy(dict(cfg))
@@ -214,11 +225,35 @@ def test_host_simulation_matches_astrbot_and_snapshot_is_independent(tmp_path, v
     assert cfg == expected
 
 
+def test_real_config_can_retry_failed_save_without_advancing_disk_version(
+    tmp_path, monkeypatch
+):
+    path = tmp_path / "plugin.json"
+    path.write_text(json.dumps(sample_config("v2.6.1")), encoding="utf-8")
+    cfg = AstrBotConfig(str(path), schema=SCHEMA)
+    original = copy.deepcopy(dict(cfg))
+    original_file = path.read_bytes()
+    attempts = []
+
+    def fail_save(self):
+        attempts.append(self[CONFIG_VERSION_KEY])
+        raise OSError("disk full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(AstrBotConfig, "save_config", fail_save)
+        assert migrate_plugin_config(cfg) is False
+    assert attempts == [CURRENT_CONFIG_VERSION]
+    assert cfg == original and path.read_bytes() == original_file
+    assert migrate_plugin_config(cfg)
+    reloaded = AstrBotConfig(str(path), schema=SCHEMA)
+    assert reloaded == cfg and reloaded[CONFIG_VERSION_KEY] == CURRENT_CONFIG_VERSION
+    assert not migrate_plugin_config(reloaded)
+
+
 @pytest.mark.parametrize("version", VERSIONS)
 def test_sample_group_types_agree_before_startup(version):
     from config import resolve_tweet_group_type
     from config.compat import resolve_tweet_group_template_key
-    from scheduler.config import SchedulerConfigReader
 
     stored = sample_config(version)
     cleaned = simulate_host_cleanup(stored, SCHEMA)
@@ -241,15 +276,17 @@ def test_sample_group_types_agree_before_startup(version):
 
 
 @pytest.mark.parametrize("version", ["v2.5.0", "v2.6.1"])
-def test_supported_settings_survive_cleanup_startup_and_reload(version):
-    from scheduler.config import SchedulerConfigReader
-
+def test_supported_settings_survive_cleanup_startup_and_reload(version, load_config):
     stored = sample_config(version)
-    cleaned = simulate_host_cleanup(stored, SCHEMA)
-    expected = copy.deepcopy(stored)
+    config = load_config(stored)
+    expected = {
+        key: copy.deepcopy(stored[key])
+        for key in ("basic", "push", "media", "ai_translation")
+    }
+    expected[CONFIG_VERSION_KEY] = 0
     if version == "v2.5.0":
         assert expected["ai_translation"].pop("translate_max_chars") == 1234
-        assert "translate_max_chars" not in cleaned["ai_translation"]
+        assert "translate_max_chars" not in config["ai_translation"]
         expected["basic"].update(
             link_preview_group_mode="不限制", link_preview_groups=[]
         )
@@ -258,14 +295,28 @@ def test_supported_settings_survive_cleanup_startup_and_reload(version):
             translate_batch_enabled=False,
             translate_batch_size=20,
         )
-    assert cleaned == expected
-    _run_startup_migrations(cleaned)
-    reader = SchedulerConfigReader(cleaned, None)
+    assert config == expected
+    assert migrate_plugin_config(config) is True
+    expected[CONFIG_VERSION_KEY] = CURRENT_CONFIG_VERSION
+    for group in expected["push"]["tweet_groups"]:
+        group.update(daily_check_enabled=True, daily_check_times=[])
+    assert config == expected
+
+    reloaded = load_config()
+    assert reloaded == expected
+    assert migrate_plugin_config(reloaded) is False
+    reader = SchedulerConfigReader(reloaded, None)
     groups = reader.schedule_groups()
     assert [group.enabled for group in groups] == [True, True, False]
     assert [group.check_interval_minutes for group in groups] == [0, 17, 17]
     assert [group.translate_enabled for group in groups] == [True, False, False]
     assert [group.notify_no_updates for group in groups] == [False, True, False]
+    assert [group.filter_reposts_enabled for group in groups] == [True, False, True]
+    assert [group.hide_original_when_translated for group in groups] == [
+        False,
+        False,
+        True,
+    ]
     assert all(
         not group.daily_check_enabled and not group.daily_check_times
         for group in groups
@@ -276,39 +327,64 @@ def test_supported_settings_survive_cleanup_startup_and_reload(version):
         ["list:123456"],
     ]
     assert reader.target_blocked_users() == {TARGET: ["bob", "carol"]}
-    assert cleaned == expected
-    assert simulate_host_cleanup(cleaned, SCHEMA) == expected
+    assert reloaded == expected
+
+    reloaded["push"]["tweet_groups"][0]["daily_check_times"] = ["11:30"]
+    reloaded.save_config()
+    updated = load_config()
+    assert migrate_plugin_config(updated) is False
+    assert updated == reloaded
+    group = SchedulerConfigReader(updated, None).schedule_group("sample_blogger")
+    assert group.daily_check_enabled and group.daily_check_times == [(11, 30)]
 
 
-def test_v240_jump_keeps_global_stop_and_disabled_intervals():
-    from scheduler.config import SchedulerConfigReader
-
+@pytest.mark.parametrize("old_enabled", [False, True])
+def test_v240_jump_disables_old_groups_only_once(load_config, old_enabled, monkeypatch):
     stored = sample_config("v2.4.0")
-    cleaned = simulate_host_cleanup(stored, SCHEMA)
-    assert cleaned["schedule"]["schedule_enabled"] is False
-    assert "check_on_startup" not in cleaned["schedule"]
-    assert "translate_max_chars" not in cleaned["ai_translation"]
-    assert cleaned["_group_schedule_migrated"] is False
-    assert cleaned["push"] == stored["push"]
-    assert all(group["enabled"] for group in cleaned["push"]["tweet_groups"])
+    stored["schedule"]["schedule_enabled"] = old_enabled
+    stored["push"]["tweet_groups"][0]["daily_check_enabled"] = True
+    config = load_config(stored)
+    assert "schedule" not in config
+    assert "translate_max_chars" not in config["ai_translation"]
+    assert config["push"] == stored["push"]
+    assert config[CONFIG_VERSION_KEY] == 0
 
-    # The host keeps the old per-group flags verbatim. Only the plugin migration
-    # applies the global stop and converts disabled intervals to zero minutes.
-    _run_startup_migrations(cleaned)
-    assert cleaned["_group_schedule_migrated"] is True
+    warnings = []
+    monkeypatch.setattr(observability.logger, "warning", warnings.append)
+    assert migrate_plugin_config(config) is True
     expected_push = copy.deepcopy(stored["push"])
     for group in expected_push["tweet_groups"]:
-        interval = group.pop("interval_check_enabled")
+        del group["interval_check_enabled"]
         group.update(
             enabled=False,
-            check_interval_minutes=47 if interval else 0,
-            notify_no_updates=True,
-            translate_enabled=True,
+            check_interval_minutes=0,
+            daily_check_times=[],
+            daily_check_enabled=True,
         )
-    assert cleaned["push"] == expected_push
-    groups = SchedulerConfigReader(cleaned, None).schedule_groups()
-    assert [group.check_interval_minutes for group in groups] == [0, 47, 0]
-    assert all(not group.enabled and not group.daily_check_enabled for group in groups)
-    reloaded = simulate_host_cleanup(cleaned, SCHEMA)
-    _run_startup_migrations(reloaded)
-    assert reloaded == cleaned
+        assert any(
+            group["group_id"] in message
+            and "v2.4" in message
+            and "防误推" in message
+            and "v2.6.1" in message
+            for message in warnings
+        )
+    assert config["push"] == expected_push
+    assert config[CONFIG_VERSION_KEY] == CURRENT_CONFIG_VERSION
+    groups = SchedulerConfigReader(config, None).schedule_groups()
+    assert len(groups) == 3
+    assert all(not group.enabled and not group.has_schedule for group in groups)
+    warnings.clear()
+    reloaded = load_config()
+    assert reloaded == config
+    assert migrate_plugin_config(reloaded) is False
+    reloaded["push"]["tweet_groups"][0].update(
+        enabled=True, check_interval_minutes=12, daily_check_times=["13:45"]
+    )
+    reloaded.save_config()
+    updated = load_config()
+    assert migrate_plugin_config(updated) is False
+    assert updated == reloaded
+    group = SchedulerConfigReader(updated, None).schedule_group("sample_blogger")
+    assert group.enabled and group.check_interval_minutes == 12
+    assert group.daily_check_enabled and group.daily_check_times == [(13, 45)]
+    assert not warnings

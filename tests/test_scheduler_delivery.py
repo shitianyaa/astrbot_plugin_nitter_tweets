@@ -1951,7 +1951,6 @@ class SchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
         )
         nitter = _MultiUserNitter({"NASA": [self._make_tweet("NASA", "901")]})
         config = {
-            "_group_content_policy_migrated": True,
             "schedule_enabled": True,
             "ai_translation": {"show_original_when_translated": False},
             "tweet_groups": [
