@@ -8,11 +8,14 @@ import html
 import re
 import subprocess
 import time
+import unicodedata
 import zipfile
 from datetime import date
 from html.parser import HTMLParser
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
+import pyromark
 import pytest
 import yaml
 from PIL import Image
@@ -788,6 +791,143 @@ def test_readme_includes_qq_official_screenshot():
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     assert asset.is_file()
     assert "./docs/assets/readme/qq-official-markdown.png" in readme
+
+
+DOCUMENTS = {
+    "README.md",
+    "AGENTS.md",
+    "CHANGELOG.md",
+    "CLAUDE.md",
+    "docs/configuration.md",
+    "docs/subscriptions.md",
+    "docs/troubleshooting.md",
+    "docs/architecture.md",
+    "docs/development.md",
+}
+
+
+def test_documentation_inventory_and_entrypoint_budgets():
+    # 兼顾 CI 和未暂存的工作区，跳过已从工作区移除的索引条目。
+    paths = subprocess.check_output(
+        [
+            "git",
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "-z",
+            "--",
+            "*.md",
+        ],
+        cwd=ROOT,
+    ).decode("utf-8")
+    assert {
+        name
+        for name in paths.split("\0")
+        if name
+        and not name.startswith(("Temp/", "Progress/", ".agents/"))
+        and (ROOT / name).is_file()
+    } == DOCUMENTS
+    for directory in ("docs/project", "docs/dev"):
+        assert not (ROOT / directory).exists(), directory
+    for name, limit in (("AGENTS.md", 170), ("CLAUDE.md", 5)):
+        lines = (ROOT / name).read_text(encoding="utf-8").splitlines()
+        assert len(lines) <= limit, name
+
+
+class _MarkdownReader(HTMLParser):
+    """用渲染后的可见标题生成锚点，同时覆盖 Markdown 和内嵌 HTML 链接。"""
+
+    def __init__(self, markdown: str):
+        super().__init__()
+        self.links: list[str] = []
+        self.anchors: set[str] = set()
+        self.heading: list[str] | None = None
+        # AstrBot 的 telegramify-markdown 已依赖 pyromark。代码示例会被转义。
+        self.feed(
+            pyromark.html(
+                markdown,
+                options=pyromark.Options.ENABLE_TABLES
+                | pyromark.Options.ENABLE_STRIKETHROUGH,
+            )
+        )
+        self.close()
+
+    def handle_starttag(self, tag, attrs):
+        if re.fullmatch(r"h[1-6]", tag):
+            self.heading = []
+        for key, value in attrs:
+            if key in {"href", "src"} and value:
+                self.links.append(value)
+
+    def handle_data(self, data):
+        if self.heading is not None:
+            self.heading.append(data)
+
+    def handle_endtag(self, tag):
+        if self.heading is None or not re.fullmatch(r"h[1-6]", tag):
+            return
+        title = "".join(self.heading).lower()
+        self.heading = None
+        base = "".join(
+            c for c in title if c in " -_" or unicodedata.category(c)[0] in "LMN"
+        ).replace(" ", "-")
+        anchor = base
+        suffix = 0
+        while anchor in self.anchors:
+            suffix += 1
+            anchor = f"{base}-{suffix}"
+        self.anchors.add(anchor)
+
+
+def test_markdown_reader_handles_duplicate_headings_and_ignores_examples():
+    page = _MarkdownReader(
+        "## 一键部署 **Nitter**！\n## 一键部署 NITTER\n## 一键部署 Nitter\n"
+        "## `get_id`（v3.0）\n[转到][ref] ![图片](a.png) <img src='b.jpg'>\n\n"
+        "[ref]: ./doc.md#intro\n\n`[示例](x)`\n~~~md\n# 隐藏\n[示例](y)\n~~~\n"
+        "\n    [示例](z)\n"
+    )
+    assert page.anchors == {
+        "一键部署-nitter",
+        "一键部署-nitter-1",
+        "一键部署-nitter-2",
+        "get_idv30",
+    }
+    assert page.links == ["./doc.md#intro", "a.png", "b.jpg"]
+
+
+def test_documentation_local_links_and_heading_anchors():
+    pages = {}
+    for name in sorted(DOCUMENTS):
+        source = ROOT / name
+        markdown = source.read_text(encoding="utf-8")
+        if name == "CHANGELOG.md":
+            # 旧版 Telegram 消息格式示例漏了反引号。只标记这处示例，保留原始发布记录。
+            markdown = markdown.replace(
+                "Telegram 首行改为 [@作者](链接)",
+                "Telegram 首行改为 `[@作者](链接)`",
+                1,
+            )
+        pages[source] = _MarkdownReader(markdown)
+    errors = []
+    for source, page in pages.items():
+        for link in page.links:
+            url = urlsplit(link)
+            if url.scheme or url.netloc:
+                continue
+            target = (
+                (source.parent / unquote(url.path)).resolve() if url.path else source
+            )
+            location = f"{source.relative_to(ROOT)} -> {unquote(link)}"
+            if not target.is_relative_to(ROOT) or not target.is_file():
+                errors.append(f"目标文件不存在或越界 {location}")
+            elif url.fragment and target.suffix.lower() == ".md":
+                if (
+                    target not in pages
+                    or unquote(url.fragment) not in pages[target].anchors
+                ):
+                    errors.append(f"标题锚点不存在 {location}")
+    assert not errors, "\n".join(errors)
 
 
 def test_release_workflow_is_fail_closed_and_pr_safe():

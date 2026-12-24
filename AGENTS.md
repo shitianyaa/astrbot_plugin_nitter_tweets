@@ -1,160 +1,127 @@
 # AGENTS.md
 
-面向后续 AI agent 的项目开发规范。改代码前先读本文件，再读相关模块和测试。
+## 项目定位与文档入口
 
-## 文档入口
+`astrbot_plugin_nitter_tweets` 是 AstrBot 的公开推文查询和订阅插件。
+支持 FxTwitter、自建 Nitter / Shitter、聊天链接预览、媒体、翻译、分组推送与历史重推。
+修改前阅读相关源码和测试。个人协作与本地访问边界遵循当前环境的授权约定。
 
-- 用户：`README.md`、`docs/advanced.md`、`docs/faq.md`、`docs/twitter-lists.md`、`docs/README.md`
-- 项目事实：`docs/project/`（架构、配置、平台发送）
-- 开发：`docs/dev/`（setup、testing、maintenance）
-- 配置真源：`_conf_schema.json`；迁移：`config/compat.py`
-
-业务细节写在 `docs/project/`、`docs/advanced.md`、schema，**不要**继续把完整专题堆进本文件。
-
-## 工作方式（用户约定）
-
-- 本机个人协作流程、授权边界、任务记录、正式计划和 Skill 使用以当前工具的全局协作规则为准。本文件补充项目技术、测试和发布约束。
-- 工程决策按适用 Skill 记录于本地 `.agents/notes/`，不提交、不推送。长期维护的项目说明放在 `docs/`，一次性产物放在 `Temp/<任务短名>/`。
-- 不使用 obra/superpowers 技能套件；项目事实以当前源码、配置真源和维护中的 `docs/` 为依据。
-- 本机环境与生产访问另见未入库的 `AGENTS.local.md`（若存在）。
-
-## 项目定位
-
-AstrBot 插件 `astrbot_plugin_nitter_tweets`：Nitter RSS / HTML 搜索获取公开推文；手动查询与搜索；按 `tweet_groups` 定时推送（`blogger` / `tag` / `list`）；可选被动解析聊天中的 status 链接；图片/视频/翻译；多平台发送；SQLite seen + push history。
-
-## 代码入口（细节见 architecture）
-
-| 区域 | 职责 |
+| 主题 | 主维护位置 |
 | --- | --- |
-| `main.py` | 生命周期、命令/regex 注册、委派。保持轻量。 |
-| `command_handlers/` | `manual` / `maintenance` / `subscriptions` / **`link_preview`**（被动链接） |
-| `scheduler/` | 高风险：检查、seen、推送编排 |
-| `media_support/` | RSS client、`html_backend`、媒体、**`status_link` / `status_resolve`** |
-| `delivery/` | 多平台发送；`force_media` 仅链接预览等显式路径 |
-| `rendering/`、`ai/`、`storage/`、`plugin_api/`、`shared/` | 渲染、翻译、SQLite、WebUI API、模型；`shared/observability.py` 负责脱敏日志和结构化任务摘要；`shared/arbiter.py` 负责被动链接跨 Bot 表情仲裁 |
+| 上手、命令、文档导航 | [README.md](./README.md) |
+| 字段、类型、默认值 | [_conf_schema.json](./_conf_schema.json) |
+| 实例、代理、预览、媒体、翻译与平台 | [配置指南](./docs/configuration.md) |
+| 分组、过滤、计划、黑名单与重推 | [订阅与推送](./docs/subscriptions.md) |
+| 升级、日志、备份与数据恢复 | [升级与排障](./docs/troubleshooting.md) |
+| 模块关系、投递策略和调度终态 | [运行时架构](./docs/architecture.md) |
+| 开发环境、测试矩阵、脚本与发布 | [开发与发布](./docs/development.md) |
 
-完整模块关系：`docs/project/architecture.md`。
+业务细节维护在对应专题，入口只保留约束和链接。不增加重复索引。
 
-## 必守规则
+## 代码入口与四层依赖
 
-- 复杂逻辑不进 `main.py`；命令 `event.stop_event()` + `event.send(...)` / sender。
-- 管理命令：`@filter.permission_type(ADMIN)`，并继续做场景校验。
-- 双导入：`try: from .x import ... except ImportError: from x import ...`。
-- 不硬编码 provider、token、群号、实例、本机路径；不提交 `data/`、缓存、DB、下载物。
-- 含异常详情、用户配置值或需要出现在 WebUI 的日志用 `safe_task_log` / `safe_log` / `safe_block_log`，传字符串级别名。固定文本和无敏感内容的本地调试可直接调用 logger。
-- 所有日志和诊断输出都须隐藏自建实例地址、代理地址及其他私有服务地址，以及 Token、API Key、Cookie 等认证凭据。异常消息、URL 和嵌套字段中的这些内容也须过滤。
-- 排查问题时可保留群号、用户 ID、UMO、平台、Provider 名称、本地文件路径、公开推文链接、作者账号、HTTP 状态码和异常原因。仅遮盖其中的私有地址和凭据。
-- 为控制日志体积，省略 Base64 媒体数据（包括分行或含空白的内容），不整段输出响应正文。可记录媒体类型、大小和必要的错误摘要。
-- 任务摘要保留分组、类型、来源、生效实例、轮换轨迹、统计、耗时和 warning/error。私有实例用不含地址的标识区分，便于追踪轮换顺序。
-- 插件运行时代码的 logger 从 `astrbot.api` 导入，禁止导入标准库 `logging` 或引用其常量和函数。运行时约束由 `scripts/check.py` 验证。
-- 不改用户未要求的行为/文案；优先兼容现有测试。
-- 提交只用真实变更描述；无 AI 署名、`Co-Authored-By`、`Generated with ...`。
-- 禁止丢改动的 git 命令（`reset --hard` 等），除非用户明确要求。
+`main.py` 属于 L3，只做装配、注册、生命周期和委派。运行时有 10 个顶层包。
+能力按 L0 → L1 → L2 → L3 提供，跨层导入从上层指向下层。
 
-## 配置与迁移
+| 层 | 包 | 入口与职责 |
+| --- | --- | --- |
+| L0 | `shared/` | 模型、通用标识、脱敏日志、仲裁与投递上下文 |
+| L1 | `config/` | `reader`、`groups`、`migrations`、`subscriptions` |
+| L1 | `storage/` | `StorageAdapter`、SQLite 事务、进度与历史 |
+| L2 | `media_support/` | 后端路由、RSS / HTML、单帖解析、媒体与租约 |
+| L2 | `ai/` | 翻译条件、分批、模型调用与重试 |
+| L2 | `rendering/` | 版式、组件和合并转发节点 |
+| L2 | `delivery/` | `TweetSender`、平台识别、适配器与回执 |
+| L3 | `scheduler/` | 计划、抓取、候选、准备、投递、重推与订阅写入编排 |
+| L3 | `command_handlers/` | 手动命令、维护、订阅、目标黑名单和被动预览 |
+| L3 | `plugin_api/` | Plugin Pages 路由、领域 API 和分组编辑 |
 
-新增配置同步 `_conf_schema.json`、实际读取该配置的模块、用户文档和相关测试。由兼容层分组或迁移的字段同步 `CONFIG_GROUP_BY_KEY` / `MIGRATABLE_*`，仅分组字段同步 `ScheduleGroup`。
+运行时 AST 守卫当前拦截 L0、L1 向上导入。其余层次同样遵循依赖方向。
+沿用项目的包内相对导入与本地测试导入兼容写法。
+命令调用 `event.stop_event()`，通过 `event.send(...)` 或 sender 响应。
+管理命令加 `@filter.permission_type` 管理员鉴权，并保留会话和目标校验。
 
-分层：`basic` / `media` / `ai_translation` / `push`（旧 `schedule` 仅供隐藏迁移）。日志分级和诊断环见 `docs/advanced.md` 的日志诊断。
+## 配置、Schema v3 与迁移
 
-### `tweet_groups`
+- 四个物理分区为 `basic`、`push`、`media`、`ai_translation`。Dashboard 小节只改变展示。
+- `_config_version` 是唯一的配置迁移版本标记。升级逻辑在 `config/migrations.py`，保留失败回滚和未来版本保护。
+- 纯读零写回。读取配置、解析分组、展示面板时不得修改持久配置或触发保存。
+- 变更全局键时同步 Schema、`CONFIG_GROUP_BY_KEY`、实际读取方、界面、文档与测试。
+- 变更分组字段时同步对应模板、`ScheduleGroup`、编辑快照、序列化和校验。
 
-- `group_id` 稳定；默认新建 `default`。
-- `group_type`：`blogger` | `tag` | **`list`**。创建后勿改；字段分别用 `watch_users` / `watch_queries` / **`watch_lists`**，勿混用。
-- seen：`group_id + account_key`；博主=用户名；标签=`q:<casefold>`；List=`list:<id>`（用 `normalize_seen_account_key`）。
-- 转发过滤：订阅推送按分组 `filter_reposts_enabled`，手动查询按全局同名配置。
-- List 必须 Public；ID 为纯数字；走统一 `instances`（RSS 优先，失败回退 HTML）。
+`push.tweet_groups` 采用选项 B 的三个独立模板契约。
 
-### 自建实例
+| `__template_key` 与 `group_type` | 来源字段 | 约束 |
+| --- | --- | --- |
+| `blogger` | `watch_users` | 只有博主模板提供敏感过滤 |
+| `tag` | `watch_queries` | 保留标签与短语语义，存为字符串列表 |
+| `list` | `watch_lists` | 公开列表，数字 ID，固定走自建 Nitter |
 
-- `instances`：唯一 Nitter 列表，同时用于博主 RSS、List RSS、搜索/HTML 后备和后台抓取。
-- Blogger 固定 RSS 优先、HTML 自动后备；无 `user_html_fallback` 开关。
-- `search_instances` / `blogger_html_instances` / `concurrent_fetch_instances` 已删除，只做启动诊断，不读取、不迁移、不写回。
-- 无公共默认实例；已退役公共地址只在运行时过滤并记录 warning。
-- 网络层允许合法 HTTP(S) 的 loopback、Docker 服务名、私网 IP 和重定向；文档必须提醒只使用可信自建实例并隔离内部管理面。
+`group_id` 保持稳定，类型创建后锁定。分组编辑只提交实际变动字段，未编辑的旧条目原样保留。
+检查间隔 0 只关闭间隔，运行时从有效每日时间派生定点启用状态。启动不立即检查。
 
-### 被动链接解析
+## 核心业务与安全红线
 
-- 配置：`auto_parse_tweet_links_enabled`（**默认 false**）。
-- 入口：`@filter.regex` → `LinkPreviewMixin`；**无新命令**。
-- 忽略 Bot 自身消息；合法 status 链才 `stop_event`。
-- 解析：FxTwitter → VxTwitter（`status_resolve`）；URL 白名单在 `status_link`。
-- 仲裁：`link_preview_arbiter_enabled`（**默认 true**），仅 OneBot 群聊：表情 289 占坑、124 胜出确认，`msg_time` 60s 时间片确定性轮转；表情 API 不可用退化为无仲裁，不阻塞解析。
-- 翻译跟全局 `translate_*`；原文显隐只跟全局 `show_original_when_translated`（无分组 hide）。
-- 媒体：`force_all_media` / send `force_media`（无视全局图视频开关与 `max_media_per_tweet`，仍受大小/时长/超时）。
-- 单消息最多 3 链；防抖同 UMO+status_id，仅在发送成功后记录。
-- 注意：共享 `TweetSender` 上临时改 media flags 有并发串扰风险；优先局部 force。
+**抓取与预览**
 
-## RSS / HTML / 过滤（摘要）
+- 分开处理手动查询与订阅检查。保留转推时避免媒体专线和合并 RSS 丢掉转推。
+- 纯文本过滤只认作者媒体。区分空页、过滤后为空、未完整扫描和抓取失败。
+- 被动链接先验域名、会话和仲裁，合法命中后才接管事件，仅成功后防抖。
+- 强制媒体使用调用局部选项，禁止临时修改共享 sender 开关。
 
-- 手动 `fetch_tweets` 默认不跳纯文本、保留转发；后台可用 `skip_plain_text` 与分组转发过滤。
-- 博主分组后台检查按 URL 250 字符安全分批走合并 RSS（`/{u1,u2,...}/rss`），每批最多扫 3 页，分别确认账号水位。未确认水位的账号单独补查，合并请求失败则整批逐个补查。保留转推时直接逐个请求。
-- `filter_plain_text_enabled` 云端优化：Tag 搜索追加 `filter:media`；博主仅在转发过滤也开启时切 `/{user}/media/rss` 相册专线，否则保持主页 RSS 由本地过滤以保留转推；List 保持本地过滤。
-- 纯文本过滤只影响后台：作者上传媒体才算；`card_img`、Article 封面、**引用推媒体**不算。
-- 整页被滤但仍有 cursor 须翻页；真·空 feed 才 empty。
-- 诊断：`python scripts/probe_nitter_fetch.py nasa 5 --instance http://nitter:8080`（可加 `--skip-plain-text` / `--include-reposts`）。
-- HTML 只分类正常时间线、空页、登录/维护/错误页和异常页面；不再实现或检测公共实例挑战。
+**状态与取消**
 
-## 调度与 seen
+- `seen` 和 `scan_watermarks` 按分组与规范化来源隔离。初始基线不推历史，多个目标共享来源进度。
+- 发送成功、显式处理的失败、待核实均可结束该目标的自动投递。未提交目标不得算完成。
+- 目标全部处理后再写批次已处理 seen。限额、敏感或媒体策略明确跳过时单独记录。
+- 可重试准备失败不提前推进。累计第 3 次失败进入 `prepare_exhausted`，记失败历史并写已处理 seen。
+- 取消时保留已提交回执，不把剩余内容记为完成。来源水位推进前核对入选 ID，重推不推进水位。
+- SQLite 分组快照同步必须保持单事务。修改终态前阅读[调度流水线](./docs/architecture.md#调度流水线)。
 
-- 分组独立控制间隔（0 关闭）、每日定时、无更新提示和翻译。启动只初始化时间槽。暂停与分组启用独立。
-- 首次账号/查询只 init seen，不推历史；Tag/List 真空首轮可不 init。
-- **seen 在发送成功或发送调用失败被显式处理后更新**；媒体准备失败/取消不写 seen，并须清本轮普通媒体缓存。
-- 改 `ScheduleGroup` / `ScheduledCheckResult` 时同步 status/log/message 格式与测试。
+**投递与文件**
 
-## 媒体 / 平台 / AI
+- 以完整 UMO 和 `PlatformResolver` 识别平台。拒收结果使用 `DeliveryResult` 与 `ContextVar` 隔离。
+- OneBot 先换无损编码再考虑丢视频或退纯文本，`uncertain` 不推进梯度。
+- QQ 官方通道独立处理 Markdown。Lark 使用本地文件路径，Telegram 保留 flood retry。
+- 普通媒体按进程级跨实例租约管理。成功、失败和取消均要释放，清理不能删除其他任务仍在使用的文件。
 
-- 有视频/GIF 时跳过同条封面图；下载失败不挡文本。
-- 普通媒体发送后清理；统计 removed/failed 等。
-- UMO 用 `/sid` 完整值；平台类型用 `PlatformResolver`，勿只看 UMO 第一段。
-- QQ 合并转发有降级与「可能已送达」处理；TG flood retry；Lark 优先原生 post。
-- 媒体传输编码梯度只作用于 OneBot（`delivery/media_transport.py`）：**无损的换编码重试必须排在有损的去视频/纯文本降级之前**；`uncertain` 不推进梯度；Lark 必须拿到文件系统路径而非 base64。详见 `docs/project/platform-delivery.md`。
-- 处理顺序：翻译 → 媒体；provider 不硬编码。
+**日志与数据**
 
-## 文档同步
+- 运行时 logger 从 `astrbot.api` 导入，禁止标准库 `logging` 及其常量和函数。
+- 配置、异常和面板日志使用 `safe_task_log`、`safe_log` 或 `safe_block_log`，传字符串级别。
+- 嵌套值、URL 和异常中的私有服务、实例、代理地址及凭据必须脱敏。省略 Base64 和整段响应正文。
+- 保留必要的来源、匿名实例标识、轮换、状态码、统计、耗时及告警。禁止硬编码账号、凭据、实例或本机路径。
 
-用户可见变更同步 `CHANGELOG.md` 和受影响的使用说明。配置变化更新 schema，发布版本及插件能力变化同步相关版本和能力声明。
+## 测试与门禁命令
 
-### CHANGELOG 与版本
-
-- 开发期间把用户可见变更写入下一候选版本的数字标题（如 `## [1.7.4]`）。版本按语义化版本确定（修 bug → patch，新增功能 → minor，破坏性变更 → major），同步 `metadata.yaml`、`main.py` 和 README 徽章。候选版本在发版 PR 最终检查前补上实际发布日期。
-- 发布契约以 `scripts/release.py` 为准。版本校验会拒绝 `Unreleased` 和 `未发布` 标题。涉及自动发布的合并在确认时说明发布影响，见 [CI 与发布门禁](docs/dev/maintenance.md#ci-与发布门禁)。
-- 条目只写相对 `main` 的用户可见变化（修复 / 新增 / 变更），内部重构、分支内自我迭代不单独成条；用用户能看懂的行为描述，不堆 CSS 选择器、ARIA 属性名等实现细节。
-
-## 临时产物
-
-本地临时脚本、测试、探测和门禁输出统一放在 `Temp/<任务短名>/`，用 Git 的本地排除规则忽略 `/Temp/`。门禁默认写入 `Temp/quality-gate/`，可用 `--temp-root Temp/<任务短名>` 指定任务目录。探测记录目标和代理方式，省略凭据和私有地址。
-正式 pytest 只收集 `tests/`（见 `pytest.ini`）。持续回归测试放在 `tests/`。
-
-## 测试与工具
+使用真实 AstrBot SDK、Node 和 Ruff `0.15.22`。完整检查运行 `python scripts/check.py`。
+定位问题时可拆开运行以下命令。
 
 ```powershell
 python -m pytest -q
 ruff check .
 ruff format --check .
+git diff --check
 ```
 
-- Ruff：**0.15.22**；与 `requirements-dev.txt` 和 `scripts/check.py` 保持一致。
-- 链接解析：`tests/test_status_link_preview.py`
-- 合并 RSS 管道：`tests/test_merged_rss.py`
-- List：`tests/test_list_rss.py`、`tests/test_list_support.py`、`tests/test_scheduler_list_delivery.py`
-- 标签调度与搜索排序：`tests/test_scheduler_tag_delivery.py`、`tests/test_html_search_rotate.py`
-- HTML/搜索：`tests/test_html_backend_query.py`；配置、类型解析与订阅导入：`tests/test_config_contracts.py`
-- 日志与 HTML 页面分类：`tests/test_observability.py`、`tests/test_html_gate_detection.py`
-- 版式与订阅显示：`tests/test_tweet_layout.py`、`tests/test_subscription_display.py`
-- 媒体传输编码：`tests/test_media_transport.py`
-- 媒体画质三档：`tests/test_media_quality.py`；链接处理器向解析器传递画质：`tests/test_status_link_preview.py`
-- 发送拒收分类与图片失败提示：`tests/test_image_send_rejected_notice.py`
-- 媒体缓存文件名后缀：`tests/test_media_utilities.py`
-- 配置迁移标记 schema 声明：`tests/test_config_contracts.py`
-- xdown token 直链与重试兜底：`tests/test_xdown_token_direct_url.py`
-- 视频大小预检降级：`tests/test_media_quality.py`
-- 改 `delivery/sender.py`、`scheduler/`、`config/compat.py` 或公共模型 → **全量 pytest**。
+| 改动 | 重点回归（`tests/` 下） |
+| --- | --- |
+| 配置与迁移 | `test_config_contracts.py`、`test_config_migrations.py` |
+| 抓取与媒体 | `test_fetch_routing.py`、`test_nitter_rss.py`、`test_media_service.py` |
+| 预览与日志 | `test_status_link_preview.py`、`test_observability.py` |
+| 投递与并发 | `test_delivery_transport.py`、`test_delivery_concurrency.py` |
+| 终态与历史 | `test_scheduler_prepare_dispatch.py`、`test_scheduler_replay.py`、`test_storage_sqlite.py` |
+| Dashboard 与文档 | `test_dashboard_frontend.py`、`test_release_tools.py` |
 
-完整矩阵：`docs/dev/testing.md`。
+修改 `scheduler/`、`delivery/sender.py`、`config/compat.py` 或公共模型后跑全量 pytest。
+其余用例按[测试矩阵](./docs/development.md#测试矩阵)选择。使用共用工厂，修复缺陷补回归。
 
-## Review 清单
+## Git、CHANGELOG 与发版约束
 
-- 只改任务相关文件；手动 vs 后台行为差异保留。
-- 无提前写 seen；发送调用失败有失败 history 可重推；媒体准备失败缓存已清理；非 OneBot 平台未误用合并转发。
-- 引用媒体未当作者媒体；schema/compat/docs/测试已同步；对应测试已跑。
+- 只修改任务相关内容。禁止未经授权的破坏性 Git 操作、覆盖他人改动或强推。
+- 提交仅描述真实变更，无 AI 署名、`Co-Authored-By` 或生成工具尾注。
+- 临时产物放 `Temp/<任务短名>/`。不提交 `Progress/`、个人 `.agents/`、数据、缓存和下载物。
+- 用户可见变化同步使用说明与 [CHANGELOG.md](./CHANGELOG.md)，只描述相对主分支的行为变化。
+- 使用数字候选版本，禁止 `Unreleased` 和「未发布」标题。版本同步元数据、注册装饰器与 README 徽章。
+- 发布前补实际日期。主分支的 CHANGELOG 变化可能触发自动发版，合并前说明影响并确认授权。
+- [发布契约](./docs/development.md#发布契约)以 `scripts/release.py` 和 CI 工作流为准，禁止覆盖公开发布内容。
