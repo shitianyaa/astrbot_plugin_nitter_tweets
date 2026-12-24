@@ -10,9 +10,11 @@ from typing import Any
 try:
     from ..config.subscriptions import change_subscriptions_locked, default_import_group
     from ..scheduler import ScheduleGroup
+    from ..shared.scheduler_access import check_lock
 except ImportError:
     from config.subscriptions import change_subscriptions_locked, default_import_group
     from scheduler import ScheduleGroup
+    from shared.scheduler_access import check_lock
 
 
 class WebAPISubscriptionsMixin:
@@ -36,7 +38,7 @@ class WebAPISubscriptionsMixin:
                 f"单次最多删除 50 个关注账号，本次输入 {len(entries)} 个"
             )
 
-        async with self.scheduler._check_lock:
+        async with check_lock(self.scheduler):
             group, error = self._subscription_group(data)
             if group is None:
                 return self._error(error)

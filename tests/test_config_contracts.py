@@ -23,7 +23,6 @@ from scheduler.config import (
     GROUP_TYPE_TAG,
     SchedulerConfigReader,
 )
-from scheduler.runner import NitterTweetScheduler
 from shared.utils import DEFAULT_INSTANCES
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -959,7 +958,7 @@ def test_watch_queries_heal_object_form(group_id, query, make_config):
     "writable", [True, False], ids=["save-raises", "no-save-method"]
 )
 def test_explicit_repairs_roll_back_nested_and_flat_config(
-    make_config, operation, writable
+    make_config, make_scheduler, operation, writable
 ):
     groups = [
         {"group_id": "default", "watch_users": ["@NASA", "nasa", "bad name"]},
@@ -979,9 +978,7 @@ def test_explicit_repairs_roll_back_nested_and_flat_config(
     if operation == "heal":
         assert not reader.heal_watch_queries_config()
     else:
-        scheduler = object.__new__(NitterTweetScheduler)
-        scheduler.config = config
-        scheduler.config_reader = reader
+        scheduler = make_scheduler(config=config, config_reader=reader)
         info = scheduler.deduplicate_watch_users()
         assert info.changed and not info.saved
         assert info.save_error == (

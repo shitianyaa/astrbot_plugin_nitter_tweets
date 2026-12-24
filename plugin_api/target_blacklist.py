@@ -4,8 +4,10 @@ from typing import Any
 
 try:
     from ..config.subscriptions import save_target_blacklist
+    from ..shared.scheduler_access import target_blacklist_lock
 except ImportError:
     from config.subscriptions import save_target_blacklist
+    from shared.scheduler_access import target_blacklist_lock
 
 
 class WebAPITargetBlacklistMixin:
@@ -54,7 +56,7 @@ class WebAPITargetBlacklistMixin:
         if invalid:
             return self._error("无效博主用户名：" + ", ".join(invalid[:5]))
 
-        async with self.scheduler._target_blacklist_lock:
+        async with target_blacklist_lock(self.scheduler):
             info = reader.parse_target_blocked_users()
             save_error = save_target_blacklist(self.config, reader, info, target, users)
             if save_error:

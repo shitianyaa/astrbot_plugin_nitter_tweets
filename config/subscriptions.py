@@ -13,6 +13,7 @@ try:
         normalize_group_id,
     )
     from ..shared.observability import safe_log, sanitize_diagnostic
+    from ..shared.scheduler_access import check_lock, ensure_storage_ready
     from ..shared.watch_query import encode_watch_query
     from .compat import (
         TWEET_GROUP_TEMPLATE_KEY,
@@ -35,6 +36,7 @@ except ImportError:
         normalize_group_id,
     )
     from shared.observability import safe_log, sanitize_diagnostic
+    from shared.scheduler_access import check_lock, ensure_storage_ready
     from shared.watch_query import encode_watch_query
 
 if TYPE_CHECKING:
@@ -150,13 +152,13 @@ def set_import_group_queries(
 
 
 async def sync_import_config_groups(scheduler: Any) -> str:
-    async with scheduler._check_lock:
+    async with check_lock(scheduler):
         return await _sync_import_config_groups_locked(scheduler)
 
 
 async def _sync_import_config_groups_locked(scheduler: Any) -> str:
     try:
-        if not await scheduler._ensure_storage_ready():
+        if not await ensure_storage_ready(scheduler):
             return "调度存储初始化未完成，请稍后重试"
         schedule_groups = scheduler.config_reader.schedule_groups(
             log_invalid_targets=False
@@ -244,7 +246,7 @@ class SubscriptionChange:
 async def change_subscriptions_locked(
     config, scheduler, group: ScheduleGroup, entries: list[str], *, delete: bool
 ) -> SubscriptionChange:
-    """Caller holds _check_lock from group resolution through the final sync."""
+    """Caller holds check_lock from group resolution through the final sync."""
     if group.is_tag_group:
         sources = {
             item.account_key: encode_watch_query(item.query, item.type)

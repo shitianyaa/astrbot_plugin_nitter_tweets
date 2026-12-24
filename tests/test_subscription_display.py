@@ -12,7 +12,6 @@ from plugin_api.api import NitterWebAPI
 from rendering.tweets import TweetMessageRenderer
 from scheduler.config import SchedulerConfigReader
 from scheduler.models import ScheduledCheckResult, ScheduledPushResult, SourceStatus
-from scheduler.runner import NitterTweetScheduler
 from scheduler.runner_send import SchedulerSendMixin
 from scheduler.runner_status import SchedulerStatusMixin
 from shared import TweetItem, format_subscription_count, format_subscription_source
@@ -284,9 +283,10 @@ def test_structured_log_keeps_all_operational_warnings_and_accurate_labels():
     assert result.needs_attention is True
 
 
-def test_brief_scheduler_log_uses_warning_for_partial_delivery(monkeypatch):
-    scheduler = object.__new__(NitterTweetScheduler)
-    scheduler.config = {}
+def test_brief_scheduler_log_uses_warning_for_partial_delivery(
+    monkeypatch, make_scheduler
+):
+    scheduler = make_scheduler()
     result = ScheduledCheckResult(
         reason="interval:20m",
         pushes=[
@@ -308,9 +308,10 @@ def test_brief_scheduler_log_uses_warning_for_partial_delivery(monkeypatch):
     mock_logger.info.assert_not_called()
 
 
-def test_structured_log_all_success_needs_no_attention_and_logs_info_only(monkeypatch):
-    scheduler = object.__new__(NitterTweetScheduler)
-    scheduler.config = {}
+def test_structured_log_all_success_needs_no_attention_and_logs_info_only(
+    monkeypatch, make_scheduler
+):
+    scheduler = make_scheduler()
     source = "list:2081623084780671084"
     result = ScheduledCheckResult(
         reason="interval:20m",

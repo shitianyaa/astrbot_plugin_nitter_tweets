@@ -554,9 +554,7 @@ def test_failed_fetch_avoids_false_no_update_and_repeated_reasons():
     assert "独立错误" in summary
 
 
-def test_recovered_fetch_has_one_info_summary(monkeypatch):
-    from scheduler.runner import NitterTweetScheduler
-
+def test_recovered_fetch_has_one_info_summary(monkeypatch, make_scheduler):
     logger = MagicMock()
     monkeypatch.setattr("shared.observability.logger", logger)
     result = ScheduledCheckResult(
@@ -565,7 +563,7 @@ def test_recovered_fetch_has_one_info_summary(monkeypatch):
         source_attempts={"alice": ["FxTwitter=失败: HTTP 500", "单账号RSS=成功"]},
         source_instance_numbers={"alice": 2},
     )
-    object.__new__(NitterTweetScheduler)._log_check_result(result)
+    make_scheduler()._log_check_result(result)
     logger.warning.assert_not_called()
     logger.info.assert_called_once()
     message = logger.info.call_args.args[0]

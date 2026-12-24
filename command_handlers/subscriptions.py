@@ -16,6 +16,7 @@ try:
     from ..scheduler import ScheduleGroup
     from ..shared.group_ids import DEFAULT_GROUP_ID, DEFAULT_GROUP_NAME
     from ..shared.observability import safe_log
+    from ..shared.scheduler_access import check_lock
     from ..shared.watch_query import normalize_watch_query
 except ImportError:
     from config.subscriptions import (
@@ -27,6 +28,7 @@ except ImportError:
     from scheduler import ScheduleGroup
     from shared.group_ids import DEFAULT_GROUP_ID, DEFAULT_GROUP_NAME
     from shared.observability import safe_log
+    from shared.scheduler_access import check_lock
     from shared.watch_query import normalize_watch_query
 
 
@@ -125,7 +127,7 @@ class SubscriptionCommandMixin:
     async def _cmd_tweets_dedup_impl(self, event: AstrMessageEvent):
         """规范化并去重定时订阅账号列表。"""
         event.stop_event()
-        async with self.scheduler._check_lock:
+        async with check_lock(self.scheduler):
             info = self.scheduler.deduplicate_watch_users()
 
         lines = [
@@ -194,7 +196,7 @@ class SubscriptionCommandMixin:
         self, event: AstrMessageEvent, args: str, *, tag: bool, delete: bool, usage: str
     ) -> None:
         event.stop_event()
-        async with self.scheduler._check_lock:
+        async with check_lock(self.scheduler):
             entries, group, group_error = self._parse_subscription_import_args(args)
             message = self._subscription_input_error(
                 entries, group, group_error, tag=tag, delete=delete, usage=usage

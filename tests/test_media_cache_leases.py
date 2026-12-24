@@ -464,11 +464,9 @@ def test_cache_result_serializes_active_lease_skips():
     assert payload["skipped_active"] == 2
 
 
-def test_scheduler_batch_cleanup_continues_after_one_failure():
-    from scheduler.runner import NitterTweetScheduler
+def test_scheduler_batch_cleanup_continues_after_one_failure(make_scheduler):
     from scheduler.models import PendingTweetBatch
 
-    scheduler = NitterTweetScheduler.__new__(NitterTweetScheduler)
     cleaned: list[str] = []
 
     async def cleanup_one(batch: PendingTweetBatch) -> None:
@@ -477,7 +475,7 @@ def test_scheduler_batch_cleanup_continues_after_one_failure():
         cleaned.append(batch.username)
         batch.media_cleaned = True
 
-    scheduler._cleanup_batch_media = cleanup_one  # type: ignore[method-assign]
+    scheduler = make_scheduler(_cleanup_batch_media=cleanup_one)
 
     batches = [
         PendingTweetBatch(

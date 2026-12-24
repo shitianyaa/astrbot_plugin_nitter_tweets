@@ -11,18 +11,9 @@ import datetime as dt
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-from scheduler.models import ScheduledCheckResult
-from scheduler.runner import CN_TZ, NitterTweetScheduler
-
-
-def _scheduler() -> NitterTweetScheduler:
-    scheduler = NitterTweetScheduler.__new__(NitterTweetScheduler)
-    scheduler._schedule_plans = {}
-    scheduler._last_interval_slots = {}
-    scheduler._daily_slots = {}
-    scheduler._last_daily_check = {}
-    scheduler._log_verbose_info = lambda *_args, **_kwargs: None
-    return scheduler
+from scheduler.runner import CN_TZ
+from scheduler.timing import ScheduleTimingTracker
+from tests.conftest import make_scheduler
 
 
 def _group(
@@ -44,55 +35,24 @@ def _at(hour: int, minute: int, second: int = 0) -> dt.datetime:
 
 
 def _storage_gate_scheduler():
-    scheduler = NitterTweetScheduler.__new__(NitterTweetScheduler)
-    group = SimpleNamespace(
-        group_id="g1",
-        name="g1",
-        group_type="blogger",
-        enabled=True,
-        account_keys=["g1"],
-        targets=["telegram:FriendMessage:1"],
-    )
-    scheduler._migration_done = False
-    scheduler._storage_init_lock = asyncio.Lock()
-    scheduler._storage_ready = asyncio.Event()
-    scheduler._storage_init_error = ""
-    scheduler._check_lock = asyncio.Lock()
-    scheduler._schedule_groups = lambda **_kwargs: [group]
-    scheduler._schedule_group = lambda _name, **_kwargs: group
-    scheduler.config = {}
-    scheduler._plugin_reenabled = False
-    scheduler._init_push_control()
-    scheduler.storage = SimpleNamespace(
-        migrate_and_sync=AsyncMock(),
-        recover_schedule_deliveries=AsyncMock(return_value={}),
-        get_push_pauses=AsyncMock(return_value=(False, set())),
-    )
-    scheduler._new_check_result = lambda reason, selected, _target=None: (
-        ScheduledCheckResult(
-            reason=reason,
-            group_id=selected.group_id,
-            group_name=selected.name,
-            group_type=selected.group_type,
-            users=list(selected.account_keys),
-            targets=list(selected.targets),
-        )
-    )
+    group_config = {
+        "group_id": "g1",
+        "name": "g1",
+        "group_type": "blogger",
+        "enabled": True,
+        "watch_users": ["g1"],
+        "push_targets": ["telegram:FriendMessage:1"],
+    }
+    scheduler = make_scheduler(config={"tweet_groups": [group_config]})
+    group = scheduler.config_reader.schedule_group("g1")
     scheduler._run_check_unlocked = AsyncMock(
-        return_value=ScheduledCheckResult(
-            reason="manual_command",
-            group_id=group.group_id,
-            group_name=group.name,
-            group_type=group.group_type,
-            users=list(group.account_keys),
-            targets=list(group.targets),
-        )
+        return_value=scheduler._new_check_result("manual_command", group)
     )
     return scheduler, group
 
 
 def test_daily_times_do_not_all_fire_after_startup():
-    scheduler = _scheduler()
+    scheduler = make_scheduler()
     group = _group()
 
     assert scheduler._scheduled_reasons(group, _at(14, 0)) == []
@@ -102,7 +62,7 @@ def test_daily_times_do_not_all_fire_after_startup():
 
 
 def test_daily_fires_once_when_configured_time_passes():
-    scheduler = _scheduler()
+    scheduler = make_scheduler()
     group = _group(daily_times=[(21, 0)])
 
     assert scheduler._scheduled_reasons(group, _at(20, 59)) == []
@@ -115,7 +75,7 @@ def test_daily_fires_once_when_configured_time_passes():
 
 
 def test_daily_catches_up_when_tick_is_late():
-    scheduler = _scheduler()
+    scheduler = make_scheduler()
     group = _group(daily_times=[(21, 0)])
 
     assert scheduler._scheduled_reasons(group, _at(20, 59)) == []
@@ -124,7 +84,7 @@ def test_daily_catches_up_when_tick_is_late():
 
 
 def test_startup_seeding_suppresses_first_interval_round():
-    scheduler = _scheduler()
+    scheduler = make_scheduler()
     group = _group(interval=True, daily_times=[])
 
     assert scheduler._scheduled_reasons(group, _at(14, 0)) == []
@@ -133,7 +93,7 @@ def test_startup_seeding_suppresses_first_interval_round():
 
 
 def test_interval_reason_repeats_until_consumed():
-    scheduler = _scheduler()
+    scheduler = make_scheduler()
     group = _group(interval=True, daily_times=[])
 
     assert scheduler._scheduled_reasons(group, _at(14, 0)) == []
@@ -144,7 +104,7 @@ def test_interval_reason_repeats_until_consumed():
 
 
 def test_zero_interval_allows_daily_or_manual_only():
-    scheduler = _scheduler()
+    scheduler = make_scheduler()
     group = _group(daily_times=[])
     assert scheduler._scheduled_reasons(group, _at(12, 0)) == []
     assert scheduler._scheduled_reasons(group, _at(20, 0)) == []
@@ -153,7 +113,7 @@ def test_zero_interval_allows_daily_or_manual_only():
 
 
 def test_distinct_group_intervals_and_daily_share_one_check():
-    scheduler = _scheduler()
+    scheduler = make_scheduler()
     a = _group(interval=True, daily_times=[(14, 30)])
     b = _group(interval=True, daily_times=[])
     b.group_id = "g2"
@@ -169,7 +129,7 @@ def test_distinct_group_intervals_and_daily_share_one_check():
 
 
 def test_edit_interval_seeds_new_slots_without_immediate_check():
-    scheduler = _scheduler()
+    scheduler = make_scheduler()
     group = _group(interval=True, daily_times=[])
     assert not scheduler._scheduled_reasons(group, _at(14, 0))
     group.check_interval_minutes = 5
@@ -178,6 +138,80 @@ def test_edit_interval_seeds_new_slots_without_immediate_check():
     group.daily_check_times = [(12, 0)]
     group.daily_check_enabled = True
     assert not scheduler._scheduled_reasons(group, _at(14, 7))
+
+
+def test_tracker_only_consumes_the_reasons_that_ran():
+    tracker = ScheduleTimingTracker()
+    group = _group(interval=True, daily_times=[(14, 30)])
+    now = _at(14, 30)
+    assert not tracker.scheduled_reasons(group, _at(14, 25))
+    due = ["interval:30m", "daily:14:30"]
+    assert tracker.scheduled_reasons(group, now) == due
+    tracker.consume_schedule_slots(group, "manual_command", now)
+    assert tracker.scheduled_reasons(group, now) == due
+    tracker.consume_schedule_slots(group, due[0], now)
+    assert tracker.scheduled_reasons(group, now) == [due[1]]
+    tracker.consume_schedule_slots(group, due[1], now)
+    assert not tracker.scheduled_reasons(group, _at(14, 30, 30))
+    assert tracker.daily_slots["g1"] == {"2026-07-26:14:30"}
+
+
+def test_daily_edit_reseeds_and_keeps_consumed_times_until_next_day():
+    tracker = ScheduleTimingTracker()
+    group = _group(daily_times=[(9, 0)])
+    assert not tracker.scheduled_reasons(group, _at(9, 0))
+    group.daily_check_times[:] = [(8, 0), (9, 0), (12, 0)]
+    assert not tracker.scheduled_reasons(group, _at(8, 59))
+    assert not tracker.scheduled_reasons(group, _at(9, 0))
+    assert tracker.scheduled_reasons(group, _at(12, 3)) == ["daily:12:00"]
+    tracker.consume_schedule_slots(group, "daily:12:00", _at(12, 3))
+    assert not tracker.scheduled_reasons(group, _at(12, 4))
+    tomorrow = _at(9, 0) + dt.timedelta(days=1)
+    assert tracker.scheduled_reasons(group, tomorrow) == ["daily:08:00", "daily:09:00"]
+
+
+def test_daily_slot_pruning_keeps_today_and_does_not_affect_other_groups():
+    tracker = ScheduleTimingTracker()
+    group = _group(daily_times=[(9, 0)])
+    tracker.scheduled_reasons(group, _at(9, 0))
+    tracker.daily_slots["g1"].update(
+        f"{(_at(9, 0) - dt.timedelta(days=days)).date()}:09:00"
+        for days in range(1, 257)
+    )
+    tracker.daily_slots["g2"] = {"2026-07-25:09:00"}
+    assert not tracker.scheduled_reasons(group, _at(9, 1))
+    assert tracker.daily_slots == {
+        "g1": {"2026-07-26:09:00"},
+        "g2": {"2026-07-25:09:00"},
+    }
+
+
+def test_timing_compatibility_dicts_follow_tracker_and_disabled_groups_are_forgotten():
+    scheduler = make_scheduler(run_check=AsyncMock())
+    group = _group(interval=True, daily_times=[(9, 0)])
+    for name in (
+        "last_interval_slots",
+        "daily_slots",
+        "last_daily_check",
+        "schedule_plans",
+    ):
+        slots = {}
+        setattr(scheduler, "_" + name, slots)
+        assert (
+            getattr(scheduler._timing, name) is getattr(scheduler, "_" + name) is slots
+        )
+    scheduler._seed_schedule_slots(group, _at(9, 0))
+    assert scheduler._daily_slots["g1"] == {"2026-07-26:09:00"}
+    assert not scheduler._scheduled_reasons(group, _at(9, 0))
+    assert scheduler._scheduled_reasons(group, _at(9, 30)) == ["interval:30m"]
+
+    asyncio.run(scheduler._tick())
+    assert not scheduler._schedule_plans
+    assert not scheduler._last_interval_slots
+    assert not scheduler._last_daily_check
+    assert not scheduler._daily_slots
+    assert not scheduler._scheduled_reasons(group, _at(9, 30))
+    scheduler.run_check.assert_not_awaited()
 
 
 def test_storage_initialization_is_shared_by_concurrent_waiters():

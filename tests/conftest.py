@@ -2,16 +2,16 @@
 
 from __future__ import annotations
 
-import asyncio
 from copy import deepcopy
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
 if TYPE_CHECKING:
     from delivery import TweetSender
+    from scheduler import NitterTweetScheduler
 
 
 def make_sender(config: dict | None = None, **overrides) -> TweetSender:
@@ -54,6 +54,44 @@ def make_config():
     return FakeConfig
 
 
+def make_scheduler(config: dict | None = None, **overrides) -> NitterTweetScheduler:
+    """完整初始化调度器，保留传入配置对象的身份，默认不访问本机数据库。"""
+    from scheduler import NitterTweetScheduler
+    from tests import scheduler_test_helpers as fakes
+
+    storage = overrides.pop("storage", None)
+    if storage is None:
+        storage = SimpleNamespace(
+            migrate_and_sync=AsyncMock(),
+            recover_schedule_deliveries=AsyncMock(return_value={}),
+            get_push_pauses=AsyncMock(return_value=(False, set())),
+            get_pending_baselines=AsyncMock(return_value=set()),
+            get_schedule_sources=AsyncMock(return_value={}),
+            reset_push_baselines=AsyncMock(),
+            close=Mock(),
+        )
+    with patch("scheduler.runner.StorageAdapter", return_value=storage):
+        scheduler = NitterTweetScheduler(
+            owner=overrides.pop("owner", fakes._Owner()),
+            context=overrides.pop("context", SimpleNamespace(send_message=AsyncMock())),
+            config=FakeConfig() if config is None else config,
+            nitter=overrides.pop("nitter", fakes._Nitter()),
+            media=overrides.pop("media", fakes._Media()),
+            sender=overrides.pop("sender", fakes._Sender()),
+            translator=overrides.pop("translator", fakes._Translator()),
+            plugin_reenabled=overrides.pop("plugin_reenabled", False),
+            config_upgrade_pending=overrides.pop("config_upgrade_pending", False),
+        )
+    for name, value in overrides.items():
+        setattr(scheduler, name, value)
+    return scheduler
+
+
+@pytest.fixture(name="make_scheduler")
+def _make_scheduler_fixture():
+    return make_scheduler
+
+
 @pytest.fixture
 def command_event():
     return SimpleNamespace(stop_event=Mock(), plain_result=str, send=AsyncMock())
@@ -62,17 +100,14 @@ def command_event():
 @pytest.fixture
 def make_subscription_plugin():
     from main import NitterTweetsPlugin
-    from scheduler.config import SchedulerConfigReader
 
     def build(config):
         plugin = object.__new__(NitterTweetsPlugin)
         plugin.config = config
-        plugin.scheduler = SimpleNamespace(
-            config_reader=SchedulerConfigReader(config, context=None),
-            _check_lock=asyncio.Lock(),
-            _target_blacklist_lock=asyncio.Lock(),
+        plugin.scheduler = make_scheduler(
+            config=config,
+            context=None,
             _ensure_storage_ready=AsyncMock(return_value=True),
-            storage=SimpleNamespace(migrate_and_sync=AsyncMock()),
         )
         return plugin
 

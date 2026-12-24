@@ -1,23 +1,9 @@
 from __future__ import annotations
 
-try:
-    from ..shared.delivery_trace import (
-        trace_delivery_task,
-        take_delivery_trace,
-        delivery_reason,
-    )
-except ImportError:
-    from shared.delivery_trace import (
-        trace_delivery_task,
-        take_delivery_trace,
-        delivery_reason,
-    )
-
 import asyncio
 import copy
 import datetime as dt
 import time
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from astrbot.api import logger
 
@@ -26,11 +12,13 @@ try:
     from ..shared import (
         TweetItem,
         format_subscription_source,
+        normalize_seen_account_key,
         redact_instance_urls,
         safe_block_log,
     )
+    from ..shared.delivery_trace import delivery_reason, trace_delivery_task
     from ..shared.group_ids import GLOBAL_GROUP_ID
-    from ..shared import normalize_seen_account_key
+    from ..shared.utils import CN_TZ
     from ..storage import PushHistoryRecord, StorageAdapter
     from .config import (
         ScheduleGroup,
@@ -53,6 +41,7 @@ try:
     from .runner_seen import SchedulerSeenMixin
     from .runner_send import SchedulerSendMixin
     from .runner_status import SchedulerStatusMixin
+    from .timing import SchedulePlan, ScheduleTimingTracker
 except ImportError:
     from ai import translation_task
     from scheduler.config import (
@@ -76,6 +65,7 @@ except ImportError:
     from scheduler.runner_seen import SchedulerSeenMixin
     from scheduler.runner_send import SchedulerSendMixin
     from scheduler.runner_status import SchedulerStatusMixin
+    from scheduler.timing import SchedulePlan, ScheduleTimingTracker
     from shared import (
         TweetItem,
         format_subscription_source,
@@ -83,14 +73,10 @@ except ImportError:
         redact_instance_urls,
         safe_block_log,
     )
+    from shared.delivery_trace import delivery_reason, trace_delivery_task
     from shared.group_ids import GLOBAL_GROUP_ID
+    from shared.utils import CN_TZ
     from storage import PushHistoryRecord, StorageAdapter
-
-
-try:
-    CN_TZ = ZoneInfo("Asia/Shanghai")
-except ZoneInfoNotFoundError:
-    CN_TZ = dt.timezone(dt.timedelta(hours=8), name="Asia/Shanghai")
 
 
 POLL_SECONDS = 30
@@ -137,11 +123,7 @@ class NitterTweetScheduler(
         # 单条与批量重推共享的在途记录集合：登记与检查之间不得有挂起点，
         # 防止同一记录同时走两条路径重复发送。
         self._replay_inflight_ids: set[int] = set()
-        self._last_interval_slots: dict[str, int] = {}
-        self._daily_slots: dict[str, set[str]] = {}
-        self._last_daily_check: dict[str, dt.datetime] = {}
-        self._schedule_plans: dict[str, tuple[int, tuple[tuple[int, int], ...]]] = {}
-        self._last_enabled_state: bool | None = None
+        self._timing = ScheduleTimingTracker()
         # 最近一次检查完成的 Unix 时间戳（含手动与定时）；未执行过为 None。
         # 仅供 WebUI 总览展示，进程重启后重置。
         self._last_check_at: float | None = None
@@ -204,7 +186,7 @@ class NitterTweetScheduler(
         except Exception as exc:
             # A task may have failed before unload (for example during a
             # migration retry).  Still close storage and let unload finish.
-            logger.warning(f"[NitterTweets] 调度器停止时任务异常: {exc}")
+            safe_block_log("warning", f"[NitterTweets] 调度器停止时任务异常: {exc}")
         finally:
             self._task = None
 
@@ -247,7 +229,7 @@ class NitterTweetScheduler(
             except asyncio.CancelledError:
                 break
             except Exception as exc:
-                logger.error(f"[NitterTweets] 调度器异常: {exc}", exc_info=True)
+                safe_block_log("error", f"[NitterTweets] 调度器异常: {exc}")
                 await asyncio.sleep(60)
                 continue
             await asyncio.sleep(POLL_SECONDS)
@@ -263,8 +245,17 @@ class NitterTweetScheduler(
             for group in self._schedule_groups(log_invalid_targets=False)
         )
 
-    def _log_verbose_info(self, message: str) -> None:
-        safe_block_log("debug", message)
+    @property
+    def check_lock(self) -> asyncio.Lock:
+        """订阅配置写入与分组检查共用的锁。"""
+        return self._check_lock
+
+    @property
+    def target_blacklist_lock(self) -> asyncio.Lock:
+        return self._target_blacklist_lock
+
+    async def ensure_storage_ready(self) -> bool:
+        return await self._ensure_storage_ready()
 
     async def _ensure_storage_ready(self) -> bool:
         """Serialize storage migration for the scheduler and manual checks."""
@@ -294,10 +285,10 @@ class NitterTweetScheduler(
             except Exception as exc:
                 duration_ms = (time.perf_counter() - started) * 1000
                 self._storage_init_error = str(exc)
-                logger.error(
+                safe_block_log(
+                    "error",
                     "[NitterTweets] 调度存储初始化失败: "
                     f"duration_ms={duration_ms:.1f}, error={exc}",
-                    exc_info=True,
                 )
                 return False
 
@@ -319,34 +310,6 @@ class NitterTweetScheduler(
                 f"[NitterTweets] 恢复未结算的投递记录: group={group_id}，投递待核实 {count} 条",
             )
 
-    def _log_check_result(
-        self, result: ScheduledCheckResult, duration_ms: float | None = None
-    ) -> None:
-        for source, attempts in result.source_attempts.items():
-            if len(attempts) > 1:
-                safe_block_log(
-                    "debug",
-                    f"[NitterTweets] 抓取完整轨迹: group={result.group_id}, "
-                    f"source={source}, attempts={' ➔ '.join(attempts)}",
-                )
-        trace = take_delivery_trace()
-        summary = result.format_structured_task_log(
-            duration_ms=duration_ms, delivery_trace=trace
-        )
-        safe_block_log(
-            "warning" if result.needs_attention or trace.warnings else "info",
-            summary,
-        )
-
-    def _log_enabled_state(self, enabled: bool) -> None:
-        if self._last_enabled_state is enabled:
-            return
-        self._last_enabled_state = enabled
-        if enabled:
-            self._log_verbose_info("[NitterTweets] 调度器已启用分组计划")
-        else:
-            self._log_verbose_info("[NitterTweets] 调度器闲置，暂无启用的定时计划")
-
     async def _tick(self) -> None:
         groups = [
             group
@@ -354,11 +317,7 @@ class NitterTweetScheduler(
             if group.enabled and group.has_schedule
         ]
         self._log_enabled_state(bool(groups))
-        for gid in self._schedule_plans.keys() - {group.group_id for group in groups}:
-            self._schedule_plans.pop(gid)
-            self._last_interval_slots.pop(gid, None)
-            self._last_daily_check.pop(gid, None)
-            self._daily_slots.pop(gid, None)
+        self._timing.retain_groups({group.group_id for group in groups})
         for group in groups:
             now = dt.datetime.now(CN_TZ)
             reasons = self._scheduled_reasons(group, now)
@@ -372,73 +331,47 @@ class NitterTweetScheduler(
                     group_name=group.group_id,
                 )
 
+    # 兼容原有读写入口，时间槽始终由同一个 tracker 持有。
+    @property
+    def _last_interval_slots(self) -> dict[str, int]:
+        return self._timing.last_interval_slots
+
+    @_last_interval_slots.setter
+    def _last_interval_slots(self, slots: dict[str, int]) -> None:
+        self._timing.last_interval_slots = slots
+
+    @property
+    def _daily_slots(self) -> dict[str, set[str]]:
+        return self._timing.daily_slots
+
+    @_daily_slots.setter
+    def _daily_slots(self, slots: dict[str, set[str]]) -> None:
+        self._timing.daily_slots = slots
+
+    @property
+    def _last_daily_check(self) -> dict[str, dt.datetime]:
+        return self._timing.last_daily_check
+
+    @_last_daily_check.setter
+    def _last_daily_check(self, checks: dict[str, dt.datetime]) -> None:
+        self._timing.last_daily_check = checks
+
+    @property
+    def _schedule_plans(self) -> dict[str, SchedulePlan]:
+        return self._timing.schedule_plans
+
+    @_schedule_plans.setter
+    def _schedule_plans(self, plans: dict[str, SchedulePlan]) -> None:
+        self._timing.schedule_plans = plans
+
     def _scheduled_reasons(self, group: ScheduleGroup, now: dt.datetime) -> list[str]:
-        reasons: list[str] = []
-        group_id = group.group_id
-
-        plan = (group.check_interval_minutes, tuple(group.daily_check_times))
-        if self._schedule_plans.get(group_id) != plan:
-            self._schedule_plans[group_id] = plan
-            self._seed_schedule_slots(group, now)
-            return reasons
-
-        if group.check_interval_minutes > 0:
-            interval_minutes = group.check_interval_minutes
-            slot = int(now.timestamp() // (interval_minutes * 60))
-            if slot != self._last_interval_slots.get(group_id):
-                reasons.append(f"interval:{interval_minutes}m")
-
-        if group.daily_check_enabled:
-            daily_slots = self._daily_slots.setdefault(group_id, set())
-            last_check = self._last_daily_check.get(group_id)
-            for hour, minute in group.daily_check_times:
-                target_time = now.replace(
-                    hour=hour, minute=minute, second=0, microsecond=0
-                )
-                if last_check is None or now >= target_time > last_check:
-                    slot_key = f"{now.date().isoformat()}:{hour:02d}:{minute:02d}"
-                    if slot_key not in daily_slots:
-                        reasons.append(f"daily:{hour:02d}:{minute:02d}")
-
-            if len(daily_slots) > 256:
-                today = now.date().isoformat()
-                self._daily_slots[group_id] = {
-                    slot for slot in daily_slots if slot.startswith(today)
-                }
-
-        return reasons
+        return self._timing.scheduled_reasons(group, now)
 
     def _seed_schedule_slots(self, group: ScheduleGroup, now: dt.datetime) -> None:
-        group_id = group.group_id
-        if group.check_interval_minutes > 0:
-            interval_minutes = group.check_interval_minutes
-            self._last_interval_slots[group_id] = int(
-                now.timestamp() // (interval_minutes * 60)
-            )
-
-        if group.daily_check_enabled:
-            self._last_daily_check[group_id] = now
-            daily_slots = self._daily_slots.setdefault(group_id, set())
-            for hour, minute in group.daily_check_times:
-                if now.hour == hour and now.minute == minute:
-                    daily_slots.add(f"{now.date().isoformat()}:{hour:02d}:{minute:02d}")
+        self._timing.seed_schedule_slots(group, now)
 
     def _consume_schedule_slots(self, group: ScheduleGroup, reason: str) -> None:
-        group_id = group.group_id
-        now = dt.datetime.now(CN_TZ)
-
-        if group.check_interval_minutes > 0 and "interval:" in reason:
-            interval_minutes = group.check_interval_minutes
-            slot = int(now.timestamp() // (interval_minutes * 60))
-            self._last_interval_slots[group_id] = slot
-
-        if group.daily_check_enabled and "daily:" in reason:
-            daily_slots = self._daily_slots.setdefault(group_id, set())
-            for hour, minute in group.daily_check_times:
-                if now.hour == hour and now.minute == minute:
-                    slot_key = f"{now.date().isoformat()}:{hour:02d}:{minute:02d}"
-                    daily_slots.add(slot_key)
-            self._last_daily_check[group_id] = now
+        self._timing.consume_schedule_slots(group, reason, dt.datetime.now(CN_TZ))
 
     @trace_delivery_task
     async def run_check(
@@ -451,38 +384,23 @@ class NitterTweetScheduler(
         group = self._schedule_group(group_name)
         if group is None:
             result = self._unknown_group_result(reason, group_name)
-            safe_block_log("warning", result.format_log_summary())
+            self._reporter.log_check_skipped(result)
             return result
 
         observable = self._is_observable_check_reason(reason)
         started = time.perf_counter() if observable else 0.0
         if observable:
-            type_map = {
-                "blogger": "博主",
-                "tag": "标签",
-                "list": "List",
-            }
-            type_cn = type_map.get(group.group_type, group.group_type)
-            safe_block_log(
-                "info",
-                f"[NitterTweets] 开始检查: {group.name}({group.group_id}) · "
-                f"{len(group.account_keys)} 个{type_cn}",
-            )
+            self._reporter.log_check_started(group)
 
         try:
             if not await self._ensure_storage_ready():
                 result = self._new_check_result(reason, group, target_override)
                 result.skipped_reason = "storage_not_ready"
-                safe_block_log(
-                    "warning",
-                    "[NitterTweets] 检查因存储未就绪跳过: "
-                    f"group_id={group.group_id}, group_type={group.group_type}, "
-                    f"reason={reason}, error={self._storage_init_error or 'unknown'}",
-                )
+                self._reporter.log_check_skipped(result, self._storage_init_error)
             elif not observable and self._check_lock.locked():
                 result = self._new_check_result(reason, group, target_override)
                 result.skipped_reason = "check_already_running"
-                safe_block_log("warning", result.format_log_summary())
+                self._reporter.log_check_skipped(result)
             else:
                 async with self._check_lock:
                     current_group = self._schedule_group(group.group_id)
@@ -508,14 +426,7 @@ class NitterTweetScheduler(
         except Exception as exc:
             if observable:
                 duration_ms = (time.perf_counter() - started) * 1000
-                safe_block_log(
-                    "error",
-                    "[NitterTweets] 检查异常: "
-                    f"group_id={group.group_id}, group_type={group.group_type}, "
-                    f"sources={len(group.account_keys)}, targets={len(group.targets)}, "
-                    f"reason={reason}, duration_ms={duration_ms:.1f}, error={exc}",
-                    exc_info=True,
-                )
+                self._reporter.log_check_exception(group, reason, duration_ms, exc)
             raise
 
         self._last_check_at = time.time()
@@ -525,11 +436,6 @@ class NitterTweetScheduler(
     def last_check_at(self) -> float | None:
         """最近一次检查完成时间（Unix 时间戳）；从未执行过返回 None。"""
         return self._last_check_at
-
-    @staticmethod
-    def _is_observable_check_reason(reason: str) -> bool:
-        normalized = str(reason or "").strip().lower()
-        return normalized.startswith("manual")
 
     async def replay_push_history(
         self,
@@ -1011,28 +917,6 @@ class NitterTweetScheduler(
         safe_block_log(
             "info",
             f"[NitterTweets] 批量重推分组完成: group_id={group.group_id}, group_type={group.group_type}, sources={len(batches)}, records={len(all_tweets)}, targets={len(targets)}, success_targets={success_targets}, failed_targets={len(failed_targets)}, duration_ms={duration_ms:.1f}",
-        )
-
-    def _new_check_result(
-        self,
-        reason: str,
-        group: ScheduleGroup,
-        target_override: list[str] | None = None,
-    ) -> ScheduledCheckResult:
-        targets = (
-            list(target_override) if target_override is not None else group.targets
-        )
-        targets = self._order_targets_for_push(targets)
-        invalid_targets = [] if target_override is not None else group.invalid_targets
-        return ScheduledCheckResult(
-            reason=reason,
-            group_id=group.group_id,
-            group_name=group.name,
-            group_type=group.group_type,
-            users=list(group.account_keys),
-            targets=targets,
-            invalid_targets=invalid_targets,
-            max_tweets_per_check=group.max_tweets_per_check,
         )
 
     async def _commit_baseline_rebuild(
@@ -1792,21 +1676,4 @@ class NitterTweetScheduler(
     ) -> ScheduleGroup | None:
         return self.config_reader.schedule_group(
             group_name, log_invalid_targets=log_invalid_targets
-        )
-
-    def _unknown_group_result(
-        self, reason: str, group_name: str
-    ) -> ScheduledCheckResult:
-        requested = str(group_name or "").strip() or GLOBAL_GROUP_ID
-        return ScheduledCheckResult(
-            reason=reason,
-            group_id=requested,
-            group_name=requested,
-            group_type="blogger",
-            skipped_reason="unknown_group",
-            available_groups=[
-                f"{group.name} ({group.group_id})"
-                for group in self._schedule_groups(log_invalid_targets=False)
-            ],
-            merge_tweet_threshold=self._merge_tweet_threshold(),
         )

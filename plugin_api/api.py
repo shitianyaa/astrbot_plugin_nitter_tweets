@@ -18,6 +18,8 @@ try:
         save_subscription_config,
     )
     from ..scheduler import ScheduleGroup
+    from ..shared.observability import safe_block_log, sanitize_diagnostic
+    from ..shared.scheduler_access import check_lock, ensure_storage_ready
     from .api_config import WebAPIConfigMixin
     from .api_history import WebAPIHistoryMixin
     from .api_logs import WebAPILogsMixin
@@ -45,6 +47,8 @@ except ImportError:
     from plugin_api.target_blacklist import WebAPITargetBlacklistMixin
     from plugin_api.groups import WebUIGroupEditor
     from scheduler import ScheduleGroup
+    from shared.observability import safe_block_log, sanitize_diagnostic
+    from shared.scheduler_access import check_lock, ensure_storage_ready
 
 
 PLUGIN_NAME = "astrbot_plugin_nitter_tweets"
@@ -270,7 +274,7 @@ class NitterWebAPI(
 
     @asynccontextmanager
     async def _try_group_write_lock(self) -> AsyncIterator[bool]:
-        lock = self.scheduler._check_lock
+        lock = check_lock(self.scheduler)
         try:
             # A free lock acquires inline. Never queue a write behind a check,
             # even during handoff to an already waiting check.
@@ -414,12 +418,12 @@ class NitterWebAPI(
 
     async def _sync_groups(self) -> str:
         try:
-            if not await self.scheduler._ensure_storage_ready():
+            if not await ensure_storage_ready(self.scheduler):
                 return "调度存储初始化未完成，请稍后重试"
             await self.storage.migrate_and_sync(self._schedule_groups())
         except Exception as exc:
-            error = str(exc)
-            logger.warning(f"[NitterTweets] WebUI 分组同步失败: {error}")
+            error = sanitize_diagnostic(exc) or type(exc).__name__
+            safe_block_log("warning", f"[NitterTweets] WebUI 分组同步失败: {error}")
             return error
         return ""
 

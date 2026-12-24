@@ -6,9 +6,11 @@ from astrbot.core.star.filter.command import GreedyStr
 try:
     from ..config.subscriptions import save_target_blacklist
     from ..delivery import TweetSender
+    from ..shared.scheduler_access import target_blacklist_lock
 except ImportError:
     from config.subscriptions import save_target_blacklist
     from delivery import TweetSender
+    from shared.scheduler_access import target_blacklist_lock
 
 
 class TargetBlacklistCommandMixin:
@@ -76,7 +78,7 @@ class TargetBlacklistCommandMixin:
 
         normalized: list[str] = []
         duplicates: list[str] = []
-        async with self.scheduler._target_blacklist_lock:
+        async with target_blacklist_lock(self.scheduler):
             try:
                 info = self.scheduler.config_reader.parse_target_blocked_users()
             except Exception as exc:
