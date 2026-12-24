@@ -10,9 +10,14 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from config.subscriptions import sync_import_config_groups
+from config import subscriptions
+from scheduler.config import SchedulerConfigReader
 from scheduler.models import ScheduledCheckResult
 from scheduler.reporting import SchedulerReporter
+from scheduler.subscriptions import (
+    change_subscriptions_locked,
+    sync_import_config_groups,
+)
 from shared import scheduler_access
 from shared.delivery_trace import record_warning, trace_delivery_task
 
@@ -210,3 +215,65 @@ async def test_subscription_access_prefers_public_members_and_supports_legacy_fa
     )
     assert not await scheduler_access.ensure_storage_ready(scheduler)
     scheduler._ensure_storage_ready.assert_awaited_once()
+
+
+def test_subscription_config_edit_needs_only_a_reader(make_config):
+    assert not hasattr(subscriptions, "change_subscriptions_locked")
+    assert not hasattr(subscriptions, "sync_import_config_groups")
+    config = make_config()
+    reader = SchedulerConfigReader(config, context=None)
+    result = subscriptions.apply_subscription_change(
+        config,
+        reader,
+        subscriptions.default_import_group(reader),
+        ["@NASA", "nasa", "invalid-user"],
+        delete=False,
+    )
+    assert result.saved and config.saved == 1
+    assert result.duplicates == ["nasa"]
+    assert result.invalid == ["invalid-user"]
+    assert result.affected == reader.schedule_group("default").users
+    assert result.sync_error == ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ready", [True, False])
+async def test_subscription_sync_uses_callers_lock_after_save(make_config, ready):
+    config = make_config()
+    reader = SchedulerConfigReader(config, context=None)
+    lock = asyncio.Lock()
+    steps = []
+
+    async def ensure_ready():
+        steps.append(("ready", lock.locked(), config.saved))
+        return ready
+
+    async def sync(groups):
+        steps.append(("sync", lock.locked(), groups[0].users))
+
+    scheduler = SimpleNamespace(
+        config_reader=reader,
+        check_lock=lock,
+        ensure_storage_ready=ensure_ready,
+        storage=SimpleNamespace(migrate_and_sync=sync),
+    )
+    async with asyncio.timeout(2), lock:
+        change = await change_subscriptions_locked(
+            config,
+            scheduler,
+            subscriptions.default_import_group(reader),
+            ["nasa"],
+            delete=False,
+        )
+        assert lock.locked()
+        expected = [("ready", True, 1)]
+        if ready:
+            expected.append(("sync", True, ["nasa"]))
+        assert steps == expected
+        duplicate = await change_subscriptions_locked(
+            config, scheduler, reader.schedule_group("default"), ["NASA"], delete=False
+        )
+    assert change.saved and not duplicate.saved
+    assert config.saved == 1
+    assert change.sync_error == ("" if ready else "调度存储初始化未完成，请稍后重试")
+    assert steps == expected

@@ -8,12 +8,14 @@ from __future__ import annotations
 from typing import Any
 
 try:
-    from ..config.subscriptions import change_subscriptions_locked, default_import_group
+    from ..config.subscriptions import default_import_group
     from ..scheduler import ScheduleGroup
+    from ..scheduler.subscriptions import change_subscriptions_locked
     from ..shared.scheduler_access import check_lock
 except ImportError:
-    from config.subscriptions import change_subscriptions_locked, default_import_group
+    from config.subscriptions import default_import_group
     from scheduler import ScheduleGroup
+    from scheduler.subscriptions import change_subscriptions_locked
     from shared.scheduler_access import check_lock
 
 

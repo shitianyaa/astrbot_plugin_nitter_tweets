@@ -13,7 +13,6 @@ try:
         normalize_group_id,
     )
     from ..shared.observability import safe_log, sanitize_diagnostic
-    from ..shared.scheduler_access import check_lock, ensure_storage_ready
     from ..shared.watch_query import encode_watch_query
     from .compat import (
         TWEET_GROUP_TEMPLATE_KEY,
@@ -36,7 +35,6 @@ except ImportError:
         normalize_group_id,
     )
     from shared.observability import safe_log, sanitize_diagnostic
-    from shared.scheduler_access import check_lock, ensure_storage_ready
     from shared.watch_query import encode_watch_query
 
 if TYPE_CHECKING:
@@ -151,26 +149,6 @@ def set_import_group_queries(
     config_set(config, "tweet_groups", groups)
 
 
-async def sync_import_config_groups(scheduler: Any) -> str:
-    async with check_lock(scheduler):
-        return await _sync_import_config_groups_locked(scheduler)
-
-
-async def _sync_import_config_groups_locked(scheduler: Any) -> str:
-    try:
-        if not await ensure_storage_ready(scheduler):
-            return "调度存储初始化未完成，请稍后重试"
-        schedule_groups = scheduler.config_reader.schedule_groups(
-            log_invalid_targets=False
-        )
-        await scheduler.storage.migrate_and_sync(schedule_groups)
-    except Exception as exc:
-        error = sanitize_diagnostic(exc) or type(exc).__name__
-        safe_log("warning", "subscription_sync_failed", error=error)
-        return error
-    return ""
-
-
 def save_subscription_config(config) -> str:
     save_config = getattr(config, "save_config", None)
     if callable(save_config):
@@ -243,10 +221,10 @@ class SubscriptionChange:
     sync_error: str = ""
 
 
-async def change_subscriptions_locked(
-    config, scheduler, group: ScheduleGroup, entries: list[str], *, delete: bool
+def apply_subscription_change(
+    config, config_reader, group: ScheduleGroup, entries: list[str], *, delete: bool
 ) -> SubscriptionChange:
-    """Caller holds check_lock from group resolution through the final sync."""
+    """在配置副本上应用订阅增删，仅在有变更时保存。"""
     if group.is_tag_group:
         sources = {
             item.account_key: encode_watch_query(item.query, item.type)
@@ -261,7 +239,7 @@ async def change_subscriptions_locked(
     seen: set[str] = set()
     for raw in entries:
         if group.is_tag_group:
-            queries = scheduler.config_reader.parse_watch_queries([raw]).queries
+            queries = config_reader.parse_watch_queries([raw]).queries
             if not queries:
                 result.invalid.append(raw)
                 continue
@@ -291,12 +269,11 @@ async def change_subscriptions_locked(
         return result
     edit = PushConfigEdit(config)
     setter = set_import_group_queries if group.is_tag_group else set_import_group_users
-    setter(edit.draft, scheduler.config_reader, group, list(sources.values()))
+    setter(edit.draft, config_reader, group, list(sources.values()))
     result.save_error = edit.save()
     if result.save_error:
         result.affected.clear()
         return result
     result.saved = True
     result.total_after = len(sources)
-    result.sync_error = await _sync_import_config_groups_locked(scheduler)
     return result

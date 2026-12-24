@@ -9,11 +9,11 @@ from astrbot.core.star.filter.command import GreedyStr
 try:
     from ..config.subscriptions import (
         SubscriptionChange,
-        change_subscriptions_locked,
         default_import_group,
         normalize_import_username,
     )
     from ..scheduler import ScheduleGroup
+    from ..scheduler.subscriptions import change_subscriptions_locked
     from ..shared.group_ids import DEFAULT_GROUP_ID, DEFAULT_GROUP_NAME
     from ..shared.observability import safe_log
     from ..shared.scheduler_access import check_lock
@@ -21,11 +21,11 @@ try:
 except ImportError:
     from config.subscriptions import (
         SubscriptionChange,
-        change_subscriptions_locked,
         default_import_group,
         normalize_import_username,
     )
     from scheduler import ScheduleGroup
+    from scheduler.subscriptions import change_subscriptions_locked
     from shared.group_ids import DEFAULT_GROUP_ID, DEFAULT_GROUP_NAME
     from shared.observability import safe_log
     from shared.scheduler_access import check_lock

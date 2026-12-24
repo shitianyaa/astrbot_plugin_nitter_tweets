@@ -8,9 +8,11 @@ from __future__ import annotations
 from typing import Any
 
 try:
+    from ..config import config_get, configured_merge_tweet_threshold
     from ..scheduler import ScheduleGroup
     from ..shared import TweetItem, format_subscription_count
 except ImportError:
+    from config import config_get, configured_merge_tweet_threshold
     from scheduler import ScheduleGroup
     from shared import TweetItem, format_subscription_count
 
@@ -111,3 +113,58 @@ class WebAPISerializersMixin:
         except (TypeError, ValueError):
             number = fallback
         return max(minimum, min(maximum, number))
+
+    def _config_summary(
+        self,
+        instances: list[str],
+        groups: list[ScheduleGroup] | None = None,
+        instance_lists: dict[str, list[str]] | None = None,
+    ) -> dict[str, Any]:
+        effective_group = self._effective_config_group(groups or [])
+        return {
+            "nitter_instance_count": len(instances),
+            "default_limit": self._default_limit(),
+            "scheduled_group_count": sum(
+                1 for group in groups or [] if group.enabled and group.has_schedule
+            ),
+            "merge_tweet_threshold": configured_merge_tweet_threshold(self.config),
+            "send_target_interval": self._group_value(
+                effective_group, "send_target_interval", 1.5
+            ),
+        }
+
+    def _effective_config_group(
+        self, groups: list[ScheduleGroup]
+    ) -> ScheduleGroup | None:
+        if groups:
+            return groups[0]
+        reader = getattr(self.scheduler, "config_reader", None)
+        parse_group = getattr(reader, "parse_schedule_group", None)
+        if callable(parse_group):
+            return parse_group(
+                {"name": "WebUI", "group_id": "webui"},
+                1,
+                log_invalid_targets=False,
+            )
+        return None
+
+    def _default_limit(self) -> int:
+        parser = getattr(self.plugin, "_parse_positive_limit", None)
+        raw_value = config_get(self.config, "default_limit", 5)
+        if callable(parser):
+            return int(parser(raw_value, 5))
+        try:
+            number = int(raw_value)
+        except (TypeError, ValueError):
+            return 5
+        return number if number > 0 else 5
+
+    @staticmethod
+    def _group_value(
+        group: ScheduleGroup | None,
+        name: str,
+        fallback: Any,
+    ) -> Any:
+        if group is None:
+            return fallback
+        return getattr(group, name, fallback)

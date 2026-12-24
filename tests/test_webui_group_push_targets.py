@@ -20,10 +20,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from config.compat import config_get
-from config.subscriptions import set_import_group_users, sync_import_config_groups
+from config.subscriptions import set_import_group_users
 from plugin_api.api import NitterWebAPI
 from plugin_api.groups import WebUIGroupEditor
 from scheduler.config import SchedulerConfigReader
+from scheduler.subscriptions import sync_import_config_groups
 
 ROOT = Path(__file__).resolve().parents[1]
 
