@@ -13,24 +13,16 @@ from astrbot.api import logger
 
 try:
     from ..delivery import PlatformResolver, parse_umo
-    from ..media_support.html_backend.query import (
-        MAX_QUERY_LENGTH,
-        normalize_query,
-        query_kind,
-    )
     from ..media_support.network import UnsafeUrlError, validate_http_url
     from ..scheduler import ScheduleGroup
     from ..shared import normalize_username
+    from ..shared.watch_query import MAX_QUERY_LENGTH, normalize_query, query_kind
 except ImportError:
     from delivery import PlatformResolver, parse_umo
-    from media_support.html_backend.query import (
-        MAX_QUERY_LENGTH,
-        normalize_query,
-        query_kind,
-    )
     from media_support.network import UnsafeUrlError, validate_http_url
     from scheduler import ScheduleGroup
     from shared import normalize_username
+    from shared.watch_query import MAX_QUERY_LENGTH, normalize_query, query_kind
 
 
 def _instance_log_label(value: str) -> str:

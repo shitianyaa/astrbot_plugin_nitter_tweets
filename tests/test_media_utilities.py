@@ -6,15 +6,17 @@ import ast
 from pathlib import Path
 
 import shared
-from media_support import xdown
+from media_support import html_backend, xdown
+from media_support.html_backend import query
 from media_support.network import BUILTIN_USER_AGENT
 from media_support.service import MediaService, _safe_text, _safe_url
+from shared import watch_query
 from shared.utils import generate_file_name
 
 
-def test_shared_and_storage_do_not_import_media_support():
+def test_shared_config_and_storage_do_not_import_media_support():
     root = Path(__file__).resolve().parents[1]
-    for package in ("shared", "storage"):
+    for package in ("shared", "config", "storage"):
         for path in (root / package).rglob("*.py"):
             tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
             for node in ast.walk(tree):
@@ -26,6 +28,26 @@ def test_shared_and_storage_do_not_import_media_support():
                 assert not any("media_support" in name.split(".") for name in names), (
                     f"{path.relative_to(root)}:{node.lineno} imports media_support"
                 )
+
+
+def test_watch_query_exports_preserve_object_identity():
+    backend_exports = {
+        "MAX_QUERY_LENGTH",
+        "decode_watch_query",
+        "encode_watch_query",
+        "normalize_query",
+        "normalize_watch_query",
+        "query_kind",
+        "seen_account_key_for_query",
+    }
+    for name in backend_exports | {"QueryKind", "WATCH_QUERY_STORAGE_PREFIX"}:
+        original = getattr(watch_query, name)
+        assert name in shared.__all__
+        assert getattr(shared, name) is original
+        assert getattr(query, name) is original
+        if name in backend_exports:
+            assert name in html_backend.__all__
+            assert getattr(html_backend, name) is original
 
 
 def test_xdown_reexports_shared_media_candidate():

@@ -8,10 +8,12 @@ from astrbot.api import logger
 try:
     from ..config import (
         MEDIA_ONLY_MODES,
+        TWEET_GROUP_TEMPLATE_KEY_FIELD,
         config_get,
         migrate_default_group_config,
         parse_config_bool,
         resolve_media_only_mode,
+        resolve_tweet_group_type,
     )
     from ..shared import clamp_float, clamp_int, load_instances, normalize_username
     from ..shared.group_ids import (
@@ -24,13 +26,20 @@ try:
         normalize_group_id,
         normalize_stable_group_id,
     )
+    from ..shared.watch_query import (
+        encode_watch_query,
+        normalize_watch_query,
+        seen_account_key_for_query,
+    )
 except ImportError:
     from config import (
         MEDIA_ONLY_MODES,
+        TWEET_GROUP_TEMPLATE_KEY_FIELD,
         config_get,
         migrate_default_group_config,
         parse_config_bool,
         resolve_media_only_mode,
+        resolve_tweet_group_type,
     )
     from shared import clamp_float, clamp_int, load_instances, normalize_username
     from shared.group_ids import (
@@ -42,6 +51,11 @@ except ImportError:
         is_default_group,
         normalize_group_id,
         normalize_stable_group_id,
+    )
+    from shared.watch_query import (
+        encode_watch_query,
+        normalize_watch_query,
+        seen_account_key_for_query,
     )
 
 
@@ -264,11 +278,9 @@ class SchedulerConfigReader:
         try:
             from ..config.compat import config_set
             from ..config.subscriptions import PushConfigEdit
-            from ..media_support.html_backend import encode_watch_query
         except ImportError:
             from config.compat import config_set
             from config.subscriptions import PushConfigEdit
-            from media_support.html_backend import encode_watch_query
 
         edit = PushConfigEdit(self.config)
         raw_groups = config_get(edit.draft, "tweet_groups", []) or []
@@ -342,13 +354,7 @@ class SchedulerConfigReader:
             group_id, "filter_plain_text_enabled", False
         )
 
-        group_type = self.parse_group_type(
-            raw_group.get("group_type"),
-            raw_group.get("watch_users"),
-            raw_group.get("watch_queries"),
-            raw_group.get("watch_lists"),
-            raw_group.get("__template_key"),
-        )
+        group_type = resolve_tweet_group_type(raw_group)
         users_info = self.parse_watch_users(raw_group.get("watch_users", []))
         queries_info = self.parse_watch_queries(raw_group.get("watch_queries", []))
         lists_info = self.parse_watch_lists(raw_group.get("watch_lists", []))
@@ -502,42 +508,17 @@ class SchedulerConfigReader:
         raw_lists=None,
         raw_template_key=None,
     ) -> str:
-        text = str(raw_type or "").strip().lower()
-        if text in {GROUP_TYPE_TAG, "search", "query", "keyword"}:
-            return GROUP_TYPE_TAG
-        if text in {GROUP_TYPE_LIST, "lists"}:
-            return GROUP_TYPE_LIST
-        if text in {GROUP_TYPE_BLOGGER, "user", "users"}:
-            return GROUP_TYPE_BLOGGER
-        template_key = str(raw_template_key or "").strip().lower()
-        if template_key == GROUP_TYPE_TAG:
-            return GROUP_TYPE_TAG
-        if template_key == GROUP_TYPE_LIST:
-            return GROUP_TYPE_LIST
-        # Legacy hand-written configs may omit group_type. Infer from content:
-        # - List-only → list
-        # - Query-only → tag
-        # - Otherwise → blogger (default)
-        if bool(raw_lists) and not bool(raw_users) and not bool(raw_queries):
-            return GROUP_TYPE_LIST
-        if bool(raw_queries) and not bool(raw_users) and not bool(raw_lists):
-            return GROUP_TYPE_TAG
-        return GROUP_TYPE_BLOGGER
+        return resolve_tweet_group_type(
+            {
+                "group_type": raw_type,
+                "watch_users": raw_users,
+                "watch_queries": raw_queries,
+                "watch_lists": raw_lists,
+                TWEET_GROUP_TEMPLATE_KEY_FIELD: raw_template_key,
+            }
+        )
 
     def parse_watch_queries(self, raw_queries) -> WatchQueriesInfo:
-        try:
-            from ..media_support.html_backend import (
-                encode_watch_query,
-                normalize_watch_query,
-                seen_account_key_for_query,
-            )
-        except ImportError:  # pragma: no cover
-            from media_support.html_backend import (
-                encode_watch_query,
-                normalize_watch_query,
-                seen_account_key_for_query,
-            )
-
         if isinstance(raw_queries, str):
             raw_queries = re.split(r"[\n]+", raw_queries)
         elif not isinstance(raw_queries, list):

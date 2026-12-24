@@ -17,13 +17,13 @@ try:
         parse_config_bool,
         sanitize_removed_feature_group,
     )
-    from ..media_support.html_backend import encode_watch_query
     from ..shared.group_ids import (
         infer_legacy_group_id_from_name,
         is_default_group,
         normalize_group_id,
         normalize_stable_group_id,
     )
+    from ..shared.watch_query import encode_watch_query
 except ImportError:
     from config import (
         MEDIA_ONLY_MODES,
@@ -35,13 +35,13 @@ except ImportError:
         parse_config_bool,
         sanitize_removed_feature_group,
     )
-    from media_support.html_backend import encode_watch_query
     from shared.group_ids import (
         infer_legacy_group_id_from_name,
         is_default_group,
         normalize_group_id,
         normalize_stable_group_id,
     )
+    from shared.watch_query import encode_watch_query
 
 
 class WebUIGroupEditor:

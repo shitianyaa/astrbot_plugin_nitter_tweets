@@ -36,7 +36,6 @@ try:
     )
     from ..media_support.client import NitterClient
     from ..media_support.fxtwitter_client import FxTwitterClient
-    from ..media_support.html_backend.query import MAX_QUERY_LENGTH
     from ..media_support.network import UnsafeUrlError, validate_http_url
     from ..media_support.search_session_buffer import (
         MAX_FETCH_CAP,
@@ -46,6 +45,7 @@ try:
     from ..rendering.tweets import format_twitter_trends
     from ..shared import normalize_username, safe_call, sanitize_sensitive_text
     from ..shared.observability import safe_block_log, safe_task_log
+    from ..shared.watch_query import MAX_QUERY_LENGTH, normalize_query
 except ImportError:
     from ai import batch_plan, format_ai_tweet_summary, translation_task
     from config import (
@@ -57,7 +57,6 @@ except ImportError:
     )
     from media_support.client import NitterClient
     from media_support.fxtwitter_client import FxTwitterClient
-    from media_support.html_backend.query import MAX_QUERY_LENGTH
     from media_support.network import UnsafeUrlError, validate_http_url
     from media_support.search_session_buffer import (
         MAX_FETCH_CAP,
@@ -67,6 +66,7 @@ except ImportError:
     from rendering.tweets import format_twitter_trends
     from shared import normalize_username, safe_call, sanitize_sensitive_text
     from shared.observability import safe_block_log, safe_task_log
+    from shared.watch_query import MAX_QUERY_LENGTH, normalize_query
 
 
 class ManualCommandMixin:
@@ -1454,18 +1454,7 @@ class ManualCommandMixin:
         return f"{group}:{sender}"
 
     def _search_query_key(self, query: str, sort: str = "") -> str:
-        q = str(query or "").strip()
-        try:
-            from ..media_support.html_backend.query import normalize_query
-        except ImportError:  # pragma: no cover
-            try:
-                from media_support.html_backend.query import normalize_query
-            except ImportError:
-                base = q.casefold()
-            else:
-                base = normalize_query(q).casefold()
-        else:
-            base = normalize_query(q).casefold()
+        base = normalize_query(query).casefold()
         # Include sort in the key so explicit latest/top searches don't share
         # a cache with the no-flag path (which falls back to config search_sort).
         suffix = f"\0{sort}" if sort else ""

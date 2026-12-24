@@ -5,7 +5,6 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 try:
-    from ..media_support.html_backend import encode_watch_query
     from ..shared import normalize_username
     from ..shared.group_ids import (
         DEFAULT_GROUP_ALIASES,
@@ -14,6 +13,7 @@ try:
         normalize_group_id,
     )
     from ..shared.observability import safe_log, sanitize_diagnostic
+    from ..shared.watch_query import encode_watch_query
     from .compat import (
         TWEET_GROUP_TEMPLATE_KEY,
         TWEET_GROUP_TEMPLATE_KEY_FIELD,
@@ -27,7 +27,6 @@ except ImportError:
         config_get,
         config_set,
     )
-    from media_support.html_backend import encode_watch_query
     from shared import normalize_username
     from shared.group_ids import (
         DEFAULT_GROUP_ALIASES,
@@ -36,6 +35,7 @@ except ImportError:
         normalize_group_id,
     )
     from shared.observability import safe_log, sanitize_diagnostic
+    from shared.watch_query import encode_watch_query
 
 if TYPE_CHECKING:
     try:

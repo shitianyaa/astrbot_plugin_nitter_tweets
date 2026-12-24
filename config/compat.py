@@ -884,66 +884,50 @@ def _clamp_int(value, minimum: int, maximum: int) -> int:
     return max(minimum, min(maximum, number))
 
 
-def resolve_tweet_group_template_key(group: dict) -> str:
-    """Map stored group to AstrBot template_list key."""
-    desired, _preserve_mixed = _resolve_tweet_group_type(group)
-    return desired
+def _has_subscription_data(value: object) -> bool:
+    if isinstance(value, (list, tuple, set)):
+        return any(not _is_empty_value(item) for item in value)
+    return not _is_empty_value(value)
 
 
 def _resolve_tweet_group_type(group: dict) -> tuple[str, bool]:
-    """Resolve group type and whether mixed subscription lists must be kept."""
+    """Return the effective type and whether migration must keep mixed lists."""
+    populated = [
+        kind
+        for field, kind in (
+            ("watch_users", TWEET_GROUP_TEMPLATE_KEY_BLOGGER),
+            ("watch_queries", TWEET_GROUP_TEMPLATE_KEY_TAG),
+            ("watch_lists", TWEET_GROUP_TEMPLATE_KEY_LIST),
+        )
+        if _has_subscription_data(group.get(field))
+    ]
+    # Only unambiguous subscriptions override an explicit type or template.
+    if len(populated) == 1:
+        return populated[0], False
+
+    preserve_mixed = len(populated) > 1
     raw_type = str(group.get("group_type") or "").strip().lower()
-    raw_key = str(group.get(TWEET_GROUP_TEMPLATE_KEY_FIELD) or "").strip().lower()
-    has_users = not _is_empty_value(group.get("watch_users"))
-    has_queries = not _is_empty_value(group.get("watch_queries"))
-    has_lists = not _is_empty_value(group.get("watch_lists"))
-    preserve_mixed = (
-        (has_users and has_queries)
-        or (has_users and has_lists)
-        or (has_queries and has_lists)
-    )
-
-    # Infer from data first to avoid clearing valid subscriptions.
-    inferred = ""
-    if has_lists and not has_users and not has_queries:
-        inferred = TWEET_GROUP_TEMPLATE_KEY_LIST
-    elif has_queries and not has_users and not has_lists:
-        inferred = TWEET_GROUP_TEMPLATE_KEY_TAG
-    elif has_users and not has_queries and not has_lists:
-        inferred = TWEET_GROUP_TEMPLATE_KEY_BLOGGER
-    elif raw_key == TWEET_GROUP_TEMPLATE_KEY_LIST:
-        inferred = TWEET_GROUP_TEMPLATE_KEY_LIST
-    elif raw_key == TWEET_GROUP_TEMPLATE_KEY_TAG:
-        inferred = TWEET_GROUP_TEMPLATE_KEY_TAG
-    else:
-        # Legacy/unknown/missing template keys remain blogger-compatible.
-        inferred = TWEET_GROUP_TEMPLATE_KEY_BLOGGER
-
-    # Respect explicit group_type only if it doesn't contradict data.
-    desired = ""
+    if raw_type in {TWEET_GROUP_TEMPLATE_KEY_BLOGGER, "user", "users"}:
+        return TWEET_GROUP_TEMPLATE_KEY_BLOGGER, preserve_mixed
+    if raw_type in {TWEET_GROUP_TEMPLATE_KEY_TAG, "search", "query", "keyword"}:
+        return TWEET_GROUP_TEMPLATE_KEY_TAG, preserve_mixed
     if raw_type in {TWEET_GROUP_TEMPLATE_KEY_LIST, "lists"}:
-        desired = TWEET_GROUP_TEMPLATE_KEY_LIST
-    elif raw_type in {TWEET_GROUP_TEMPLATE_KEY_TAG, "search", "query", "keyword"}:
-        desired = TWEET_GROUP_TEMPLATE_KEY_TAG
-    elif raw_type in {TWEET_GROUP_TEMPLATE_KEY_BLOGGER, "user", "users"}:
-        desired = TWEET_GROUP_TEMPLATE_KEY_BLOGGER
+        return TWEET_GROUP_TEMPLATE_KEY_LIST, preserve_mixed
 
-    # If explicit type contradicts single-sided data, trust data over label.
-    # 两个列表都为空时没有可参考的数据，保留显式声明，否则新建的空标签组会被
-    # 改判成博主组并写回 group_type。
-    if (
-        desired
-        and inferred
-        and desired != inferred
-        and not preserve_mixed
-        and (has_users or has_queries or has_lists)
-    ):
-        desired = inferred
+    template = str(group.get(TWEET_GROUP_TEMPLATE_KEY_FIELD) or "").strip().lower()
+    if template in {TWEET_GROUP_TEMPLATE_KEY_TAG, TWEET_GROUP_TEMPLATE_KEY_LIST}:
+        return template, preserve_mixed
+    return TWEET_GROUP_TEMPLATE_KEY_BLOGGER, preserve_mixed
 
-    if not desired:
-        desired = inferred
 
-    return desired, preserve_mixed
+def resolve_tweet_group_type(group: dict) -> str:
+    """Resolve an unmodified stored group without requiring startup migration."""
+    return _resolve_tweet_group_type(group)[0]
+
+
+def resolve_tweet_group_template_key(group: dict) -> str:
+    """Map a stored group to its AstrBot template_list key."""
+    return resolve_tweet_group_type(group)
 
 
 def _ensure_tweet_group_template_key(group: dict) -> bool:

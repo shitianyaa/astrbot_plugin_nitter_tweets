@@ -31,6 +31,7 @@ from .compat import (
     resolve_send_image_attachments,
     resolve_send_video_attachments,
     resolve_show_original_when_translated,
+    resolve_tweet_group_type,
     sanitize_removed_feature_config,
     sanitize_removed_feature_group,
 )
@@ -68,6 +69,7 @@ __all__ = [
     "resolve_send_image_attachments",
     "resolve_send_video_attachments",
     "resolve_show_original_when_translated",
+    "resolve_tweet_group_type",
     "sanitize_removed_feature_config",
     "sanitize_removed_feature_group",
 ]

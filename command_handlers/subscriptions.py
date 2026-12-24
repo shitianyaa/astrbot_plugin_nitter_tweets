@@ -13,10 +13,10 @@ try:
         default_import_group,
         normalize_import_username,
     )
-    from ..media_support.html_backend import normalize_watch_query
     from ..scheduler import ScheduleGroup
     from ..shared.group_ids import DEFAULT_GROUP_ID, DEFAULT_GROUP_NAME
     from ..shared.observability import safe_log
+    from ..shared.watch_query import normalize_watch_query
 except ImportError:
     from config.subscriptions import (
         SubscriptionChange,
@@ -24,10 +24,10 @@ except ImportError:
         default_import_group,
         normalize_import_username,
     )
-    from media_support.html_backend import normalize_watch_query
     from scheduler import ScheduleGroup
     from shared.group_ids import DEFAULT_GROUP_ID, DEFAULT_GROUP_NAME
     from shared.observability import safe_log
+    from shared.watch_query import normalize_watch_query
 
 
 class SubscriptionCommandMixin:

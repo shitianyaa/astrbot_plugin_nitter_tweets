@@ -48,6 +48,31 @@ from .utils import (
 )
 
 try:
+    from .watch_query import (
+        MAX_QUERY_LENGTH,
+        WATCH_QUERY_STORAGE_PREFIX,
+        QueryKind,
+        decode_watch_query,
+        encode_watch_query,
+        normalize_query,
+        normalize_watch_query,
+        query_kind,
+        seen_account_key_for_query,
+    )
+except ImportError:
+    from watch_query import (
+        MAX_QUERY_LENGTH,
+        WATCH_QUERY_STORAGE_PREFIX,
+        QueryKind,
+        decode_watch_query,
+        encode_watch_query,
+        normalize_query,
+        normalize_watch_query,
+        query_kind,
+        seen_account_key_for_query,
+    )
+
+try:
     from .observability import (
         LOG_PREFIX,
         format_elapsed,
@@ -78,6 +103,7 @@ __all__ = [
     "GLOBAL_GROUP_ID",
     "LEGACY_GLOBAL_GROUP_ID",
     "LOG_PREFIX",
+    "MAX_QUERY_LENGTH",
     "MEDIA_SIZE_LIMIT_ERROR",
     "MEDIA_STATUS_NO_CANDIDATE",
     "MEDIA_STATUS_POLICY_SKIPPED",
@@ -85,16 +111,20 @@ __all__ = [
     "MEDIA_STATUS_TRANSIENT_FAILURE",
     "PIPED_SHORT_RE",
     "PIPED_WATCH_RE",
+    "QueryKind",
     "TRAILING_URL_PUNCT",
     "URL_LIKE_RE",
     "NITTER_STATUS_URL_RE",
     "TweetItem",
     "TweetMedia",
     "TweetQuote",
+    "WATCH_QUERY_STORAGE_PREFIX",
     "XdownMediaCandidate",
     "clamp_float",
     "clamp_int",
     "clean_text",
+    "decode_watch_query",
+    "encode_watch_query",
     "extract_external_links",
     "file_uri",
     "format_elapsed",
@@ -108,9 +138,12 @@ __all__ = [
     "node_uin",
     "normalize_external_links",
     "normalize_group_id",
+    "normalize_query",
     "normalize_seen_account_key",
     "normalize_stable_group_id",
     "normalize_username",
+    "normalize_watch_query",
+    "query_kind",
     "register_nitter_instances",
     "restore_nitter_links",
     "safe_call",
@@ -120,5 +153,6 @@ __all__ = [
     "sanitize_diagnostic",
     "redact_instance_urls",
     "sanitize_sensitive_text",
+    "seen_account_key_for_query",
     "strip_external_links",
 ]
