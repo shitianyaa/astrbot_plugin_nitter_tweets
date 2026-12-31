@@ -19,6 +19,11 @@ except ImportError:  # pragma: no cover
 try:
     from ..host_score import HostScoreBook
     from ..network import UnsafeUrlError, validate_http_url
+    from ..timeline_scan import (
+        MAX_INCREMENTAL_PAGES,
+        SCHEDULER_SCAN_LIMIT,
+        timeline_boundary,
+    )
     from .http_session import HTML_ACCEPT, HttpSession
     from .modes import classify_page
     from .parser import parse_timeline_html
@@ -30,6 +35,11 @@ except ImportError:  # pragma: no cover
     from media_support.html_backend.parser import parse_timeline_html
     from media_support.html_backend.rate_limit import RateLimitConfig, RateLimiter
     from media_support.network import UnsafeUrlError, validate_http_url
+    from media_support.timeline_scan import (
+        MAX_INCREMENTAL_PAGES,
+        SCHEDULER_SCAN_LIMIT,
+        timeline_boundary,
+    )
 
 
 @dataclass
@@ -78,7 +88,7 @@ def _format_host_failure(exc: Exception) -> str:
 
 
 class HtmlListResult(list[TweetItem]):
-    """List timeline result carrying parser/filter statistics."""
+    """HTML 时间线列表，保留解析统计与扫描完整性。"""
 
     def __init__(
         self,
@@ -287,6 +297,7 @@ class HtmlNitterPool:
         *,
         instance: str | None = None,
         filter_reposts: bool | None = None,
+        anchor_ids: list[str] | None = None,
     ) -> tuple[str, list[TweetItem]]:
         """Fetch user timeline with global retry on total failure."""
         # Skip global retry when targeting a specific instance (probe mode)
@@ -295,6 +306,7 @@ class HtmlNitterPool:
                 username,
                 limit,
                 instance=instance,
+                anchor_ids=anchor_ids,
                 **self._repost_filter_kwargs(filter_reposts),
             )
 
@@ -305,6 +317,7 @@ class HtmlNitterPool:
                     username,
                     limit,
                     instance=instance,
+                    anchor_ids=anchor_ids,
                     **self._repost_filter_kwargs(filter_reposts),
                 )
             except RuntimeError as exc:
@@ -339,6 +352,7 @@ class HtmlNitterPool:
         *,
         instance: str | None = None,
         filter_reposts: bool | None = None,
+        anchor_ids: list[str] | None = None,
     ) -> tuple[str, list[TweetItem]]:
         user = username.strip().lstrip("@")
         errors: list[str] = []
@@ -357,13 +371,14 @@ class HtmlNitterPool:
                     base,
                     user,
                     limit,
+                    anchor_ids=anchor_ids,
                     **self._repost_filter_kwargs(filter_reposts),
                 )
-                if tweets:
+                if tweets or not getattr(tweets, "scan_complete", True):
                     self.scores.record_success(host)
                     if index > 1:
                         self.log(f"user ok after rotate tried={index}/{total}")
-                    return base, tweets[:limit]
+                    return base, tweets if anchor_ids is not None else tweets[:limit]
                 empty_success_base = base
                 # Alive empty timeline: soft success (aligned with RSS empty feed).
                 self.scores.record_success(host, soft=True)
@@ -632,6 +647,7 @@ class HtmlNitterPool:
         limit: int,
         *,
         filter_reposts: bool | None = None,
+        anchor_ids: list[str] | None = None,
     ) -> list[TweetItem]:
         tweets: list[TweetItem] = []
         seen: set[str] = set()
@@ -641,7 +657,14 @@ class HtmlNitterPool:
             if filter_reposts is None
             else bool(filter_reposts)
         )
-        page_count = self._page_count(self.config.max_pages)
+        incremental = anchor_ids is not None
+        page_count = (
+            MAX_INCREMENTAL_PAGES
+            if incremental
+            else self._page_count(self.config.max_pages)
+        )
+        raw_count = 0
+        cursors: set[str] = set()
         for _ in range(page_count):
             path = f"/{quote(user)}"
             if cursor:
@@ -653,6 +676,9 @@ class HtmlNitterPool:
                 quality=self.config.media_quality,
             )
             batch = page.tweets
+            raw_count += max(page.raw_item_count, len(batch))
+            if incremental and raw_count > SCHEDULER_SCAN_LIMIT:
+                return HtmlListResult(tweets, scan_complete=False)
             if use_filter_reposts:
                 batch = [
                     t
@@ -665,9 +691,16 @@ class HtmlNitterPool:
                     continue
                 seen.add(k)
                 tweets.append(t)
-                if len(tweets) >= limit:
+                if not incremental and len(tweets) >= limit:
                     return tweets
-            if not page.next_cursor or page.next_cursor == cursor:
+            if not page.next_cursor:
+                return tweets
+            if incremental and timeline_boundary(tweets, anchor_ids, has_more=True)[0]:
+                return tweets
+            if page.next_cursor in cursors or (
+                incremental and raw_count >= SCHEDULER_SCAN_LIMIT
+            ):
                 break
             cursor = page.next_cursor
-        return tweets
+            cursors.add(cursor)
+        return HtmlListResult(tweets, scan_complete=False) if incremental else tweets

@@ -24,6 +24,11 @@ try:
         format_tweet_published,
     )
     from .network import build_request_headers, safe_urlopen
+    from .timeline_scan import (
+        MAX_INCREMENTAL_PAGES,
+        SCHEDULER_SCAN_LIMIT,
+        timeline_boundary,
+    )
     from .status_resolve import (
         _candidates_from_fxtwitter,
         _extract_status_text,
@@ -41,6 +46,11 @@ except ImportError:
         normalize_fxtwitter_base_url,
     )
     from media_support.network import build_request_headers, safe_urlopen
+    from media_support.timeline_scan import (
+        MAX_INCREMENTAL_PAGES,
+        SCHEDULER_SCAN_LIMIT,
+        timeline_boundary,
+    )
     from media_support.status_resolve import (
         _candidates_from_fxtwitter,
         _extract_status_text,
@@ -113,49 +123,6 @@ class FxTimelineScan:
     boundary_id: str = ""
     retweet_filtered: int = 0
     plain_text_filtered: int = 0
-
-    @staticmethod
-    def _boundary_start(tweets: list[TweetItem], positions: dict[str, int]) -> int:
-        """转推 ID 代表原帖，不能用来判断转推时间或确认首条是否置顶。"""
-        first = tweets[0]
-        if first.is_retweet or first.status_id not in positions:
-            return 0
-        for i, tweet in enumerate(tweets[1:], 1):
-            if not tweet.is_retweet:
-                # 旧置顶与下一条原创之间的转推仍参与投递和去重，但不作截断点。
-                return i if int(tweet.status_id) > int(first.status_id) else 0
-        # 只有转推且出现未知 ID 时无法确认边界，不能把它们直接写入水位。
-        if any(t.status_id not in positions for t in tweets[1:]):
-            return len(tweets)
-        return 0
-
-    def match_boundary(
-        self, tweets: list[TweetItem], *, final: bool, limit: int
-    ) -> bool:
-        """只用连续、同序的两个旧锚点提前停页，最终裁剪允许单个幸存锚点。"""
-        if not self.watermark or not tweets:
-            return False
-        positions = {sid: i for i, sid in enumerate(self.watermark)}
-        ids = [tweet.status_id for tweet in tweets]
-        start = self._boundary_start(tweets, positions)
-        for i in range(start, len(ids)):
-            sid = ids[i]
-            if sid not in positions:
-                continue
-            # 旧边界前已有确定会被返回上限截掉的记录，不能静默写入新水位。
-            if i > limit:
-                raise FxTwitterIncompleteError("FxTwitter 新帖超出扫描窗口，扫描未完整")
-            confirmed = (
-                i + 1 < len(ids)
-                and ids[i + 1] in positions
-                and positions[sid] < positions[ids[i + 1]]
-            )
-            if confirmed or final:
-                self.boundary_id = sid
-            return confirmed
-        if start and final:
-            raise FxTwitterIncompleteError("FxTwitter 仅命中疑似置顶帖，扫描未完整")
-        return False
 
 
 class FxTwitterClient:
@@ -354,15 +321,23 @@ class FxTwitterClient:
             per_page = max(1, min(target_count, 100))
 
         pages_limit = max(1, int(max_pages or 3))
+        # 显式空水位表示已初始化，必须读到时间线末尾才能确认完整增量。
+        incremental = scan if scan is not None and scan.watermark is not None else None
+        page_budget = MAX_INCREMENTAL_PAGES if incremental else pages_limit
+        raw_count = 0
         accumulated: list[TweetItem] = []
         current_cursor = cursor
+        seen_cursors: set[str] = set()
         pages_fetched = 0
         last_cursor = None
         cursor_stalled = False
 
-        while len(accumulated) < target_count and pages_fetched < pages_limit:
+        while pages_fetched < page_budget:
             params: dict[str, Any] = {"count": per_page}
+            if incremental:
+                params["count"] = min(per_page, SCHEDULER_SCAN_LIMIT - raw_count)
             if current_cursor:
+                seen_cursors.add(current_cursor)
                 params["cursor"] = current_cursor
 
             try:
@@ -386,7 +361,10 @@ class FxTwitterClient:
 
             last_cursor = self._extract_cursor(data)
             raw_results = self._extract_results(data, strict=scan is not None)
-            cursor_stalled = bool(last_cursor and last_cursor == current_cursor)
+            cursor_stalled = bool(last_cursor and last_cursor in seen_cursors)
+            raw_count += len(raw_results)
+            if incremental and raw_count > SCHEDULER_SCAN_LIMIT:
+                raise FxTwitterIncompleteError("FxTwitter 超过安全上限，扫描未完整")
             if not raw_results and not fallback and scan is None:
                 break
 
@@ -419,20 +397,22 @@ class FxTwitterClient:
                     collected_ids.add(tweet.status_id)
                 accumulated.append(tweet)
 
-            final = (
-                not last_cursor
-                or cursor_stalled
-                or len(accumulated) >= target_count
-                or pages_fetched >= pages_limit
-            )
-            if final:
+            # 常规预算内仍按双锚点早停。增量积压尚未到界时，不能因凑满
+            # 一页就截断结果，也不能把后面的未处理项写入新水位。
+            enough = len(accumulated) >= target_count or pages_fetched >= pages_limit
+            if incremental:
+                incremental.boundary_id, confirmed = timeline_boundary(
+                    accumulated, incremental.watermark, has_more=bool(last_cursor)
+                )
+                if incremental.boundary_id and (
+                    enough or (confirmed and filter_reposts and not fallback)
+                ):
+                    break
+                if raw_count >= SCHEDULER_SCAN_LIMIT:
+                    break
+            elif enough:
                 break
-            if (
-                scan is not None
-                and filter_reposts
-                and not fallback
-                and scan.match_boundary(accumulated, final=False, limit=target_count)
-            ):
+            if not last_cursor or cursor_stalled:
                 break
             current_cursor = last_cursor
 
@@ -447,8 +427,15 @@ class FxTwitterClient:
         if scan is not None:
             if not accumulated and last_cursor:
                 raise FxTwitterIncompleteError("FxTwitter 零命中且仍有游标，扫描未完整")
-            if not scan.boundary_id:
-                scan.match_boundary(accumulated, final=True, limit=target_count)
+            if scan.watermark and accumulated and not scan.boundary_id:
+                raise FxTwitterIncompleteError(
+                    "FxTwitter 未确认上次扫描边界，扫描未完整"
+                )
+            if scan.watermark == [] and last_cursor:
+                raise FxTwitterIncompleteError(
+                    "FxTwitter 空水位尚未到达时间线末尾，扫描未完整"
+                )
 
         effective_cursor = None if fallback or cursor_stalled else last_cursor
-        return accumulated[:target_count], effective_cursor
+        tweets = accumulated if incremental else accumulated[:target_count]
+        return tweets, effective_cursor

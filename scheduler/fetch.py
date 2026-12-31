@@ -8,6 +8,7 @@ from collections.abc import Callable
 try:
     from ..config import config_get
     from ..media_support.client import NitterClient
+    from ..media_support.timeline_scan import timeline_boundary
     from ..media_support.fxtwitter_client import (
         FxTimelineScan,
         FxTwitterClient,
@@ -36,6 +37,7 @@ try:
 except ImportError:
     from config import config_get
     from media_support.client import NitterClient
+    from media_support.timeline_scan import timeline_boundary
     from media_support.fxtwitter_client import (
         FxTimelineScan,
         FxTwitterClient,
@@ -495,7 +497,6 @@ class SchedulerFetcher:
                     skip_plain_text,
                     watermark,
                     force_nitter=True,
-                    require_html_watermark=True,
                 )
                 user_result.host_attempts.insert(0, merged_attempt)
                 results.append(user_result)
@@ -512,7 +513,6 @@ class SchedulerFetcher:
         scan_watermark: list[str] | None,
         *,
         force_nitter: bool = False,
-        require_html_watermark: bool = False,
     ) -> UserFetchResult:
         filter_reposts = self._repost_policy(group)
         if group.is_list_group:
@@ -562,7 +562,6 @@ class SchedulerFetcher:
             scan_watermark,
             skip_plain_text=skip_plain_text,
             filter_reposts=filter_reposts,
-            require_html_watermark=require_html_watermark,
         )
         if fx_failed_attempt:
             result.host_attempts.insert(0, fx_failed_attempt)
@@ -577,10 +576,8 @@ class SchedulerFetcher:
         *,
         skip_plain_text: bool,
         filter_reposts: bool,
-        require_html_watermark: bool,
     ) -> UserFetchResult:
         nitter_attempts: list[str] = []
-        html_watermark = scan_watermark if require_html_watermark else None
 
         async def html_fallback() -> UserFetchResult | None:
             fetch_html = getattr(
@@ -593,7 +590,7 @@ class SchedulerFetcher:
                 skip_plain_text=skip_plain_text,
                 filter_reposts=filter_reposts,
                 attempts=nitter_attempts,
-                required_watermark=html_watermark,
+                required_watermark=scan_watermark,
             )
             if page is not None:
                 page.host_attempts = list(nitter_attempts)
@@ -723,6 +720,7 @@ class SchedulerFetcher:
                     username,
                     fetch_limit,
                     filter_reposts=filter_reposts,
+                    anchor_ids=required_watermark,
                 )
             )
         except Exception as exc:
@@ -733,7 +731,8 @@ class SchedulerFetcher:
                 f"error={sanitize_sensitive_text(redact_instance_urls(str(exc)))}",
             )
             return None
-        if not tweets:
+        scan_complete = getattr(tweets, "scan_complete", True)
+        if not tweets and scan_complete:
             attempts.append("HTML=无推文")
             return None
         scanned_tweets = list(tweets)
@@ -744,9 +743,9 @@ class SchedulerFetcher:
         scanned_status_ids = [
             tweet.status_id for tweet in boundary_tweets if tweet.status_id
         ]
-        scan_complete = required_watermark is None or not set(
-            required_watermark
-        ).isdisjoint(scanned_status_ids)
+        # HTML 在纯文本过滤前匹配旧边界，单账号与合并补查使用同一规则。
+        boundary_id, _ = timeline_boundary(boundary_tweets, required_watermark)
+        scan_complete = scan_complete and (not required_watermark or bool(boundary_id))
         attempts.append("HTML=成功" if scan_complete else "HTML=未命中该账号水位")
         return UserFetchResult(
             index=index,
@@ -755,6 +754,7 @@ class SchedulerFetcher:
             tweets=tweets,
             scanned_status_ids=scanned_status_ids,
             anchor_status_ids=scanned_status_ids[:20],
+            boundary_id=boundary_id,
             latest_status_id=(tweets[0].status_id if tweets else ""),
             scan_complete=scan_complete,
             plain_text_filtered=plain_text_filtered,

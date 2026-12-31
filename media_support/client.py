@@ -31,14 +31,14 @@ except ImportError:
     )
 
 try:
-    from . import merged_rss, rss_parser
+    from . import merged_rss, rss_parser, timeline_scan
     from .fxtwitter_client import FxTwitterClient
     from .host_score import HostScoreBook
     from .merged_rss import SchedulerFetchResult
     from .network import build_request_headers, compat_urlopen
     from .rss_run_skip import RssRunHostSkip
 except ImportError:
-    from media_support import merged_rss, rss_parser
+    from media_support import merged_rss, rss_parser, timeline_scan
     from media_support.fxtwitter_client import FxTwitterClient
     from media_support.host_score import HostScoreBook
     from media_support.merged_rss import SchedulerFetchResult
@@ -115,7 +115,7 @@ class FetchAttemptBudget:
 
 
 class NitterClient:
-    SCHEDULER_SCAN_LIMIT = 300
+    SCHEDULER_SCAN_LIMIT = timeline_scan.SCHEDULER_SCAN_LIMIT
     MERGED_RSS_MAX_PAGES = merged_rss.MERGED_RSS_MAX_PAGES
     MERGED_RSS_MAX_PATH = merged_rss.MERGED_RSS_MAX_PATH
     RSS_RESPONSE_LIMIT = rss_parser.RSS_RESPONSE_LIMIT

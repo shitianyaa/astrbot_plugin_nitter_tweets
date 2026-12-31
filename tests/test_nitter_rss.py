@@ -14,6 +14,7 @@ import pytest
 
 from media_support import (
     NitterClient,
+    NitterService,
     SchedulerFetchResult,
     client,
     merged_rss,
@@ -1387,6 +1388,40 @@ def test_html_filtered_repost_does_not_match_watermark(monkeypatch, across_pages
     assert [tweet.status_id for tweet in result] == ["120", "100"]
     assert result.anchor_status_ids == ["120", "100", "80"]
     assert result.scan_complete and result.retweet_filtered == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reached", [False, True])
+async def test_single_blogger_html_fallback_needs_the_old_boundary(
+    monkeypatch, reached
+):
+    base = "https://nitter.example"
+    host = SchedulerFetchMixin()
+    host.config = {
+        "basic": {"fetch_backend": "nitter", "instances": [base], "html_max_pages": 1}
+    }
+    host.nitter = NitterService(host.config)
+    monkeypatch.setattr(
+        host.nitter,
+        "fetch_tweets_for_scheduler",
+        AsyncMock(side_effect=RuntimeError("offline")),
+    )
+    more = '<div class="show-more"><a href="?cursor=next">More</a></div>'
+    pages = [
+        "".join(_html_row(str(i)) for i in range(121, 101, -1)) + more,
+        _html_row("101") + (_html_row("100") if reached else more),
+    ]
+    fetch = MagicMock(side_effect=[page.encode() for page in pages])
+    monkeypatch.setattr(host.nitter.html_pool, "_get_html", fetch)
+    group = SchedulerConfigReader(
+        {"tweet_groups": [{"group_id": "g", "watch_users": ["alice"]}]}, None
+    ).schedule_groups()[0]
+    result = await host._fetch_group_user(group, 0, "alice", 20, False, ["100"])
+    assert result.scan_complete is reached
+    assert fetch.call_count == 2
+    if reached:
+        assert result.scanned_status_ids == [str(i) for i in range(121, 99, -1)]
+        assert result.anchor_status_ids == result.scanned_status_ids[:20]
 
 
 @pytest.mark.parametrize("enabled", [False, True])

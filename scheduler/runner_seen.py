@@ -39,7 +39,9 @@ class SchedulerSeenMixin:
         if not isinstance(current, list):
             current = []
         await self.storage.add_seen_ids(group_id, username, ids, handled=handled)
-        seen_map[username] = self._merge_seen_ids(ids, current)
+        # SQLite 只保留近期 ID。本轮结算和跨源补写仍需核对全部已落库 ID，
+        # 包括与本轮增量一起处理的旧准备重试。
+        seen_map[username] = list(dict.fromkeys([*ids, *current]))
 
     async def _get_seen_map(
         self, group_id: str = GLOBAL_GROUP_ID

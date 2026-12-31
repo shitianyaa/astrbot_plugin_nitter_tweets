@@ -137,7 +137,7 @@ def test_html_fetch_user_always_uses_the_shared_pool():
     service.pool.fetch_user = MagicMock(return_value=("https://a.example", []))
     assert service.fetch_user("testuser", limit=5) == ("https://a.example", [])
     service.pool.fetch_user.assert_called_once_with(
-        "testuser", 5, instance=None, filter_reposts=None
+        "testuser", 5, instance=None, filter_reposts=None, anchor_ids=None
     )
 
 
@@ -534,7 +534,7 @@ def test_list_all_hosts_error_still_raises(monkeypatch):
 def test_fetch_user_all_hosts_empty_returns_empty_not_raise():
     pool = _pool(["https://a.example", "https://b.example"])
 
-    def paginate(base, user, limit):
+    def paginate(base, user, limit, **kwargs):
         return []
 
     pool._paginate_user = paginate  # type: ignore[method-assign]

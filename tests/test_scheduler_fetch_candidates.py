@@ -424,6 +424,50 @@ async def test_cancel_between_sources_leaves_discovered_tweets_pending(scheduler
     assert await storage.get_schedule_tweet_states("test", ["101"]) == {}
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "quota,seed,tail", [(0, (100, 99), 102), (20, (100, 99), 50), (0, (), 102)]
+)
+async def test_fx_backlog_crosses_first_page_before_group_quota(
+    scheduler, no_scheduler_intervals, quota, seed, tail
+):
+    scheduler.config.update(
+        basic={"fetch_backend": "fx", "html_max_pages": 1},
+        tweet_groups=[
+            dict(
+                group_id="test",
+                watch_users=["alice"],
+                push_targets=["telegram:FriendMessage:1"],
+                max_tweets_per_check=quota,
+            )
+        ],
+    )
+    scheduler.fxtwitter = FxTwitterClient()
+    # 50 为被过滤的转推，102 在相邻两页重复时只能计算一次。
+    first = _fx_page(*range(121, 102, -1), tail, cursor="older", reposts=(50,))
+    second = _fx_page(102, 101, *seed)
+    with patch.object(
+        scheduler.fxtwitter,
+        "_fetch_json",
+        side_effect=[_fx_page(*seed), first, second, first],
+    ):
+        await scheduler.run_check(group_name="test", reason="seed")
+        result = await scheduler.run_check(group_name="test", reason="backlog")
+        assert result.source_statuses == {"alice": SourceStatus.UPDATED}
+        assert result.limit_skipped_count == (1 if quota else 0)
+        assert (await scheduler.storage.get_group_scan_watermarks("test"))["alice"] == [
+            str(i) for i in range(121, 101, -1)
+        ]
+        repeat = await scheduler.run_check(group_name="test", reason="repeat")
+        assert repeat.source_statuses == {"alice": SourceStatus.NO_NEW}
+    sent = [sid for item in scheduler.sender.sent for sid in item[3]]
+    assert sorted(map(int, sent)) == list(range(102 if quota else 101, 122))
+    if quota:
+        assert await scheduler.storage.get_schedule_tweet_states("test", ["101"]) == {
+            "101": "limit_skipped"
+        }
+
+
 class SchedulerCandidatesTest(SQLiteSchedulerCase):
     def _fx_scheduler(self, *, filter_reposts=True):
         scheduler = self._create_scheduler(
@@ -481,8 +525,9 @@ class SchedulerCandidatesTest(SQLiteSchedulerCase):
         pages = [
             _fx_page(121, reposts=(121,), cursor="next"),
             _fx_page(12, 120, 119),
-            _fx_page(12, 130, cursor="stalled"),
-            _fx_page(12, 130, cursor="stalled"),
+            _fx_page(12, cursor="stalled"),
+            _fx_page(12, cursor="stalled"),
+            _fx_page(12, cursor="next"),
             updated,
             updated,
             _fx_page(131, 129, 117),
@@ -505,7 +550,7 @@ class SchedulerCandidatesTest(SQLiteSchedulerCase):
             self.assertFalse(scheduler.sender.sent)
             change = await scheduler.run_check(reason="new")
             self.assertEqual(change.new_tweet_count, 2)
-            self.assertEqual(fetch.call_count, 5)
+            self.assertEqual(fetch.call_count, 6)
             repeat = await scheduler.run_check(reason="repeat")
             self.assertEqual(repeat.new_tweet_count, 0)
             await scheduler.run_check(reason="surviving-anchor")
@@ -1057,6 +1102,7 @@ class SchedulerCandidatesTest(SQLiteSchedulerCase):
                 limit,
                 *,
                 filter_reposts=None,
+                anchor_ids=None,
             ):
                 self.filter_reposts_calls.append(filter_reposts)
                 return (

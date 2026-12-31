@@ -87,10 +87,11 @@ Nitter / Shitter 仍填在 `instances`，两项独立。
 | `default_limit` | `5` | 未指定条数时的默认值，至少 1 |
 | `cooldown_seconds` | `15` | 同一会话同一用户的请求冷却，0–3600 秒，0 关闭 |
 | `filter_reposts_enabled` | `true` | 手动查询博主时过滤纯转推，保留带评论的引用 |
-| `html_max_pages` | `1` | 使用该预算的 HTML 和 FxTwitter 分页路径，范围 1–10 |
+| `html_max_pages` | `1` | 手动查询、首次建基线和 List 网页抓取的常规页数预算，范围 1–10，HTML 最多 5 页 |
 
 `default_limit` 不控制定时推送数量。订阅组的合计上限见[每轮额度](./subscriptions.md#每轮额度)。
-`html_max_pages` 不限制 Nitter RSS。
+`html_max_pages` 不限制 Nitter RSS。已建立基线的博主检查可继续翻页查找上次进度，
+具体见[订阅扫描规则](./subscriptions.md#检查计划)。
 
 ## 自建实例
 

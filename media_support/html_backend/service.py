@@ -101,6 +101,7 @@ class HtmlNitterService:
         *,
         instance: str | None = None,
         filter_reposts: bool | None = None,
+        anchor_ids: list[str] | None = None,
     ) -> tuple[str, list[TweetItem]]:
         if not self.pool.instances and not instance:
             return "", []
@@ -109,6 +110,7 @@ class HtmlNitterService:
             limit,
             instance=instance,
             filter_reposts=filter_reposts,
+            anchor_ids=anchor_ids,
         )
 
     def fetch_list(

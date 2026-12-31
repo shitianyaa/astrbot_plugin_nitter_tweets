@@ -323,7 +323,11 @@ class CandidateStage:
         username = fetched.username
         if not group.is_list_group or username not in scan.watermarks:
             result.source_statuses[username] = SourceStatus.INCOMPLETE
-            rebuild_error = "扫描未完整且没有可用旧扫描基准，保留旧水位"
+            rebuild_error = (
+                "扫描未完整且没有可用旧扫描基准，保留旧水位"
+                if group.is_list_group
+                else "博主扫描未完整，保留旧水位"
+            )
             result.baseline_rebuild_failed_users[username] = rebuild_error
             safe_block_log(
                 "warning", f"[NitterTweets] 定时抓取 {source_label} {rebuild_error}"

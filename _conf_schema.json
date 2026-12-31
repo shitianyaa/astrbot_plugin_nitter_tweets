@@ -88,10 +88,10 @@
         "hint": "OneBot 群聊里有多个同类机器人时，通过消息贴表情抢答来避免刷屏（表情会留在原消息上）。群里只有这一个机器人时建议关闭，可减少约 1 秒等待。"
       },
       "html_max_pages": {
-        "description": "网页与 FxTwitter 最多翻页数",
+        "description": "网页与 FxTwitter 常规翻页上限",
         "type": "int",
         "default": 1,
-        "hint": "限制网页抓取和 FxTwitter 每次最多翻几页（不影响 Nitter RSS）。调大可以翻到更早的推文，但单次检查会变慢。"
+        "hint": "用于手动查询、首次建基线和 List 网页抓取。博主增量检查为查找旧边界可继续翻页，每次 FxTwitter 或网页扫描最多 15 页、300 条原始记录。不影响 Nitter RSS。"
       },
       "http_proxy_scope": {
         "description": "HTTP 代理范围",

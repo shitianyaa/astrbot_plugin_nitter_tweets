@@ -334,7 +334,6 @@ async def test_confirmed_rss_survives_html_without_its_watermark():
         False,
         ["100"],
         force_nitter=True,
-        require_html_watermark=True,
     )
 
     nitter.fetch_user_html.assert_called_once()
@@ -743,7 +742,9 @@ async def test_fx_scheduled_pagination_respects_watermark_and_page_budget(
         {"id": "99", "text": "retweet", "is_retweet": True},
         {"id": "98", "text": "old"},
     ]
-    pages = [{"results": rows, "cursor": str(i)} for i in range(5)]
+    pages = [{"results": rows, "cursor": str(i)} for i in range(4)] + [
+        {"results": rows}
+    ]
     with patch.object(fx, "_fetch_json", side_effect=pages) as fetch:
         (result,) = await runner._fetch_group_users(
             group, 20, False, {} if anchors is None else {"alice": anchors}
@@ -753,6 +754,32 @@ async def test_fx_scheduled_pagination_respects_watermark_and_page_budget(
     assert result.scanned_status_ids == (
         ["101", "100", "98"] if filter_reposts else ["101", "100", "99", "98"]
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "anchors,rows_per_page,expected_pages", [(["100"], 1, 15), ([], 40, 8)]
+)
+async def test_fx_incremental_budget_counts_raw_rows_even_when_filtered(
+    anchors, rows_per_page, expected_pages
+):
+    fx = FxTwitterClient()
+    runner = DummyRunner({"fetch_backend": "fx", "html_max_pages": 1}, MagicMock(), fx)
+    pages = [
+        {
+            "results": [{"id": "101", "text": "new"}]
+            + [{"id": "50", "text": "rt", "is_retweet": True}]
+            * (min(rows_per_page, 300 - i * rows_per_page) - 1),
+            "cursor": str(i),
+        }
+        for i in range(expected_pages)
+    ]
+    with patch.object(fx, "_fetch_json", side_effect=pages) as fetch:
+        result = await runner._fetch_group_user(
+            _blogger_group(["alice"]), 0, "alice", rows_per_page, False, anchors
+        )
+    assert fetch.call_count == expected_pages
+    assert result.error and result.fetch_status == SourceStatus.INCOMPLETE
 
 
 @pytest.mark.asyncio
@@ -775,7 +802,8 @@ async def test_fx_media_scan_preserves_fallback_budget_and_rejects_truncation():
             3,
             SourceStatus.INCOMPLETE,
         ),
-        ([page(106, 105, 104, 103, 102, 101, 100, 99)], 1, SourceStatus.INCOMPLETE),
+        ([page(106, 105, 104, 103, 102, 101, 100, 99)], 1, SourceStatus.SUCCESS),
+        ([page(106, 105, 104, 103, 102), page(101)], 2, SourceStatus.INCOMPLETE),
     ]:
         with patch.object(fx, "_fetch_json", side_effect=responses) as fetch:
             result = await runner._fetch_group_user(
@@ -784,6 +812,11 @@ async def test_fx_media_scan_preserves_fallback_budget_and_rejects_truncation():
         assert fetch.call_count == expected
         assert result.fetch_status == status
         assert bool(result.error) == (status == SourceStatus.INCOMPLETE)
+        if status == SourceStatus.SUCCESS:
+            assert result.boundary_id == "100"
+            assert result.scanned_status_ids == [
+                row["id"] for row in responses[0]["results"]
+            ]
 
 
 @pytest.mark.asyncio

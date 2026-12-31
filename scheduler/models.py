@@ -1016,7 +1016,7 @@ class UserFetchResult:
     html_raw_item_count: int = 0
     fetch_status: str = ""
     host_attempts: list[str] = field(default_factory=list)
-    # Fx 已排除可疑置顶项时，候选裁剪须沿用相同的边界。
+    # Fx / 博主 HTML 已排除可疑置顶项时，候选裁剪须沿用相同的边界。
     boundary_id: str = ""
 
 

@@ -155,12 +155,14 @@ class NitterService(NitterClient):
         *,
         instance: str | None = None,
         filter_reposts: bool | None = None,
+        anchor_ids: list[str] | None = None,
     ):
         return self.html.fetch_user(
             username,
             limit,
             instance=instance,
             filter_reposts=filter_reposts,
+            anchor_ids=anchor_ids,
         )
 
     def fetch_list(self, *args, **kwargs):

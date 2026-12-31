@@ -267,6 +267,24 @@ async def test_cancel_prepare_releases_buffered_and_current_media(scheduler, gro
 
 
 @pytest.mark.asyncio
+async def test_watermark_settlement_outlives_recent_seen_window(scheduler, group):
+    result = _start(scheduler, group)
+    candidates = _candidates()
+    ids = [str(i) for i in range(401, 100, -1)]
+    candidates.watermark_candidates[OWNER] = (ids[:20], set(ids))
+    for batch in (ids[:-1], ids[-1:]):
+        await scheduler._store_incremental_seen_ids(
+            "test", OWNER, batch, candidates.seen_map, handled=True
+        )
+    await DispatchStage(scheduler)._advance_watermarks("test", result, candidates)
+    assert result.source_statuses[OWNER] == SourceStatus.UPDATED
+    assert await scheduler.storage.get_group_scan_watermarks("test") == {
+        OWNER: ids[:20]
+    }
+    assert len(await scheduler.storage.get_seen_ids("test", OWNER)) == 300
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["success", "failed", "not_attempted"])
 async def test_mixed_targets_commit_only_after_every_target_is_handled(
     scheduler, group, outcome
