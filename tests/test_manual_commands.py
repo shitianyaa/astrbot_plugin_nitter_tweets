@@ -65,7 +65,7 @@ class DummyManualHost(ManualCommandMixin):
 
 
 @pytest.mark.asyncio
-async def test_manual_cmd_tweets_mix_fx_success():
+async def test_manual_cmd_tweets_mix_fx_success(command_event):
     mock_nitter = MagicMock()
     mock_nitter.fetch_user = AsyncMock()
 
@@ -76,19 +76,15 @@ async def test_manual_cmd_tweets_mix_fx_success():
     )
 
     host = DummyManualHost({"fetch_backend": "mix"}, mock_nitter, mock_fx)
-    event = MagicMock()
-    event.send = AsyncMock()
-    event.stop_event = MagicMock()
-    event.plain_result.side_effect = lambda v: v
 
-    await host._cmd_tweets_impl(event, "nasa", "5")
+    await host._cmd_tweets_impl(command_event, "nasa", "5")
 
     mock_fx.fetch_user_timeline.assert_called_once()
     mock_nitter.fetch_user.assert_not_called()
 
 
 @pytest.mark.asyncio
-async def test_manual_cmd_tweets_mix_fx_error_falls_back_to_nitter():
+async def test_manual_cmd_tweets_mix_fx_error_falls_back_to_nitter(command_event):
     mock_nitter = MagicMock()
     mock_nitter.fetch_user = AsyncMock(
         return_value=("http://nitter.test", [_make_tweet("nasa", "1001")])
@@ -100,19 +96,15 @@ async def test_manual_cmd_tweets_mix_fx_error_falls_back_to_nitter():
     )
 
     host = DummyManualHost({"fetch_backend": "mix"}, mock_nitter, mock_fx)
-    event = MagicMock()
-    event.send = AsyncMock()
-    event.stop_event = MagicMock()
-    event.plain_result.side_effect = lambda v: v
 
-    await host._cmd_tweets_impl(event, "nasa", "5")
+    await host._cmd_tweets_impl(command_event, "nasa", "5")
 
     mock_fx.fetch_user_timeline.assert_called_once()
     mock_nitter.fetch_user.assert_called_once()
 
 
 @pytest.mark.asyncio
-async def test_manual_cmd_tweets_fx_mode_does_not_fallback():
+async def test_manual_cmd_tweets_fx_mode_does_not_fallback(command_event):
     mock_nitter = MagicMock()
     mock_nitter.fetch_user = AsyncMock()
 
@@ -122,21 +114,17 @@ async def test_manual_cmd_tweets_fx_mode_does_not_fallback():
     )
 
     host = DummyManualHost({"fetch_backend": "fx"}, mock_nitter, mock_fx)
-    event = MagicMock()
-    event.send = AsyncMock()
-    event.stop_event = MagicMock()
-    event.plain_result.side_effect = lambda v: v
 
-    await host._cmd_tweets_impl(event, "nasa", "5")
+    await host._cmd_tweets_impl(command_event, "nasa", "5")
 
     mock_fx.fetch_user_timeline.assert_called_once()
     mock_nitter.fetch_user.assert_not_called()
-    sent_msgs = [call.args[0] for call in event.send.await_args_list]
+    sent_msgs = [call.args[0] for call in command_event.send.await_args_list]
     assert any("获取 @nasa 推文失败" in msg for msg in sent_msgs)
 
 
 @pytest.mark.asyncio
-async def test_manual_cmd_tweet_pic_mix_fx_success(monkeypatch):
+async def test_manual_cmd_tweet_pic_mix_fx_success(monkeypatch, command_event):
     """Verify /推图 passes is_media_only parameters to FX timeline and logs operation='user_media'."""
     mock_nitter = MagicMock()
     mock_nitter.fetch_user = AsyncMock()
@@ -154,12 +142,8 @@ async def test_manual_cmd_tweet_pic_mix_fx_success(monkeypatch):
     )
 
     host = DummyManualHost({"fetch_backend": "mix"}, mock_nitter, mock_fx)
-    event = MagicMock()
-    event.send = AsyncMock()
-    event.stop_event = MagicMock()
-    event.plain_result.side_effect = lambda v: v
 
-    await NitterTweetsPlugin.cmd_tweet_pic(host, event, "nasa", "5")
+    await NitterTweetsPlugin.cmd_tweet_pic(host, command_event, "nasa", "5")
 
     mock_fx.fetch_user_timeline.assert_called_once_with(
         "nasa",
@@ -177,7 +161,9 @@ async def test_manual_cmd_tweet_pic_mix_fx_success(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_manual_cmd_tweet_pic_mix_fx_error_falls_back_to_nitter(monkeypatch):
+async def test_manual_cmd_tweet_pic_mix_fx_error_falls_back_to_nitter(
+    monkeypatch, command_event
+):
     """Verify /推图 falls back to Nitter with skip_plain_text=True and operation='user_media'."""
     mock_nitter = MagicMock()
     mock_nitter.fetch_user = AsyncMock(
@@ -196,12 +182,8 @@ async def test_manual_cmd_tweet_pic_mix_fx_error_falls_back_to_nitter(monkeypatc
     )
 
     host = DummyManualHost({"fetch_backend": "mix"}, mock_nitter, mock_fx)
-    event = MagicMock()
-    event.send = AsyncMock()
-    event.stop_event = MagicMock()
-    event.plain_result.side_effect = lambda v: v
 
-    await host._cmd_tweets_impl(event, "nasa", "5", is_media_only=True)
+    await host._cmd_tweets_impl(command_event, "nasa", "5", is_media_only=True)
 
     mock_fx.fetch_user_timeline.assert_called_once_with(
         "nasa",
@@ -219,95 +201,59 @@ async def test_manual_cmd_tweet_pic_mix_fx_error_falls_back_to_nitter(monkeypatc
     assert logged_tasks[0]["source"] == "@nasa"
 
 
+_PLAIN_FX_POST = {"id": "1", "text": "plain"}
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("backend", "pages", "expect_nitter", "expected_msg"),
+    ("backend", "post", "cursor", "expected_msg"),
     [
-        pytest.param(
+        ("mix", _PLAIN_FX_POST, "more", None),
+        ("fx", _PLAIN_FX_POST, "more", "获取 @nasa 推文失败，请稍后重试。"),
+        ("mix", _PLAIN_FX_POST, None, "没有找到 @nasa 的相册媒体推文。"),
+        (
             "mix",
-            [{"results": [{"id": "1", "text": "plain"}], "cursor": "more"}],
-            True,
-            None,
-            id="mix-zero-hit-incomplete-falls-back-to-nitter",
-        ),
-        pytest.param(
-            "fx",
-            [{"results": [{"id": "1", "text": "plain"}], "cursor": "more"}],
-            False,
-            "获取 @nasa 推文失败，请稍后重试。",
-            id="fx-zero-hit-incomplete-fails-without-nitter",
-        ),
-        pytest.param(
-            "mix",
-            [{"results": [{"id": "1", "text": "plain"}], "cursor": None}],
-            False,
-            "没有找到 @nasa 的相册媒体推文。",
-            id="mix-exhausted-empty-does-not-fallback",
-        ),
-        pytest.param(
-            "mix",
-            [
-                {
-                    "results": [
-                        {
-                            "id": "2",
-                            "text": "sensitive photo",
-                            "possibly_sensitive": True,
-                            "media": {
-                                "all": [
-                                    {
-                                        "type": "photo",
-                                        "url": "https://pbs.twimg.com/2.jpg",
-                                    }
-                                ]
-                            },
-                        }
-                    ],
-                    "cursor": "more",
-                }
-            ],
-            False,
+            {
+                "id": "2",
+                "possibly_sensitive": True,
+                "media": {
+                    "all": [{"type": "photo", "url": "https://pbs.twimg.com/2.jpg"}]
+                },
+            },
+            "more",
             "本次查询结果均因敏感标记被过滤。",
-            id="mix-partial-sensitive-hit-reports-filtered",
         ),
     ],
+    ids=["mix-fallback", "fx-incomplete", "exhausted", "partial-sensitive"],
 )
 async def test_manual_cmd_tweet_pic_fx_media_fallback_routing(
-    monkeypatch, backend, pages, expect_nitter, expected_msg
+    command_event, monkeypatch, backend, post, cursor, expected_msg
 ):
     fx = FxTwitterClient("http://fx/api")
     failure = FxTwitterError("FxTwitter HTTP error 500", http_status=500)
-    monkeypatch.setattr(fx, "_fetch_json", MagicMock(side_effect=[failure, *pages]))
-
-    mock_nitter = MagicMock()
-    mock_nitter.fetch_user = AsyncMock(
+    page = {"results": [post.copy()], "cursor": cursor}
+    monkeypatch.setattr(fx, "_fetch_json", MagicMock(side_effect=[failure, page]))
+    nitter = MagicMock()
+    nitter.fetch_user = AsyncMock(
         return_value=("http://nitter.test", [_make_tweet("nasa", "9001")])
     )
-
-    host = DummyManualHost(
-        {"fetch_backend": backend, "html_max_pages": 1}, mock_nitter, fx
-    )
+    host = DummyManualHost({"fetch_backend": backend, "html_max_pages": 1}, nitter, fx)
     host._send_tweets_response = AsyncMock(return_value=1)
-    event = MagicMock()
-    event.send = AsyncMock()
-    event.stop_event = MagicMock()
-    event.plain_result.side_effect = lambda v: v
 
-    await host._cmd_tweets_impl(event, "nasa", "5", is_media_only=True)
+    await host._cmd_tweets_impl(command_event, "nasa", "5", is_media_only=True)
 
-    if expect_nitter:
-        mock_nitter.fetch_user.assert_awaited_once()
+    if expected_msg is None:
+        nitter.fetch_user.assert_awaited_once()
         host._send_tweets_response.assert_awaited_once()
     else:
-        mock_nitter.fetch_user.assert_not_called()
+        nitter.fetch_user.assert_not_called()
         host._send_tweets_response.assert_not_called()
-        sent_msgs = [call.args[0] for call in event.send.await_args_list]
-        assert expected_msg in sent_msgs
+        command_event.send.assert_any_await(expected_msg)
 
 
 @pytest.mark.asyncio
 async def test_manual_cmd_tweet_pic_nitter_typeerror_fallback_filters_media(
-    monkeypatch,
+    monkeypatch, command_event
 ):
     """Verify /推图 falls back to local media filter when nitter.fetch_user rejects skip_plain_text."""
     media_tweet = TweetItem(
@@ -340,12 +286,8 @@ async def test_manual_cmd_tweet_pic_nitter_typeerror_fallback_filters_media(
 
     host = DummyManualHost({"fetch_backend": "mix"}, mock_nitter, mock_fx)
     host._send_tweets_response = AsyncMock(return_value=1)
-    event = MagicMock()
-    event.send = AsyncMock()
-    event.stop_event = MagicMock()
-    event.plain_result.side_effect = lambda v: v
 
-    await host._cmd_tweets_impl(event, "nasa", "5", is_media_only=True)
+    await host._cmd_tweets_impl(command_event, "nasa", "5", is_media_only=True)
 
     assert mock_nitter.fetch_user.call_count == 2
     host._send_tweets_response.assert_called_once()
@@ -355,7 +297,7 @@ async def test_manual_cmd_tweet_pic_nitter_typeerror_fallback_filters_media(
 
 
 @pytest.mark.asyncio
-async def test_manual_cmd_tweet_pic_empty_message(monkeypatch):
+async def test_manual_cmd_tweet_pic_empty_message(monkeypatch, command_event):
     mock_nitter = MagicMock()
     mock_fx = MagicMock()
     mock_fx.fetch_user_timeline = MagicMock(return_value=([], None))
@@ -367,14 +309,10 @@ async def test_manual_cmd_tweet_pic_empty_message(monkeypatch):
     )
 
     host = DummyManualHost({"fetch_backend": "mix"}, mock_nitter, mock_fx)
-    event = MagicMock()
-    event.send = AsyncMock()
-    event.stop_event = MagicMock()
-    event.plain_result.side_effect = lambda v: v
 
-    await host._cmd_tweets_impl(event, "nasa", "5", is_media_only=True)
+    await host._cmd_tweets_impl(command_event, "nasa", "5", is_media_only=True)
 
-    sent_msgs = [call.args[0] for call in event.send.await_args_list]
+    sent_msgs = [call.args[0] for call in command_event.send.await_args_list]
     assert any("没有找到 @nasa 的相册媒体推文。" in msg for msg in sent_msgs)
     assert len(logged_tasks) == 1
     assert logged_tasks[0]["operation"] == "user_media"
@@ -382,16 +320,12 @@ async def test_manual_cmd_tweet_pic_empty_message(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_manual_cmd_tweet_pic_empty_username():
+async def test_manual_cmd_tweet_pic_empty_username(command_event):
     host = DummyManualHost({"fetch_backend": "mix"}, MagicMock())
-    event = MagicMock()
-    event.send = AsyncMock()
-    event.stop_event = MagicMock()
-    event.plain_result.side_effect = lambda v: v
 
-    await host._cmd_tweets_impl(event, "", "", is_media_only=True)
+    await host._cmd_tweets_impl(command_event, "", "", is_media_only=True)
 
-    sent_msgs = [call.args[0] for call in event.send.await_args_list]
+    sent_msgs = [call.args[0] for call in command_event.send.await_args_list]
     assert any("用法：/推图 用户名 [数量]" in msg for msg in sent_msgs)
 
 

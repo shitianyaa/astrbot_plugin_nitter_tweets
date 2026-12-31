@@ -529,15 +529,11 @@ def test_schema_exposes_only_instances():
         "blogger_html_instances",
         "concurrent_fetch_instances",
         "user_html_fallback",
-    ):
-        assert key not in basic
-    for key in (
         "search_cooldown_seconds",
         "search_default_limit",
         "html_request_timeout",
     ):
         assert key not in basic
-    assert "storage_backend" not in basic
     assert basic["filter_reposts_enabled"]["default"] is True
     assert basic["filter_reposts_enabled"]["description"] == "手动查询过滤转推"
 

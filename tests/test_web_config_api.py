@@ -190,7 +190,6 @@ async def test_writable_policy_matches_schema_even_if_dedicated_fields_become_vi
         ("default_limit", 0),
         ("cooldown_seconds", False),
         ("cooldown_seconds", -0.1),
-        ("media_max_size_mb", 0),
         ("cooldown_seconds", "nan"),
         ("media_max_size_mb", 0),
         ("html_max_pages", 0),

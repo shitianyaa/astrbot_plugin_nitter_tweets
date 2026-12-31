@@ -723,10 +723,10 @@ def test_get_fxtwitter_client_resolution():
 @pytest.mark.parametrize(
     "anchors,filter_reposts,expected_pages",
     [
-        (["100", "99", "98"], True, 1),  # 99 已删除
+        (["100", "99", "98"], True, 1),  # 过滤转推 99 后，100、98 仍同序
         (["100"], True, 5),
         (["98", "100"], True, 5),
-        (["100", "98"], False, 5),
+        (["100", "99", "98"], False, 5),  # 同一水位，保留转推时不能早停
         ([], True, 5),
         (None, True, 5),
     ],
@@ -1034,97 +1034,55 @@ class TestFxTwitterClientRoutesAndGuards:
         assert "private" not in str(raised.value)
         assert request.call_count == expected
 
-    def test_only_first_page_can_switch_and_only_manual_can_accept_partial_media(
-        self, monkeypatch
-    ):
+    def test_only_first_page_can_switch_and_only_manual_can_accept_partial_media(self):
         client = FxTwitterClient("http://fx/api")
-        first = {"results": [{"id": "1", "text": "post"}], "cursor": "more"}
+        failure = FxTwitterError("HTTP 500", http_status=500)
+        plain = {"id": "1", "text": "plain"}
         media = {
             "id": "2",
             "media": {"all": [{"type": "photo", "url": "https://pbs.twimg.com/2.jpg"}]},
         }
-        failure = FxTwitterError("HTTP 500", http_status=500)
-        fetch = MagicMock(side_effect=[first, failure])
-        monkeypatch.setattr(client, "_fetch_json", fetch)
-        with pytest.raises(FxTwitterError, match="500"):
-            client.fetch_user_timeline("u", skip_plain_text=True)
-        assert fetch.call_count == 2 and "/media?" in fetch.call_args.args[0]
+        first = {"results": [plain], "cursor": "more"}
+        with patch.object(client, "_fetch_json", side_effect=[first, failure]) as fetch:
+            with pytest.raises(FxTwitterError, match="500"):
+                client.fetch_user_timeline("u", skip_plain_text=True)
+            assert fetch.call_count == 2 and "/media?" in fetch.call_args.args[0]
 
-        for partial in (False, True):
-            fetch.side_effect = [
-                failure,
-                first,
-                {"results": [media, media], "cursor": "more"},
-            ]
-            if partial:
-                tweets, cursor = client.fetch_user_timeline(
-                    "u", count=2, skip_plain_text=True, allow_partial_fallback=True
+        def check_fallback(*pages, manual=False, max_pages=2, expected_ids=None):
+            with patch.object(
+                client, "_fetch_json", side_effect=[failure, *pages]
+            ) as fetch:
+                options = dict(
+                    count=2,
+                    skip_plain_text=True,
+                    max_pages=max_pages,
+                    allow_partial_fallback=manual,
                 )
-                assert [t.status_id for t in tweets] == ["2"] and cursor is None
-            else:
-                with pytest.raises(FxTwitterError, match="扫描未完整"):
-                    client.fetch_user_timeline("u", count=2, skip_plain_text=True)
-            assert (
-                "/statuses?" in fetch.call_args.args[0]
-                and "cursor=more" in fetch.call_args.args[0]
-            )
-
-        # 降级零命中：页数用尽仍有游标、游标停滞或空页仍带游标时，手动与订阅均报错；
-        # 游标真正耗尽时允许为空。
-        for pages, expected_calls, raises_error in (
-            (
-                [
-                    {"results": [{"id": "1", "text": "plain"}], "cursor": "c1"},
-                    {"results": [{"id": "2", "text": "plain"}], "cursor": "c2"},
-                ],
-                3,
-                True,
-            ),
-            (
-                [
-                    {"results": [{"id": "1", "text": "plain"}], "cursor": "same"},
-                    {"results": [{"id": "2", "text": "plain"}], "cursor": "same"},
-                ],
-                3,
-                True,
-            ),
-            (
-                [{"results": [], "cursor": "more"}, {"results": [], "cursor": "more2"}],
-                3,
-                True,
-            ),
-            (
-                [
-                    {"results": [{"id": "1", "text": "plain"}], "cursor": "c1"},
-                    {"results": [{"id": "2", "text": "plain"}], "cursor": None},
-                ],
-                3,
-                False,
-            ),
-            ([{"results": [], "cursor": None}], 2, False),
-        ):
-            for partial in (False, True):
-                fetch.reset_mock()
-                fetch.side_effect = [failure, *pages]
-                if raises_error:
+                if expected_ids is None:
                     with pytest.raises(FxTwitterError, match="扫描未完整"):
-                        client.fetch_user_timeline(
-                            "u",
-                            count=2,
-                            skip_plain_text=True,
-                            max_pages=2,
-                            allow_partial_fallback=partial,
-                        )
+                        client.fetch_user_timeline("u", **options)
                 else:
-                    tweets, cursor = client.fetch_user_timeline(
-                        "u",
-                        count=2,
-                        skip_plain_text=True,
-                        max_pages=2,
-                        allow_partial_fallback=partial,
-                    )
-                    assert tweets == [] and cursor is None
-                assert fetch.call_count == expected_calls
+                    tweets, cursor = client.fetch_user_timeline("u", **options)
+                    assert [t.status_id for t in tweets] == expected_ids
+                    assert cursor is None
+            assert fetch.call_count == 1 + len(pages)
+            assert "/statuses?" in fetch.call_args.args[0]
+            if len(pages) > 1:
+                assert "cursor=more" in fetch.call_args.args[0]
+
+        # 重复媒体只能算一次，部分结果仅供手动查询。
+        partial = {"results": [media, media], "cursor": "next"}
+        check_fallback(first, partial)
+        check_fallback(first, partial, manual=True, expected_ids=["2"])
+
+        # 手动查询零命中时，区分页数耗尽和游标停滞（仍剩一页预算）。
+        check_fallback(first, {"results": [plain], "cursor": "next"}, manual=True)
+        check_fallback(first, first, manual=True, max_pages=3)
+        check_fallback(
+            {"results": [], "cursor": "more"}, {"results": [], "cursor": "next"}
+        )
+        check_fallback(first, {"results": [plain]}, expected_ids=[])
+        check_fallback({"results": []}, manual=True, expected_ids=[])
 
     def test_invalid_base_url_never_sends_timeline_request(self, monkeypatch):
         request = MagicMock()

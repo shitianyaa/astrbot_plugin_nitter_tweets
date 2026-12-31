@@ -251,141 +251,78 @@ def test_fx_payload_maps_photo_tweet():
     assert "📎 图片 1 张" in rendered
 
 
+_ANON_URL = "https://x.com/i/status/100"
+_ANON_WEB_URL = "https://x.com/i/web/status/100"
+
+
 @pytest.mark.parametrize(
-    ("link_url", "payload", "expected_user", "expected_link"),
+    ("link_url", "payload_url", "fields", "expected_user"),
     [
-        pytest.param(
-            "https://x.com/i/status/100",
-            {
-                "text": "from anon url",
-                "url": "https://x.com/i/status/100",
-                "author": {"screen_name": "alice"},
-            },
+        (_ANON_URL, _ANON_URL, {"author": {"screen_name": "alice"}}, "alice"),
+        (
+            _ANON_URL,
+            "https://twitter.com/I/status/100?s=20",
+            {"author": {"username": "alice"}},
             "alice",
-            "https://x.com/alice/status/100",
-            id="payload-anon-url",
         ),
-        pytest.param(
-            "https://x.com/i/status/100",
-            {
-                "text": "uppercase placeholder",
-                "url": "https://twitter.com/I/status/100?s=20",
-                "author": {"username": "alice"},
-            },
-            "alice",
-            "https://x.com/alice/status/100",
-            id="payload-uppercase-i-and-username-key",
-        ),
-        pytest.param(
-            "https://x.com/i/status/100",
-            {
-                "text": "i-web-anon",
-                "url": "https://x.com/i/web/status/100",
-                "author": {"screen_name": "alice"},
-            },
-            "alice",
-            "https://x.com/alice/status/100",
-            id="payload-i-web-anon-with-author",
-        ),
-        pytest.param(
-            "https://x.com/i/status/100",
-            {
-                "text": "i-web-anon-no-author",
-                "url": "https://x.com/i/web/status/100",
-            },
-            "i",
-            "https://x.com/i/status/100",
-            id="payload-i-web-anon-without-author",
-        ),
-        pytest.param(
-            "https://x.com/i/status/100",
-            {
-                "text": "real web account",
-                "url": "https://x.com/web/status/100",
-                "author": {"screen_name": "other"},
-            },
-            "web",
+        (_ANON_URL, _ANON_WEB_URL, {"author": {"screen_name": "alice"}}, "alice"),
+        (_ANON_URL, _ANON_WEB_URL, {}, "i"),
+        (
+            _ANON_URL,
             "https://x.com/web/status/100",
-            id="real-web-username-preserved",
+            {"author": {"screen_name": "other"}},
+            "web",
         ),
-        pytest.param(
-            "https://x.com/i/status/100",
-            {
-                "text": "fallback id only",
-                "url": "http://fx:8787/secret/api/i/status/100",
-                "author": {"screen_name": "alice"},
-            },
+        (
+            _ANON_URL,
+            "http://fx:8787/secret/api/i/status/100",
+            {"author": {"screen_name": "alice"}},
             "alice",
-            "https://x.com/alice/status/100",
-            id="fallback-anon-with-private-proxy-url",
         ),
-        pytest.param(
+        (
             "https://x.com/existing/status/100",
-            {
-                "text": "named link",
-                "url": "https://x.com/real_author/status/100",
-                "author": {"screen_name": "other"},
-            },
-            "real_author",
             "https://x.com/real_author/status/100",
-            id="existing-real-author-not-overwritten",
+            {"author": {"screen_name": "other"}},
+            "real_author",
         ),
-        pytest.param(
-            "https://x.com/i/status/100",
-            {
-                "text": "missing author",
-                "url": "https://x.com/i/status/100",
-            },
-            "i",
-            "https://x.com/i/status/100",
-            id="missing-author-keeps-anon",
-        ),
-        pytest.param(
-            "https://x.com/i/status/100",
-            {
-                "text": "invalid author",
-                "url": "https://x.com/i/status/100",
-                "author": {"screen_name": "bad user!"},
-            },
-            "i",
-            "https://x.com/i/status/100",
-            id="invalid-author-keeps-anon",
-        ),
-        pytest.param(
-            "https://x.com/i/status/100",
-            {
-                "text": "placeholder author",
-                "url": "https://x.com/i/status/100",
-                "author": {"screen_name": "I"},
-            },
-            "i",
-            "https://x.com/i/status/100",
-            id="placeholder-i-author-ignored",
-        ),
-        pytest.param(
+        (_ANON_URL, _ANON_URL, {}, "i"),
+        (_ANON_URL, _ANON_URL, {"author": {"screen_name": "bad user!"}}, "i"),
+        (_ANON_URL, _ANON_URL, {"author": {"screen_name": "I"}}, "i"),
+        (
             "https://x.com/reader/status/999",
+            _ANON_URL,
             {
-                "text": "reposted original",
-                "url": "https://x.com/i/status/100",
                 "id": "100",
                 "author": {"screen_name": "writer"},
                 "reposted_by": {"screen_name": "reader"},
             },
             "writer",
-            "https://x.com/writer/status/100",
-            id="repost-preserves-original-id-and-author",
         ),
+    ],
+    ids=[
+        "anonymous",
+        "uppercase-username",
+        "i-web",
+        "i-web-no-author",
+        "real-web-account",
+        "private-proxy",
+        "explicit-author",
+        "missing-author",
+        "invalid-author",
+        "placeholder-author",
+        "repost-original-id",
     ],
 )
 def test_fx_status_url_preserves_known_author_and_original_id(
-    link_url, payload, expected_user, expected_link
+    link_url, payload_url, fields, expected_user
 ):
     link = parse_status_link(link_url)
     assert link is not None
+    payload = {"text": "post", "url": payload_url, **fields}
     tweet = _tweet_from_fx(link, {"tweet": payload})
     assert tweet is not None
     assert tweet.username == expected_user
-    assert tweet.link == tweet.x_url == expected_link
+    assert tweet.link == tweet.x_url == f"https://x.com/{expected_user}/status/100"
 
 
 @pytest.mark.parametrize("vx_succeeds", [True, False])
