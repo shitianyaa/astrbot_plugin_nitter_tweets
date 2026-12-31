@@ -333,11 +333,11 @@ class FxTwitterClient:
             current_cursor = last_cursor
 
         if fallback:
-            # 页数不足或游标未推进时，不能让订阅用部分结果建立或推进基线。
-            if (
-                not allow_partial_fallback
-                and len(accumulated) < target_count
-                and last_cursor
+            # 仍有游标但零命中时，手动查询也视为未完整扫描以便按后端策略回退；
+            # 订阅检查在未达到目标数且仍有游标时一律拒绝，避免用部分结果推进基线。
+            if last_cursor and (
+                not accumulated
+                or (not allow_partial_fallback and len(accumulated) < target_count)
             ):
                 raise FxTwitterError("FxTwitter 媒体降级后时间线扫描未完整")
             return accumulated[:target_count], None

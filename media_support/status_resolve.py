@@ -6,6 +6,7 @@ import json
 import re
 from typing import Any
 from urllib.error import HTTPError
+from urllib.parse import urlsplit
 from urllib.request import Request
 
 try:
@@ -136,23 +137,37 @@ def _extract_status_text(payload: dict[str, Any]) -> str:
     return ""
 
 
+_ANON_WEB_STATUS_RE = re.compile(r"/i/web/status(?:es)?/(\d+)(?:/|$)", re.I)
+
+
 def _fx_username(author: Any) -> str:
     if isinstance(author, dict):
         author = author.get("screen_name") or author.get("username")
     return normalize_username(author) if isinstance(author, str) else ""
 
 
+def _fx_real_author(tweet: dict) -> str:
+    author = _fx_username(tweet.get("author"))
+    return author if author and author.lower() != "i" else ""
+
+
 def _fx_status_url(tweet: dict, fallback: StatusLink | None = None) -> str:
     """只向消息和历史记录提供公开原帖地址，避免带出 API 反代路径。"""
+    author = _fx_real_author(tweet)
     url = str(tweet.get("url") or "").strip()
     if re.match(r"https?://(?:(?:www|mobile)\.)?(?:x|twitter)\.com/", url, re.I):
+        if anon_web := _ANON_WEB_STATUS_RE.search(urlsplit(url).path):
+            return f"https://x.com/{author or 'i'}/status/{anon_web.group(1)}"
         if original := parse_status_link(url):
+            if original.username.lower() == "i" and author:
+                return f"https://x.com/{author}/status/{original.status_id}"
             return original.canonical_url
     sid = str(tweet.get("id") or tweet.get("id_str") or "").strip()
     if sid.isascii() and sid.isdigit():
-        author = _fx_username(tweet.get("author")) or "i"
-        return f"https://x.com/{author}/status/{sid}"
+        return f"https://x.com/{author or 'i'}/status/{sid}"
     if fallback and (status := parse_status_link(fallback.canonical_url)):
+        if status.username.lower() == "i" and author:
+            return f"https://x.com/{author}/status/{status.status_id}"
         return status.canonical_url
     return ""
 

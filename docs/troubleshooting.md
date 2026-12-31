@@ -145,7 +145,7 @@ HTML 路径可适当增加 `html_max_pages`。此设置不会增加 RSS 的页�
 - 报基址无效时，对照[基址示例](./configuration.md#自建-fxtwitter)检查协议和路径。非法配置会停用 Fx 请求，其他来源仍按原策略工作。热重载失败时需重新加载插件。
 - 时间线和单帖都返回 404 时，检查是否漏填或重复填写了 `/api`。Docker 里的 localhost 指当前容器。使用 `api` 或 `all` 代理时还需检查代理所在网络。
 - 自建站过滤转推且只取媒体时，若首次请求 `/media` 返回 HTTP 500，插件会在同站改查 `/statuses`，只保留作者媒体。失败的探测不占分页额度。保留转推时直接使用普通时间线。
-- 普通时间线可能连续多页没有媒体。若数量不足且游标停滞或达到页数上限，手动查询可返回部分结果，订阅将本次 Fx 抓取视为失败，按后端策略处理。可适度提高 `html_max_pages` 或检查自建站的媒体接口。
+- 普通时间线可能连续多页没有媒体。若数量不足且游标停滞或达到页数上限，手动查询有命中时可返回部分结果，零命中或订阅检查则将本次 Fx 抓取视为失败并按后端策略处理。可适度提高 `html_max_pages` 或检查自建站的媒体接口。
 
 ### FxTwitter 错误码对照
 
@@ -267,3 +267,19 @@ HTML 路径可适当增加 `html_max_pages`。此设置不会增加 RSS 的页�
 日志会遮盖自建实例、代理、其他私有服务地址和认证凭据，并省略 Base64 媒体正文。
 为便于排查，公开推文链接、账号、群号、UMO、Provider 名称、本地路径和 HTTP 状态码可能保留。
 提交 Issue 前请再检查截图、文件路径和会话信息，只提供复现所需的最少片段。
+
+## 旧文档路径对照
+
+旧书签或 Issue 中出现 3.0.0 之前的文档路径时，可从右侧进入对应主题。
+
+| 原路径 | 现在的位置 |
+| --- | --- |
+| `docs/README.md`、`docs/project/overview.md` | [文档导航](../README.md#文档导航) |
+| `docs/advanced.md` | [配置指南](./configuration.md)、[订阅与推送](./subscriptions.md)、[诊断脚本](./development.md#诊断脚本) |
+| `docs/faq.md` | [分组没有推送](#分组没有推送) |
+| `docs/instances-guide.md` | [自建实例](./configuration.md#自建实例) |
+| `docs/twitter-lists.md` | [公开 List](./subscriptions.md#公开-list) |
+| `docs/project/README.md`、`docs/project/architecture.md` | [运行时架构](./architecture.md) |
+| `docs/project/configuration.md` | [配置指南](./configuration.md) |
+| `docs/project/platform-delivery.md` | [平台差异](./configuration.md#平台差异)与[投递策略](./architecture.md#投递策略) |
+| `docs/dev/README.md`、`setup.md`、`testing.md`、`maintenance.md`、`contributing.md`、`engineering-principles.md` | [开发与发布](./development.md)（[开发环境](./development.md#开发环境)、[测试矩阵](./development.md#测试矩阵)、[发布契约](./development.md#发布契约)、[贡献流程](./development.md#贡献流程)、[工程原则](./development.md#工程原则)） |

@@ -914,14 +914,10 @@ def test_documentation_local_links_and_heading_anchors():
         source = ROOT / name
         markdown = source.read_text(encoding="utf-8")
         if name == "CHANGELOG.md":
-            # 保留已发布历史记录原文，仅在链接检查时归一化已知历史示例与已移除锚点。
+            # 旧版 Telegram 消息格式示例漏了反引号。只标记这处示例，保留原始发布记录。
             markdown = markdown.replace(
                 "Telegram 首行改为 [@作者](链接)",
                 "Telegram 首行改为 `[@作者](链接)`",
-                1,
-            ).replace(
-                "./docs/troubleshooting.md#旧文档路径对照",
-                "./docs/troubleshooting.md",
                 1,
             )
         pages[source] = _MarkdownReader(markdown)

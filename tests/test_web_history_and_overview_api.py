@@ -228,6 +228,64 @@ def test_history_anonymous_link_falls_back_to_subscription(path):
     assert item["subscription_source"] == "List 123"
 
 
+@pytest.mark.parametrize(
+    ("raw_username", "link", "expected_type", "expected_source", "expected_author"),
+    [
+        (
+            "q:#space",
+            "https://x.com/Sky_Lab/status/123",
+            "tag",
+            "搜索「#space」",
+            "Sky_Lab",
+        ),
+        (
+            "q:space exploration",
+            "https://x.com/i/status/123",
+            "tag",
+            "搜索「space exploration」",
+            "",
+        ),
+        (
+            "Q:space exploration",
+            "https://x.com/Sky_Lab/status/123",
+            "tag",
+            "搜索「space exploration」",
+            "Sky_Lab",
+        ),
+        ("q:   ", "https://x.com/i/status/123", "tag", "-", ""),
+        ("list:123", "https://x.com/Sky_Lab/status/123", "list", "List 123", "Sky_Lab"),
+        ("nasa", "https://x.com/nasa/status/123", "blogger", "@nasa", "nasa"),
+    ],
+)
+def test_history_group_infers_legacy_tag_type_and_source_without_replay_permission(
+    raw_username, link, expected_type, expected_source, expected_author
+):
+    record = _history_record(
+        record_id=1,
+        target="telegram:GroupMessage:1",
+        pushed_at=100,
+        status="success",
+    )
+    record.group_id = "retired_group"
+    record.username = raw_username
+    record.original_link = record.tweet.link = link
+
+    (item,) = WebAPIHistoryMixin._group_history_records([record], {}, {})
+
+    assert item["group_id"] == "retired_group"
+    assert item["username"] == raw_username
+    assert item["group_type"] == expected_type
+    assert item["subscription_source"] == expected_source
+    assert item["author_username"] == expected_author
+    assert item["replay_target_options"] == [
+        {
+            "umo": "telegram:GroupMessage:1",
+            "historical": True,
+            "available": False,
+        }
+    ]
+
+
 class WebHistorySerializeTest(unittest.TestCase):
     def test_serialize_has_media_matches_tweet(self):
         for with_media in (True, False):

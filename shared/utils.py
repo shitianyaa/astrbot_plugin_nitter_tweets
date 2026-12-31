@@ -196,18 +196,23 @@ def format_subscription_count(count: int, group_type: str = "blogger") -> str:
 
 
 def format_subscription_source(source: str, group_type: str = "blogger") -> str:
-    """Render a stored account/List key without internal prefixes."""
+    """Render a stored account/legacy-query/List key without internal prefixes."""
     raw = str(source or "").strip()
     if raw.startswith("@"):
         raw = raw[1:].strip()
     lowered = raw.lower()
     kind = str(group_type or "blogger").strip().lower()
-    if lowered.startswith("list:"):
+    if lowered.startswith("q:"):
+        kind = "tag"
+        raw = raw[2:].strip()
+    elif lowered.startswith("list:"):
         kind = "list"
         raw = raw[5:].strip()
 
     if not raw:
         return "-"
+    if kind == "tag":
+        return f"搜索「{raw}」"
     if kind == "list":
         return f"List {raw}"
     return f"@{raw}"

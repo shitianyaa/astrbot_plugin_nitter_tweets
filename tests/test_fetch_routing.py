@@ -913,6 +913,63 @@ class TestFxTwitterClientRoutesAndGuards:
                 and "cursor=more" in fetch.call_args.args[0]
             )
 
+        # 降级零命中：页数用尽仍有游标、游标停滞或空页仍带游标时，手动与订阅均报错；
+        # 游标真正耗尽时允许为空。
+        for pages, expected_calls, raises_error in (
+            (
+                [
+                    {"results": [{"id": "1", "text": "plain"}], "cursor": "c1"},
+                    {"results": [{"id": "2", "text": "plain"}], "cursor": "c2"},
+                ],
+                3,
+                True,
+            ),
+            (
+                [
+                    {"results": [{"id": "1", "text": "plain"}], "cursor": "same"},
+                    {"results": [{"id": "2", "text": "plain"}], "cursor": "same"},
+                ],
+                3,
+                True,
+            ),
+            (
+                [{"results": [], "cursor": "more"}, {"results": [], "cursor": "more2"}],
+                3,
+                True,
+            ),
+            (
+                [
+                    {"results": [{"id": "1", "text": "plain"}], "cursor": "c1"},
+                    {"results": [{"id": "2", "text": "plain"}], "cursor": None},
+                ],
+                3,
+                False,
+            ),
+            ([{"results": [], "cursor": None}], 2, False),
+        ):
+            for partial in (False, True):
+                fetch.reset_mock()
+                fetch.side_effect = [failure, *pages]
+                if raises_error:
+                    with pytest.raises(FxTwitterError, match="扫描未完整"):
+                        client.fetch_user_timeline(
+                            "u",
+                            count=2,
+                            skip_plain_text=True,
+                            max_pages=2,
+                            allow_partial_fallback=partial,
+                        )
+                else:
+                    tweets, cursor = client.fetch_user_timeline(
+                        "u",
+                        count=2,
+                        skip_plain_text=True,
+                        max_pages=2,
+                        allow_partial_fallback=partial,
+                    )
+                    assert tweets == [] and cursor is None
+                assert fetch.call_count == expected_calls
+
     def test_invalid_base_url_never_sends_timeline_request(self, monkeypatch):
         request = MagicMock()
         monkeypatch.setattr("media_support.fxtwitter_client.safe_urlopen", request)

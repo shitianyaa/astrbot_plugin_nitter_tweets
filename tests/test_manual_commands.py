@@ -15,7 +15,11 @@ from config.compat import (
     resolve_show_original_when_translated,
 )
 from main import NitterTweetsPlugin
-from media_support.fxtwitter_client import FxTwitterError, FxTwitterNotFoundError
+from media_support.fxtwitter_client import (
+    FxTwitterClient,
+    FxTwitterError,
+    FxTwitterNotFoundError,
+)
 from shared.utils import TweetItem, TweetMedia
 
 # 手动查询
@@ -213,6 +217,92 @@ async def test_manual_cmd_tweet_pic_mix_fx_error_falls_back_to_nitter(monkeypatc
     assert len(logged_tasks) == 1
     assert logged_tasks[0]["operation"] == "user_media"
     assert logged_tasks[0]["source"] == "@nasa"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("backend", "pages", "expect_nitter", "expected_msg"),
+    [
+        pytest.param(
+            "mix",
+            [{"results": [{"id": "1", "text": "plain"}], "cursor": "more"}],
+            True,
+            None,
+            id="mix-zero-hit-incomplete-falls-back-to-nitter",
+        ),
+        pytest.param(
+            "fx",
+            [{"results": [{"id": "1", "text": "plain"}], "cursor": "more"}],
+            False,
+            "获取 @nasa 推文失败，请稍后重试。",
+            id="fx-zero-hit-incomplete-fails-without-nitter",
+        ),
+        pytest.param(
+            "mix",
+            [{"results": [{"id": "1", "text": "plain"}], "cursor": None}],
+            False,
+            "没有找到 @nasa 的相册媒体推文。",
+            id="mix-exhausted-empty-does-not-fallback",
+        ),
+        pytest.param(
+            "mix",
+            [
+                {
+                    "results": [
+                        {
+                            "id": "2",
+                            "text": "sensitive photo",
+                            "possibly_sensitive": True,
+                            "media": {
+                                "all": [
+                                    {
+                                        "type": "photo",
+                                        "url": "https://pbs.twimg.com/2.jpg",
+                                    }
+                                ]
+                            },
+                        }
+                    ],
+                    "cursor": "more",
+                }
+            ],
+            False,
+            "本次查询结果均因敏感标记被过滤。",
+            id="mix-partial-sensitive-hit-reports-filtered",
+        ),
+    ],
+)
+async def test_manual_cmd_tweet_pic_fx_media_fallback_routing(
+    monkeypatch, backend, pages, expect_nitter, expected_msg
+):
+    fx = FxTwitterClient("http://fx/api")
+    failure = FxTwitterError("FxTwitter HTTP error 500", http_status=500)
+    monkeypatch.setattr(fx, "_fetch_json", MagicMock(side_effect=[failure, *pages]))
+
+    mock_nitter = MagicMock()
+    mock_nitter.fetch_user = AsyncMock(
+        return_value=("http://nitter.test", [_make_tweet("nasa", "9001")])
+    )
+
+    host = DummyManualHost(
+        {"fetch_backend": backend, "html_max_pages": 1}, mock_nitter, fx
+    )
+    host._send_tweets_response = AsyncMock(return_value=1)
+    event = MagicMock()
+    event.send = AsyncMock()
+    event.stop_event = MagicMock()
+    event.plain_result.side_effect = lambda v: v
+
+    await host._cmd_tweets_impl(event, "nasa", "5", is_media_only=True)
+
+    if expect_nitter:
+        mock_nitter.fetch_user.assert_awaited_once()
+        host._send_tweets_response.assert_awaited_once()
+    else:
+        mock_nitter.fetch_user.assert_not_called()
+        host._send_tweets_response.assert_not_called()
+        sent_msgs = [call.args[0] for call in event.send.await_args_list]
+        assert expected_msg in sent_msgs
 
 
 @pytest.mark.asyncio
