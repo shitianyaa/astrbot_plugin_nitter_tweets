@@ -171,7 +171,7 @@ bash nitter.sh
 
 | 文档 | 适合查找的内容 |
 | --- | --- |
-| [配置指南](./docs/configuration.md) | 抓取后端、自建实例、代理、链接预览、媒体、翻译和平台差异 |
+| [配置指南](./docs/configuration.md) | 抓取后端、自建 FxTwitter / Nitter、代理、链接预览、媒体、翻译和平台差异 |
 | [订阅与推送](./docs/subscriptions.md) | 分组、公开 List、过滤、检查计划、目标黑名单和历史重推 |
 | [升级与排障](./docs/troubleshooting.md) | 备份回退、推送异常、抓取错误码、日志和清理 |
 | [运行时架构](./docs/architecture.md) | 依赖方向、数据流、投递策略和状态一致性 |
@@ -183,7 +183,7 @@ bash nitter.sh
 
 - [nitter-cli](https://github.com/shitianyaa/nitter-cli) 提供独立的命令行客户端与 Go SDK。
 - [astrbot_plugin_forward_helper](https://github.com/shitianyaa/astrbot_plugin_forward_helper) 演示 QQ 合并转发。
-- [Bot 测试群](https://qm.qq.com/q/cPQnFNtdN6) 可用于交流使用体验。请先移除截图中的配置和凭据。
+- [Bot 测试群](https://qm.qq.com/q/cPQnFNtdN6) 可用于交流使用体验。发截图或日志前，请先遮盖自建地址、代理和凭据。
 
 ## 致谢
 
