@@ -1,4 +1,4 @@
-"""Pure tweet, batch, platform Markdown and trend formatting."""
+"""Pure tweet, batch, and platform Markdown formatting."""
 
 from __future__ import annotations
 
@@ -43,9 +43,9 @@ def _with_original_links(translation: str, original: str) -> str:
 
 
 def render_source_label(username: str) -> str:
-    """Render internal tag/List keys without exposing their storage prefix."""
+    """Render internal List keys without exposing their storage prefix."""
     raw = str(username or "").strip()
-    if raw.lower().startswith(("q:", "list:")):
+    if raw.lower().startswith("list:"):
         return format_subscription_source(raw)
     return f"@{raw.lstrip('@')}" if raw else "@unknown"
 
@@ -163,9 +163,7 @@ def format_merged_header(
         return batch_summary.strip()
     group_type = "blogger"
     keys = [str(username or "").strip().lower() for username, _, _ in batches]
-    if any(key.startswith("q:") for key in keys):
-        group_type = "tag"
-    elif any(key.startswith("list:") for key in keys):
+    if any(key.startswith("list:") for key in keys):
         group_type = "list"
     return format_batch_summary(batches, group_label, group_type=group_type)
 
@@ -206,21 +204,11 @@ def format_tweet_with_source(
 
 
 def display_username(username: str, tweet: TweetItem | None = None) -> str:
-    """Prefer real author from tweet link; batch key may be a search query."""
+    """Prefer real author from tweet link; batch key may be a List ID."""
     from_link = ""
     if tweet is not None:
         from_link = (getattr(tweet, "username", None) or "").strip().lstrip("@")
     key = str(username or "").strip()
-    # Tag schedule keys: q:...
-    if key.lower().startswith("q:"):
-        return from_link or key[2:].lstrip("#") or key
-    # Manual /推文搜索 passes raw query as username.
-    if (
-        key.startswith("#")
-        or (" " in key)
-        or (key and not re.fullmatch(r"[A-Za-z0-9_]{1,15}", key.lstrip("@")))
-    ):
-        return from_link or key.lstrip("@")
     return from_link or key.lstrip("@")
 
 
@@ -624,35 +612,3 @@ def format_media_summary(tweet: TweetItem) -> str:
 def format_instance_label(instance: str) -> str:
     parsed = urlparse(instance)
     return parsed.netloc or parsed.path or instance
-
-
-def format_twitter_trends(trends: list[dict] | None) -> str:
-    """Format a list of Twitter/X trending topics into a readable message.
-
-    Defensively uses enumerate(trends, 1) to generate numeric ranks, protecting
-    against null or missing rank attributes from the upstream API.
-    """
-    if not trends:
-        return "暂无实时 Twitter/X 热搜趋势，请稍后再试。"
-
-    lines = ["🔥 Twitter/X 实时趋势热搜榜", ""]
-    valid_count = 0
-    for item in trends:
-        if not isinstance(item, dict):
-            continue
-        name = str(item.get("name") or "").strip()
-        if not name:
-            continue
-        valid_count += 1
-        context = str(item.get("context") or "").strip()
-        if context:
-            lines.append(f"{valid_count}. {name} ({context})")
-        else:
-            lines.append(f"{valid_count}. {name}")
-
-    if valid_count == 0:
-        return "暂无实时 Twitter/X 热搜趋势，请稍后再试。"
-
-    lines.append("")
-    lines.append("数据来源：FxTwitter / X")
-    return "\n".join(lines)

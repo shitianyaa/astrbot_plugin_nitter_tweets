@@ -96,18 +96,6 @@ class SchedulerFetchMixin:
     ) -> UserFetchResult | None:
         return await self._fetcher.fetch_user_html_after_rss(*args, **kwargs)
 
-    @_delegate_signature(SchedulerFetcher.fetch_group_tag)
-    async def _fetch_group_tag(self, *args, **kwargs) -> UserFetchResult:
-        return await self._fetcher.fetch_group_tag(*args, **kwargs)
-
-    @_delegate_signature(SchedulerFetcher.fetch_group_query)
-    async def _fetch_group_query(self, *args, **kwargs) -> UserFetchResult:
-        return await self._fetch_group_tag(*args, **kwargs)
-
-    @_delegate_signature(SchedulerFetcher.fetch_group_tag_html)
-    async def _fetch_group_tag_html(self, *args, **kwargs) -> UserFetchResult:
-        return await self._fetcher.fetch_group_tag_html(*args, **kwargs)
-
     @_delegate_signature(SchedulerFetcher.fetch_group_list)
     async def _fetch_group_list(self, *args, **kwargs) -> UserFetchResult:
         return await self._fetcher.fetch_group_list(*args, **kwargs)

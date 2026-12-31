@@ -108,7 +108,7 @@ openConfirm = options => options.action();
   for (const g of schema.groups) {
     root.querySelector('[data-config-group="' + g.key + '"]').fire('click');
     assert.deepEqual(keys().sort(), g.items.map(i => i.key).sort());
-    if (g.key === 'basic') assert.deepEqual(headings(), ['抓取与搜索','链接预览','网络与代理']);
+    if (g.key === 'basic') assert.deepEqual(headings(), ['抓取与查询','链接预览','网络与代理']);
     if (g.key === 'push') assert.deepEqual(headings(), ['订阅管理','消息内容与合并','发送节奏']);
   }
   search('链接预览');
@@ -218,13 +218,11 @@ assert.match(els.sheetBody.textContent, /只过滤 FxTwitter/);
 assert.match(groupCard(available).textContent, /敏感推文过滤:\s+已开启/);
 draft.name = 'renamed';
 assert.equal(snapshotGroup(buildGroupPayload(draft)).filter_sensitive_enabled, true);
-for (const group_type of ['tag', 'list']) {
-  const other = {...group, group_type};
-  editGroup(other);
-  assert.equal(toggleInput('过滤敏感推文'), undefined);
-  assert.doesNotMatch(els.sheetBody.textContent, /过滤敏感推文/);
-  assert.doesNotMatch(groupCard(other).textContent, /敏感推文过滤/);
-}
+const listGroup = {...group, group_type: 'list'};
+editGroup(listGroup);
+assert.equal(toggleInput('过滤敏感推文'), undefined);
+assert.doesNotMatch(els.sheetBody.textContent, /过滤敏感推文/);
+assert.doesNotMatch(groupCard(listGroup).textContent, /敏感推文过滤/);
 """,
         dom=True,
     )
@@ -283,7 +281,7 @@ apiGet = async () => ({});
 def test_invalid_subscriptions_and_changed_fields_only():
     run_node(
         r"""
-for (const [group_type, field] of [['tag','watch_queries'], ['list','watch_lists'], ['blogger','watch_users']]) {
+for (const [group_type, field] of [['list','watch_lists'], ['blogger','watch_users']]) {
   const invalid = 'invalid_' + field;
   const group = {group_id:'g', group_type, name:'old', enabled:true, daily_check_times:['stale'],
     [invalid]:['bad source'], invalid_push_targets:['bad target'], attention_items:[{key:invalid}]};
@@ -360,7 +358,7 @@ def test_partial_blacklist_save_commits_each_target_before_retry():
     run_node(
         r"""
 const a = 'bot:GroupMessage:1', b = 'bot:GroupMessage:2';
-const group = {group_id:'g', name:'old', push_targets:[a,b], invalid_watch_queries:['bad'], daily_check_times:['stale']};
+const group = {group_id:'g', name:'old', push_targets:[a,b], invalid_watch_lists:['bad'], daily_check_times:['stale']};
 const calls = [];
 let fail = true;
 apiGet = async () => ({});
@@ -652,8 +650,6 @@ assert.equal(redactInstanceLabel(''), '');
     assert.ok(!rendered.includes('@list:'));
   }
   assert.equal(historyAuthor({ ...record, author_username: '' }), 'List 123');
-  const tagRow = historyRow({ ...record, group_type: 'tag', username: 'q:#space', subscription_source: '搜索「#space」' }, 1);
-  assert.ok(JSON.stringify(tagRow).includes('"text":"#space"'));
   openHistoryDetail(99);
   const allText = JSON.stringify(opened.body);
   assert.ok(allText.includes('@Sky_Lab'));
@@ -770,7 +766,7 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
     )
 
 
-def test_toggle_refreshes_draft_and_phrase_save_reports_sync_warning():
+def test_toggle_refreshes_draft_and_blogger_save_reports_sync_warning():
     run_node(
         r"""
 const calls = [];
@@ -782,7 +778,7 @@ apiPost = async (path, payload) => {
     group.push_targets = ['bot:GroupMessage:999'];
     group.watch_users = ['bob'];
   }
-  return payload.watch_queries ? { group, sync_error: 'database busy' } : { group };
+  return payload.watch_users ? { group, sync_error: 'database busy' } : { group };
 };
 (async () => {
   editGroup({group_id:'g', group_type:'blogger', name:'old', enabled:true,
@@ -797,17 +793,14 @@ apiPost = async (path, payload) => {
     ['web/groups/update', {group_id:'g', name:'new'}],
   ]);
 
-  editGroup({group_id:'t', group_type:'tag', name:'tags',
-    watch_queries:['plain phrase', '#ai'], invalid_watch_queries:['bad query']});
-  document.getElementById('newEntityInput').value = 'space telescope';
+  editGroup({group_id:'t', group_type:'blogger', name:'updates',
+    watch_users:['alice'], invalid_watch_users:['bad user']});
+  document.getElementById('newEntityInput').value = 'carol';
   els.sheetBody.querySelector('.input-action-row').querySelector('button').fire('click');
-  const queries = [
-    {query:'plain phrase', type:'phrase'}, {query:'#ai', type:'tag'},
-    {query:'space telescope', type:'phrase'},
-  ];
-  assert.deepEqual(state.groupDrafts.t.watch_queries, queries);
+  const users = ['alice','carol'];
+  assert.deepEqual(state.groupDrafts.t.watch_users, users);
   await saveGroup('t');
-  assert.deepEqual(calls.slice(2), [['web/groups/update', {group_id:'t', watch_queries:queries}]]);
+  assert.deepEqual(calls.slice(2), [['web/groups/update', {group_id:'t', watch_users:[...users, 'bad user']}]])
   assert.equal(notices.at(-1).level, 'warn');
   assert.match(notices.at(-1).message, /数据库同步失败.*database busy/);
   assert.equal(isGroupDirty('t'), false);

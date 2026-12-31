@@ -63,7 +63,6 @@ class WebAPISerializersMixin:
     def _terminology() -> dict[str, str]:
         return {
             "watch_users": "博主订阅",
-            "watch_queries": "搜索订阅",
             "watch_lists": "List",
             "subscription_source": "订阅源",
             "subscription_count": "订阅数量",

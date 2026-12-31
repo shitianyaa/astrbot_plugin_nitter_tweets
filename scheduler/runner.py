@@ -522,8 +522,6 @@ class NitterTweetScheduler(
         if not result.users or not result.targets:
             if result.users:
                 result.skipped_reason = "no_push_targets"
-            elif group.is_tag_group:
-                result.skipped_reason = "no_watch_queries"
             elif group.is_list_group:
                 result.skipped_reason = "no_watch_lists"
             else:

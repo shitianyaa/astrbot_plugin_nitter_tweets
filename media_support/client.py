@@ -128,7 +128,6 @@ class NitterClient:
         self.ignored_legacy_instances = {
             key: load_instances(self._legacy_instance_value(config, key))
             for key in (
-                "search_instances",
                 "blogger_html_instances",
                 "concurrent_fetch_instances",
             )
@@ -164,7 +163,7 @@ class NitterClient:
         """Read deleted instance fields for diagnostics without migrating them.
 
         Legacy instance keys lived under different groups before deletion
-        (``search_instances``/``blogger_html_instances`` in ``basic``,
+        (``blogger_html_instances`` in ``basic``,
         ``concurrent_fetch_instances`` in ``performance``).  Check each group
         so the startup warning surfaces every ignored value instead of
         silently dropping those stored under ``performance``.

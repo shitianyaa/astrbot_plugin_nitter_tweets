@@ -34,14 +34,13 @@ except ImportError:
 try:
     from . import components, formatting, forward_nodes
     from .components import Image, Plain, Video
-    from .formatting import TweetBatch, format_twitter_trends, render_source_label
+    from .formatting import TweetBatch, render_source_label
     from .forward_nodes import Node, Nodes
 except ImportError:
     from rendering import components, formatting, forward_nodes
     from rendering.components import Image, Plain, Video
     from rendering.formatting import (
         TweetBatch,
-        format_twitter_trends,
         render_source_label,
     )
     from rendering.forward_nodes import Node, Nodes
@@ -50,7 +49,6 @@ except ImportError:
 __all__ = [
     "TweetMessageRenderer",
     "TweetBatch",
-    "format_twitter_trends",
     "render_source_label",
     "Image",
     "Node",

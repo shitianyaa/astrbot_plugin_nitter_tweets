@@ -71,7 +71,7 @@ def _group_raw(config: _FakeConfig) -> dict:
     return groups[0]
 
 
-@pytest.mark.parametrize("group_type", ["blogger", "tag", "list"])
+@pytest.mark.parametrize("group_type", ["blogger", "list"])
 def test_sensitive_filter_create_update_and_partial_save(group_type):
     is_blogger = group_type == "blogger"
     config = _FakeConfig({"tweet_groups": []})
@@ -235,8 +235,8 @@ def test_update_group_partial_payload_preserves_untouched_fields():
 
     回归背景：卡片上的启用开关曾用整份分组快照拼 payload，于是
     - 别处刚改过的 push_targets / watch_* 会被本页旧值写回；
-    - tag/list 分组里通不过校验的无效订阅条目被整段抹掉（这些条目
-      无法原样回写：_normalized_watch_queries / _normalized_watch_lists
+    - List 分组里通不过校验的无效订阅条目被整段抹掉（这些条目
+      无法原样回写：_normalized_watch_lists
       遇到无效条目直接抛错）。
     """
     config = _FakeConfig(
@@ -416,7 +416,6 @@ def _make_group_api(group_type: str = "blogger"):
                 "enabled": True,
                 "group_type": group_type,
                 "watch_users": ["nasa"] if group_type == "blogger" else [],
-                "watch_queries": ["#space"] if group_type == "tag" else [],
                 "watch_lists": ["12345"] if group_type == "list" else [],
             }
         ]
@@ -462,13 +461,12 @@ async def test_noop_subscription_does_not_create_default_group(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("group_type", ["tag", "list"])
 @pytest.mark.parametrize("operation", ["import", "delete"])
 async def test_blogger_api_rejects_empty_non_blogger_groups(
-    make_config, make_subscription_plugin, group_type, operation
+    make_config, make_subscription_plugin, operation
 ):
     config = make_config(
-        push={"tweet_groups": [{"group_id": "default", "group_type": group_type}]}
+        push={"tweet_groups": [{"group_id": "default", "group_type": "list"}]}
     )
     api = NitterWebAPI(make_subscription_plugin(config))
     before = deepcopy(dict(config))
@@ -609,7 +607,7 @@ async def test_concurrent_web_and_command_writes_read_latest_group_under_check_l
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("group_type", ["blogger", "tag", "list"])
+@pytest.mark.parametrize("group_type", ["blogger", "list"])
 async def test_update_group_response_carries_serialized_group_without_warning(
     group_type,
 ):
@@ -743,7 +741,7 @@ async def test_group_sync_reports_storage_initialization_failure():
 @pytest.mark.parametrize(
     ("operation", "payload"),
     [
-        ("create", {"name": "new", "group_type": "tag"}),
+        ("create", {"name": "new", "group_type": "list"}),
         ("update", {"group_id": "g", "enabled": False}),
         ("delete", {"group_id": "g", "force": True, "confirm": "DELETE"}),
     ],
@@ -813,7 +811,6 @@ def test_webui_update_finds_explicit_legacy_global_group_id():
                 "enabled": True,
                 "group_type": "blogger",
                 "watch_users": ["nasa"],
-                "watch_queries": [],
                 "push_targets": [],
                 "check_interval_minutes": 30,
                 "daily_check_times": [],
@@ -944,7 +941,7 @@ def test_dashboard_update_preserves_inactive_mixed_legacy_watch_lists():
     )
     editor = _make_editor(config)
     editor.scheduler.config_reader = SchedulerConfigReader(config, context=None)
-
+    retired = deepcopy(config["push"]["tweet_groups"][1])
     blogger_result = editor.update_group(
         {
             "group_id": "mixed_blogger",
@@ -961,22 +958,26 @@ def test_dashboard_update_preserves_inactive_mixed_legacy_watch_lists():
     )
 
     assert blogger_result.get("success") is True, blogger_result
-    assert tag_result.get("success") is True, tag_result
+    assert not tag_result["success"]
+    for obsolete in (
+        {"group_type": "tag"},
+        {"__template_key": "tag"},
+        {"watch_queries": []},
+    ):
+        assert not editor.create_group({"name": "retired", **obsolete})["success"]
+    assert not editor.delete_group(
+        {"group_id": "mixed_tag", "force": True, "confirm": "DELETE"}
+    )["success"]
     groups = {
         group["group_id"]: group for group in config_get(config, "tweet_groups", [])
     }
     assert groups["mixed_blogger"]["watch_queries"] == ["#space"]
-    assert groups["mixed_tag"]["watch_users"] == ["legacy_user"]
+    assert groups["mixed_tag"] == retired
 
 
-@pytest.mark.parametrize(
-    "group_type, field, invalid",
-    [("tag", "watch_queries", "[object Object]"), ("list", "watch_lists", "bad-id")],
-)
 @pytest.mark.asyncio
-async def test_dashboard_preserves_invalid_entries_until_sources_are_edited(
-    group_type, field, invalid
-):
+async def test_dashboard_preserves_invalid_entries_until_sources_are_edited():
+    group_type, field, invalid = "list", "watch_lists", "bad-id"
     api, config, _ = _make_group_api(group_type)
     raw = _group_raw(config)
     raw[field].append(invalid)
@@ -1010,7 +1011,7 @@ async def test_dashboard_preserves_invalid_entries_until_sources_are_edited(
     rejected = await api.update_group({"group_id": "g", field: [invalid]})
     assert not rejected["success"]
     assert _group_raw(config)[field] == original[field]
-    clean = ["space telescope"] if group_type == "tag" else ["67890"]
+    clean = ["67890"]
     assert (await api.update_group({"group_id": "g", field: clean}))["success"]
     assert _group_raw(config)[field] == clean
 
@@ -1035,16 +1036,6 @@ def test_dashboard_group_serialization_preserves_hide_original_toggle():
     payload = NitterWebAPI(plugin)._serialize_group(group)
 
     assert payload["hide_original_when_translated"] is True
-
-
-def test_dashboard_query_editor_preserves_explicit_phrase_type():
-    config = {"tweet_groups": []}
-    editor = _make_editor(config)
-    editor.scheduler.config_reader = SchedulerConfigReader(config, context=None)
-
-    stored = editor._normalized_watch_queries([{"query": "#literal", "type": "phrase"}])
-
-    assert stored == ["nitter-query:phrase:#literal"]
 
 
 @pytest.mark.asyncio

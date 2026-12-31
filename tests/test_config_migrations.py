@@ -64,7 +64,6 @@ def sample_config(version: str) -> dict:
     groups = []
     for kind, subscriptions in (
         ("blogger", {"watch_users": ["alice"], "filter_sensitive_enabled": True}),
-        ("tag", {"watch_queries": ["#Space", "nitter-query:phrase:#literal"]}),
         ("list", {"watch_lists": ["123456"]}),
     ):
         group = {
@@ -87,14 +86,14 @@ def sample_config(version: str) -> dict:
             **subscriptions,
         }
         if version == "v2.4.0":
-            group["interval_check_enabled"] = kind == "tag"
+            group["interval_check_enabled"] = kind == "list"
         else:
             group.update(
                 enabled=kind != "list",
                 check_interval_minutes=0 if kind == "blogger" else 17,
-                notify_no_updates=kind == "tag",
+                notify_no_updates=kind == "list",
                 translate_enabled=kind == "blogger",
-                filter_reposts_enabled=kind != "tag",
+                filter_reposts_enabled=kind != "list",
                 hide_original_when_translated=kind == "list",
             )
         groups.append(group)
@@ -106,8 +105,6 @@ def sample_config(version: str) -> dict:
             "filter_reposts_enabled": False,
             "default_limit": 8,
             "cooldown_seconds": 4.5,
-            "search_sort": "top",
-            "search_max_limit": 12,
             "filter_manual_and_preview_sensitive_enabled": False,
             "auto_parse_tweet_links_enabled": True,
             "link_preview_arbiter_enabled": False,
@@ -268,20 +265,12 @@ def test_sample_group_types_agree_before_startup(version):
     cleaned = simulate_host_cleanup(stored, SCHEMA)
     assert cleaned["push"] == stored["push"]
     for group, expected in zip(
-        cleaned["push"]["tweet_groups"], ("blogger", "tag", "list"), strict=True
+        cleaned["push"]["tweet_groups"], ("blogger", "list"), strict=True
     ):
         assert resolve_tweet_group_type(group) == expected
         assert resolve_tweet_group_template_key(group) == expected
-        assert (
-            SchedulerConfigReader.parse_group_type(
-                group.get("group_type"),
-                group.get("watch_users"),
-                group.get("watch_queries"),
-                group.get("watch_lists"),
-                group.get("__template_key"),
-            )
-            == expected
-        )
+        parsed = SchedulerConfigReader({}, None).parse_schedule_group(group, 1)
+        assert parsed.group_type == expected
 
 
 @pytest.mark.parametrize("version", ["v2.5.0", "v2.6.1"])
@@ -316,13 +305,12 @@ def test_supported_settings_survive_cleanup_startup_and_reload(version, load_con
     assert migrate_plugin_config(reloaded) is False
     reader = SchedulerConfigReader(reloaded, None)
     groups = reader.schedule_groups()
-    assert [group.enabled for group in groups] == [True, True, False]
-    assert [group.check_interval_minutes for group in groups] == [0, 17, 17]
-    assert [group.translate_enabled for group in groups] == [True, False, False]
-    assert [group.notify_no_updates for group in groups] == [False, True, False]
-    assert [group.filter_reposts_enabled for group in groups] == [True, False, True]
+    assert [group.enabled for group in groups] == [True, False]
+    assert [group.check_interval_minutes for group in groups] == [0, 17]
+    assert [group.translate_enabled for group in groups] == [True, False]
+    assert [group.notify_no_updates for group in groups] == [False, True]
+    assert [group.filter_reposts_enabled for group in groups] == [True, False]
     assert [group.hide_original_when_translated for group in groups] == [
-        False,
         False,
         True,
     ]
@@ -332,7 +320,6 @@ def test_supported_settings_survive_cleanup_startup_and_reload(version, load_con
     )
     assert [group.account_keys for group in groups] == [
         ["alice"],
-        ["q:#space", "q:#literal"],
         ["list:123456"],
     ]
     assert reader.target_blocked_users() == {TARGET: ["bob", "carol"]}
@@ -380,7 +367,7 @@ def test_v240_jump_disables_old_groups_only_once(load_config, old_enabled, monke
     assert config["push"] == expected_push
     assert config[CONFIG_VERSION_KEY] == CURRENT_CONFIG_VERSION
     groups = SchedulerConfigReader(config, None).schedule_groups()
-    assert len(groups) == 3
+    assert len(groups) == 2
     assert all(not group.enabled and not group.has_schedule for group in groups)
     warnings.clear()
     reloaded = load_config()

@@ -43,9 +43,6 @@ class NitterService(NitterClient):
                 media_quality=str(config_get(config, "media_quality", "high") or "high")
                 .strip()
                 .lower(),
-                search_sort=str(config_get(config, "search_sort", "latest") or "latest")
-                .strip()
-                .lower(),
             ),
             log=log
             or (
@@ -165,9 +162,6 @@ class NitterService(NitterClient):
             instance=instance,
             filter_reposts=filter_reposts,
         )
-
-    def search(self, *args, **kwargs):
-        return self.html.search(*args, **kwargs)
 
     def fetch_list(self, *args, **kwargs):
         return self.html.fetch_list(*args, **kwargs)

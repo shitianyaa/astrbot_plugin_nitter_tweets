@@ -9,13 +9,9 @@ const EDITABLE_FIELDS = [
   "name","enabled","check_interval_minutes","daily_check_times","notify_no_updates","translate_enabled",
   "filter_reposts_enabled","filter_sensitive_enabled","filter_plain_text_enabled","media_only_enabled",
   "omit_status_url","hide_original_when_translated","max_tweets_per_check",
-  "push_targets","watch_users","watch_queries","watch_lists",
+  "push_targets","watch_users","watch_lists",
 ];
-const INVALID_GROUP_FIELDS = ["invalid_push_targets", "invalid_watch_users", "invalid_watch_queries", "invalid_watch_lists"];
-
-function inferQueryType(value) {
-  return String(value || "").trim().startsWith("#") ? "tag" : "phrase";
-}
+const INVALID_GROUP_FIELDS = ["invalid_push_targets", "invalid_watch_users", "invalid_watch_lists"];
 
 function partialSyncWarning(res, fallbackPrefix) {
   if (!res) return "";
@@ -54,12 +50,6 @@ function snapshotGroup(group) {
       snap.filter_reposts_enabled = group.filter_reposts_enabled !== false;
     } else if (f === "daily_check_times" || f === "push_targets" || f === "watch_users") {
       snap[f] = Array.isArray(group[f]) ? [...group[f]] : [];
-    } else if (f === "watch_queries") {
-      snap[f] = Array.isArray(group[f])
-        ? group[f].map(q => typeof q === "string"
-          ? { query: q, type: inferQueryType(q) }
-          : { query: q.query, type: q.type || inferQueryType(q.query) })
-        : [];
     } else if (f === "check_interval_minutes") {
       snap[f] = group[f] ?? 30;
     } else if (f === "max_tweets_per_check") {
@@ -91,7 +81,7 @@ function flashInputError(input, errNode, message) {
   }
 }
 
-// 只有目标和博主列表接受原样写回的无效项。搜索词和 List 由后端严格校验。
+// 只有目标和博主列表接受原样写回的无效项。List ID 由后端严格校验。
 function buildGroupPayload(d, serverGroup) {
   const base = snapshotGroup(serverGroup);
   const payload = base ? { group_id: d.group_id } : { ...d };
@@ -213,12 +203,9 @@ function groupCard(g, expandedChecks) {
   else if (!scheduler.running) pushStatus = "调度器未启动";
 
   const dirtyLabel = hasGroupDraftChanges(g.group_id) ? "未保存" : hasPendingBlacklist(g.group_id) ? "黑名单未保存" : "";
-  const isTag = g.group_type === "tag";
   const isList = g.group_type === "list";
-  const typeLabel = isTag ? "关键词搜索" : isList ? "List 列表" : "博主订阅";
-  // 后端 watch_queries 是 {query,type} 对象数组，chips 需要纯文本
-  const sources = (isTag ? (d.watch_queries || []) : isList ? (d.watch_lists || []) : (d.watch_users || []))
-    .map(v => (v && typeof v === "object" ? (v.query ?? v.value ?? "") : v))
+  const typeLabel = isList ? "List 列表" : "博主订阅";
+  const sources = (isList ? (d.watch_lists || []) : (d.watch_users || []))
     .filter(v => v !== "" && v != null);
   const targets = d.push_targets || [];
   const invalidTargets = d.invalid_push_targets || [];
@@ -231,11 +218,7 @@ function groupCard(g, expandedChecks) {
     : (d.filter_sensitive_enabled ? "已开启" : "已关闭");
   const health = groupHealthInfo(g, d);
   const preview = sources.slice(0, 8);
-  // 无效条目隔离区：tag/list 分组的无效项由后端放在 invalid_watch_queries/lists，
-  // 旧代码只处理了 invalid_watch_users，这里按分组类型补齐。
-  const invalidSources = isTag
-    ? (d.invalid_watch_queries || [])
-    : isList
+  const invalidSources = isList
       ? (d.invalid_watch_lists || [])
       : (d.invalid_watch_users || []);
 
@@ -258,7 +241,7 @@ function groupCard(g, expandedChecks) {
       h("div", {}, [h("span", { text: "纯文本过滤: " }), h("span", { text: plainFilter })]),
       h("div", {}, [h("span", { text: "订阅翻译: " }), h("span", { text: d.translate_enabled ? "已开启" : "已关闭" })]),
       h("div", {}, [h("span", { text: "无更新提示: " }), h("span", { text: d.notify_no_updates ? "已开启" : "已关闭" })]),
-      !isTag && !isList ? h("div", {}, [
+      !isList ? h("div", {}, [
         h("span", { text: "敏感推文过滤: " }),
         h("span", { text: sensitiveFilter }),
       ]) : null,
@@ -268,9 +251,7 @@ function groupCard(g, expandedChecks) {
         h("span", { class: "row" }, [
           h("span", { class: `health-dot ${health.count ? "warn" : "ok"}`, title: health.title }),
           h("span", {
-            text: isTag
-              ? `搜索词（${sources.length} 个）`
-              : isList ? `List（${sources.length} 个）` : `关注博主（${sources.length} 位）`,
+            text: isList ? `List（${sources.length} 个）` : `关注博主（${sources.length} 位）`,
           }),
         ]),
       ]),
@@ -278,7 +259,7 @@ function groupCard(g, expandedChecks) {
         preview.length || invalidSources.length
           ? [
               ...preview.map(v => h("span", { class: "chip-entity", title: v }, [
-                h("span", { text: isTag ? v : (isList ? `List:${v}` : `@${v}`) }),
+                h("span", { text: isList ? `List:${v}` : `@${v}` }),
               ])),
               sources.length > preview.length
                 ? h("span", { class: "chip-entity more", text: `+${sources.length - preview.length} 更多` })
@@ -422,7 +403,7 @@ function groupPushControls(groupId, control, expandedChecks) {
 
 /* 卡片上的启用开关：只翻 enabled 一个字段，落盘走部分更新。
    不读 state.groups 拼全量 payload——那会把别处刚改过的 push_targets /
-   watch_users 用本页的旧值写回，也会把 tag/list 分组里通不过校验的无效
+   watch_users 用本页的旧值写回，也会把 List 分组里通不过校验的无效
    订阅条目整段抹掉（update_group 对缺省字段保留原值）。 */
 async function toggleGroupEnabled(gid, enabled, input) {
   if (!state.groups.some(g => g.group_id === gid)) return;
@@ -700,15 +681,12 @@ function toggleRow(checked, label, onChange) {
 }
 
 function renderEntityChips(container, group, draft) {
-  const isTag = group.group_type === "tag";
   const isList = group.group_type === "list";
-  const icon = isTag ? "hash" : isList ? "rss" : "user";
-  const field = isTag ? "watch_queries" : isList ? "watch_lists" : "watch_users";
+  const icon = isList ? "rss" : "user";
+  const field = isList ? "watch_lists" : "watch_users";
   // 按值删除而不是按渲染时下标：确认弹窗挂着时 draft 可能已被别的动作改过，
   // 下标会指向另一条订阅源，静默删错。
-  const entityValue = item => (item && typeof item === "object" ? item.query : item);
-  const nodes = (draft[field] || []).map(item => {
-    const val = entityValue(item);
+  const nodes = (draft[field] || []).map(val => {
     return h("span", { class: "chip" }, [
       iconEl(icon, 12), h("span", { text: val }),
       h("button", { class: "btn-icon chip-remove", title: "移除", "aria-label": `移除 ${val}`, html: svgIcon("close", 12), onClick: () => {
@@ -721,14 +699,14 @@ function renderEntityChips(container, group, draft) {
           successText: false,
           mutate: () => {
             const current = state.groupDrafts[group.group_id]?.[field] || [];
-            updateDraft(group.group_id, field, current.filter(x => entityValue(x) !== val));
+            updateDraft(group.group_id, field, current.filter(x => x !== val));
           },
         });
       }}),
     ]);
   });
   // 无效订阅源（仅博主分组的 watch_users 有隔离区）：可见、可显式移除
-  if (!isTag && !isList) {
+  if (!isList) {
     (draft.invalid_watch_users || []).forEach(val => {
       nodes.push(h("span", { class: "chip chip-invalid", title: val }, [
         iconEl(icon, 12), h("span", { text: val }),
@@ -755,12 +733,11 @@ function renderEntityChips(container, group, draft) {
 }
 
 function renderEntities(group, draft) {
-  const isTag = group.group_type === "tag";
   const isList = group.group_type === "list";
-  const icon = isTag ? "hash" : isList ? "rss" : "user";
-  const label = isTag ? "标签或关键词" : isList ? "Twitter List ID" : "博主用户名";
+  const icon = isList ? "rss" : "user";
+  const label = isList ? "Twitter List ID" : "博主用户名";
 
-  const field = isTag ? "watch_queries" : isList ? "watch_lists" : "watch_users";
+  const field = isList ? "watch_lists" : "watch_users";
   const chipList = h("div", { class: "chip-list", "data-entity-chips": "true" });
   renderEntityChips(chipList, group, draft);
 
@@ -768,7 +745,7 @@ function renderEntities(group, draft) {
     h("div", { class: "section-head" }, [iconEl(icon, 16), `订阅源 — ${label}`]),
     chipList,
     h("div", { class: "input-action-row" }, [
-      h("input", { id: isList ? "newWatchListInput" : "newEntityInput", type: "text", placeholder: isTag ? "#tag 或关键词" : isList ? "纯数字 List ID" : "推特用户名", onInput: () => {
+      h("input", { id: isList ? "newWatchListInput" : "newEntityInput", type: "text", placeholder: isList ? "纯数字 List ID" : "推特用户名", onInput: () => {
         const err = document.getElementById("entityError");
         if (err) err.style.display = "none";
       } }),
@@ -778,7 +755,7 @@ function renderEntities(group, draft) {
         else {
           const inp = document.getElementById("newEntityInput");
           const v = inp?.value.trim(); if (!v) return;
-          const existing = (draft[field] || []).some(item => (typeof item === "object" ? item.query : item) === v)
+          const existing = (draft[field] || []).includes(v)
             || (draft.invalid_watch_users || []).includes(v);
           if (existing) {
             flashInputError(inp, document.getElementById("entityError"), "订阅源已存在");
@@ -786,14 +763,14 @@ function renderEntities(group, draft) {
           }
           // 添加是纯增量操作：只写草稿，用户点「保存」时统一提交
           const current = state.groupDrafts[group.group_id]?.[field] || [];
-          updateDraft(group.group_id, field, [...current, isTag ? { query: v, type: inferQueryType(v) } : v]);
+          updateDraft(group.group_id, field, [...current, v]);
           if (inp) inp.value = "";
           rerenderEntityChips(group.group_id);
         }
       }}),
     ]),
     h("span", { id: "entityError", class: "field-error", style: { display: "none" } }),
-    (!isTag && !isList) ? renderBulkSubscriptions(group) : null,
+    !isList ? renderBulkSubscriptions(group) : null,
   ]);
 }
 
@@ -1155,7 +1132,6 @@ function createGroup() {
   // 类型选项每次重建：弹窗关闭后旧节点已不可见，重建可确保默认选中项正确
   const options = [
     { value: "blogger", label: "博主分组" },
-    { value: "tag", label: "搜索订阅分组" },
     { value: "list", label: "List 分组" },
   ];
   const radioBox = h("div", { class: "group-type-options" },
@@ -1286,4 +1262,3 @@ async function probeTargets(gid) {
     state.targetProbeResults[gid] = res; rerenderTargetsSection(gid);
   }, "探测完成", { reload: false });
 }
-

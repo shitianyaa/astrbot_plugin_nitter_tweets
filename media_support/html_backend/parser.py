@@ -29,9 +29,7 @@ except ImportError:  # pragma: no cover
 try:
     from ..network import is_safe_http_url
     from ..status_link import parse_nitter_status_link
-    from .query import normalize_query, query_kind
 except ImportError:  # pragma: no cover
-    from media_support.html_backend.query import normalize_query, query_kind
     from media_support.network import is_safe_http_url
     from media_support.status_link import parse_nitter_status_link
 
@@ -412,8 +410,6 @@ __all__ = [
     "clean_html_text",
     "extract_next_cursor",
     "is_pure_retweet_chunk",
-    "normalize_query",
     "parse_timeline_html",
     "prefer_pbs_quality",
-    "query_kind",
 ]

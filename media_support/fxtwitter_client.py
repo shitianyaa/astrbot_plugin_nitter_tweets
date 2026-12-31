@@ -1,4 +1,4 @@
-"""FxTwitter API client for timeline, search, and trends."""
+"""FxTwitter API client for user timelines."""
 
 from __future__ import annotations
 
@@ -57,7 +57,7 @@ class FxTwitterError(RuntimeError):
 
 
 class FxTwitterNotFoundError(FxTwitterError):
-    """Raised when FxTwitter returns 404 (e.g. search endpoint unavailable)."""
+    """Raised when FxTwitter returns 404."""
 
 
 class FxTwitterClient:
@@ -301,51 +301,3 @@ class FxTwitterClient:
 
         effective_cursor = None if (cursor_stalled or not last_cursor) else last_cursor
         return accumulated[:target_count], effective_cursor
-
-    def search_tweets(
-        self,
-        query: str,
-        count: int = 10,
-        is_media: bool = False,
-        cursor: str | None = None,
-        feed: str = "latest",
-    ) -> tuple[list[TweetItem], str | None]:
-        q = query.strip()
-        if not q:
-            return [], None
-
-        if is_media and "filter:media" not in q.lower():
-            q = f"{q} filter:media".strip()
-
-        params: dict[str, Any] = {
-            "q": q,
-            "feed": str(feed or "latest").strip().lower(),
-            "count": max(1, min(count, 100)),
-        }
-        if cursor:
-            params["cursor"] = cursor
-
-        url = f"{self.base_url}/2/search?{urlencode(params)}"
-        data = self._fetch_json(url)
-
-        next_cursor = self._extract_cursor(data)
-        raw_results = self._extract_results(data)
-
-        tweets: list[TweetItem] = []
-        for raw in raw_results:
-            tweet = self._tweet_from_payload(raw)
-            if tweet is None:
-                continue
-            if is_media and not tweet.media:
-                continue
-            tweets.append(tweet)
-
-        return tweets[:count], next_cursor
-
-    def fetch_trends(self, timeout: float = 10.0) -> list[dict]:
-        url = f"{self.base_url}/2/trends"
-        data = self._fetch_json(url, timeout=timeout)
-        raw_trends = data.get("trends")
-        if isinstance(raw_trends, list):
-            return [t for t in raw_trends if isinstance(t, dict)]
-        return []

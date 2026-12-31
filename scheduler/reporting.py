@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 try:
-    from ..config import config_get, config_set
+    from ..config import config_get, config_set, is_retired_group
     from ..config.subscriptions import PushConfigEdit
     from ..media_support.routing import (
         backend_supports_sensitive_filter,
@@ -29,7 +29,7 @@ try:
     )
     from .models import ScheduledCheckResult
 except ImportError:
-    from config import config_get, config_set
+    from config import config_get, config_set, is_retired_group
     from config.subscriptions import PushConfigEdit
     from media_support.routing import (
         backend_supports_sensitive_filter,
@@ -139,7 +139,6 @@ class SchedulerReporter:
     def log_check_started(group: ScheduleGroup) -> None:
         type_map = {
             "blogger": "博主",
-            "tag": "标签",
             "list": "List",
         }
         type_cn = type_map.get(group.group_type, group.group_type)
@@ -292,7 +291,7 @@ class SchedulerReporter:
         elif not isinstance(groups, list):
             groups = []
         for group in groups:
-            if not isinstance(group, dict):
+            if not isinstance(group, dict) or is_retired_group(group):
                 continue
             if (
                 normalize_group_id(group.get("group_id") or group.get("name") or "")
@@ -332,8 +331,6 @@ class SchedulerReporter:
 
     @staticmethod
     def _group_subscription_info(group: ScheduleGroup):
-        if group.is_tag_group:
-            return group.queries_info
         if group.is_list_group:
             return group.lists_info
         return group.users_info
@@ -345,9 +342,7 @@ class SchedulerReporter:
         *,
         backend: str,
     ) -> None:
-        type_label = (
-            "标签" if group.is_tag_group else "列表" if group.is_list_group else "博主"
-        )
+        type_label = "列表" if group.is_list_group else "博主"
         account_count = len(group.account_keys)
         lines.append(
             "- "
@@ -364,7 +359,6 @@ class SchedulerReporter:
             lines.append("  别名: " + self._format_limited_values(group.aliases))
         info = self._group_subscription_info(group)
         subscription_label = {
-            "tag": "搜索订阅",
             "list": "List 订阅",
         }.get(group.group_type, "博主订阅")
         lines.append(
@@ -407,10 +401,7 @@ class SchedulerReporter:
     def _append_subscription_sources(
         self, lines: list[str], group: ScheduleGroup
     ) -> None:
-        if group.is_tag_group:
-            labels = ("订阅查询", "重复查询", "无效查询")
-            values = [f"{item.query} ({item.type})" for item in group.queries]
-        elif group.is_list_group:
+        if group.is_list_group:
             labels = ("List ID", "重复 List ID", "无效 List ID")
             values = group.list_ids
         else:

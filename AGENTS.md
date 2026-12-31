@@ -49,14 +49,14 @@
 - 变更全局键时同步 Schema、`CONFIG_GROUP_BY_KEY`、实际读取方、界面、文档与测试。
 - 变更分组字段时同步对应模板、`ScheduleGroup`、编辑快照、序列化和校验。
 
-`push.tweet_groups` 采用选项 B 的三个独立模板契约。
+`push.tweet_groups` 采用博主和 List 两个独立模板。
 
 | `__template_key` 与 `group_type` | 来源字段 | 约束 |
 | --- | --- | --- |
 | `blogger` | `watch_users` | 只有博主模板提供敏感过滤 |
-| `tag` | `watch_queries` | 保留标签与短语语义，存为字符串列表 |
 | `list` | `watch_lists` | 公开列表，数字 ID，固定走自建 Nitter |
 
+旧标签分组只跳过，不转成博主分组，不回写旧条目。
 `group_id` 保持稳定，类型创建后锁定。分组编辑只提交实际变动字段，未编辑的旧条目原样保留。
 检查间隔 0 只关闭间隔，运行时从有效每日时间派生定点启用状态。启动不立即检查。
 

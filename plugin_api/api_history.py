@@ -249,11 +249,9 @@ class WebAPIHistoryMixin:
             )
             group = groups_by_id.get(record.group_id)
             group_type = str(getattr(group, "group_type", "") or "").strip().lower()
-            if group_type not in {"blogger", "tag", "list"}:
+            if group_type not in {"blogger", "list"}:
                 account_key = str(record.username or "").strip().lower()
-                if account_key.startswith("q:"):
-                    group_type = "tag"
-                elif account_key.startswith("list:"):
+                if account_key.startswith("list:"):
                     group_type = "list"
                 else:
                     group_type = "blogger"

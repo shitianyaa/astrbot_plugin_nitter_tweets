@@ -68,7 +68,6 @@ TASK_FIELDS = {
 
 _GROUP_TYPE_LABELS = {
     "blogger": "博主推文",
-    "tag": "标签 / 关键词",
     "list": "Twitter List",
 }
 
@@ -82,9 +81,6 @@ _TRIGGER_LABELS = {
 _MANUAL_OP_LABELS = {
     "user_media": "推图",
     "user_timeline": "推文",
-    "tweet_search": "推文搜索",
-    "tweet_pic_search": "推文搜图",
-    "trends": "推特热搜",
     "mirror_test": "镜像测试",
 }
 

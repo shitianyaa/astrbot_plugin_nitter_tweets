@@ -310,13 +310,10 @@ class CandidateStage:
         fetched: UserFetchResult,
         source_label: str,
     ) -> bool:
-        """仅有旧水位、有效第一页和单轮额度的 Tag/List 可以先推送再重建。"""
+        """仅有旧水位、有效第一页和单轮额度的 List 可以先推送再重建。"""
         group, result = scan.group, scan.result
         username = fetched.username
-        if (
-            not (group.is_tag_group or group.is_list_group)
-            or username not in scan.watermarks
-        ):
+        if not group.is_list_group or username not in scan.watermarks:
             result.source_statuses[username] = SourceStatus.INCOMPLETE
             rebuild_error = "扫描未完整且没有可用旧扫描基准，保留旧水位"
             result.baseline_rebuild_failed_users[username] = rebuild_error
@@ -368,9 +365,9 @@ class CandidateStage:
         group, result = scan.group, scan.result
         username = fetched.username
         # 首轮有记录但被全部过滤时写显式空水位，避免把下一条有效推文当作历史。
-        # 真空的 Tag/List 仍要等到首次抓到记录再初始化。
-        if not seed_ids and (group.is_tag_group or group.is_list_group):
-            source_kind_label = "搜索订阅" if group.is_tag_group else "List 订阅"
+        # 真空的 List 仍要等到首次抓到记录再初始化。
+        if not seed_ids and group.is_list_group:
+            source_kind_label = "List 订阅"
             if (
                 fetched.plain_text_filtered > 0
                 or fetched.retweet_filtered > 0

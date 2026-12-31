@@ -134,7 +134,7 @@ function renderOverview() {
       h("div", {
         class: "hero-desc",
         text: control === null ? "暂时无法读取推送控制状态。" : running
-          ? `定时调度引擎运行正常。活跃分组已挂载 ${c.watch_users || 0} 位博主、${c.watch_queries || 0} 个搜索源与 ${c.watch_lists || 0} 个 List，通过 Nitter 实例抓取并分发。`
+          ? `定时调度引擎运行正常。活跃分组已挂载 ${c.watch_users || 0} 位博主与 ${c.watch_lists || 0} 个 List，通过 Nitter 实例抓取并分发。`
           : control?.paused ? "全局暂停已生效。" : "请检查调度器状态，并为启用的分组设置检查间隔或每日检查时间。",
       }),
       active ? h("div", { class: "hero-desc", text: [
@@ -181,7 +181,7 @@ function renderOverview() {
     metricBox("历史推送总数", "SQLite 库", String(stats?.total ?? state.history?.total_count ?? 0),
       successRate, stats?.success_rate != null, () => switchView("history")),
     metricBox("活跃订阅分组", "分组规模", `${c.enabled_groups || 0} / ${c.groups || 0}`,
-      `${c.watch_users || 0} 位博主 · ${c.watch_queries || 0} 个关键词 · ${c.watch_lists || 0} 个列表`, false, goGroups),
+      `${c.watch_users || 0} 位博主 · ${c.watch_lists || 0} 个列表`, false, goGroups),
     // 两卡与存储运维页一一对应：缓存卡→占用分布区块，去重卡→Seen DB 区块
     metricBox("本地媒体缓存", "本地磁盘", cacheInfo ? formatBytes(cacheInfo.bytes) : "0 KB",
       cacheInfo && cacheInfo.files
@@ -298,16 +298,13 @@ const ATTENTION_NAV = {
   no_enabled_groups: { view: "groups" },
   invalid_push_targets: { view: "groups" },
   invalid_watch_users: { view: "groups" },
-  invalid_watch_queries: { view: "groups" },
   invalid_watch_lists: { view: "groups" },
   // 以下来自 _overview_group_diagnostics：跨分组的聚合条目，不带 group_id，
   // 只能落到分组列表页，不能直达某个抽屉
   groups_without_push_targets: { view: "groups" },
   groups_without_watch_users: { view: "groups" },
-  groups_without_watch_queries: { view: "groups" },
   groups_without_watch_lists: { view: "groups" },
   groups_without_check_triggers: { view: "groups" },
-  groups_with_invalid_watch_queries: { view: "groups" },
   groups_with_invalid_watch_lists: { view: "groups" },
 };
 
@@ -440,8 +437,7 @@ function renderHistory() {
 function historyRow(r, sequence) {
   const author = historyAuthor(r);
   const source = r.author_username && r.subscription_source;
-  const query = r.group_type === "tag" ? (r.username || "").replace(/^q:/i, "") : "";
-  const tag = r.group_type === "list" ? "List" : query.length > 20 ? "标签" : query;
+  const tag = r.group_type === "list" ? "List" : "";
   const st = r.delivery_status;
   const stLabel = historyDeliveryLabel(st);
   const glyphClass = st === "success" ? "ready" : st === "failed" ? "error" : "warn";
@@ -950,15 +946,13 @@ async function probeMirror(e) {
   if (e) e.preventDefault();
   if (state.actionBusy) return;
   const username = els.mirrorUsername.value.trim();
-  const query = els.mirrorQuery.value.trim();
   const list_id = els.mirrorListId.value.trim();
-  if (!username && !query && !list_id) {
-    showAlert("请至少填写一项测试目标（用户名、搜索标签或关键词、List ID）", "warn");
+  if (!username && !list_id) {
+    showAlert("请至少填写一项测试目标（用户名或 List ID）", "warn");
     return;
   }
   const payload = {
     username: username || undefined,
-    query: query || undefined,
     list_id: els.mirrorListId.value.trim() || undefined,
     limit: parseInt(els.mirrorLimit.value, 10) || 5,
     instance: els.mirrorInstance.value.trim() || undefined,
@@ -980,8 +974,7 @@ async function probeMirror(e) {
           : 0;
         const rows = [
           checks.rss_user ? instCheckRow("RSS 博主多账号合并数据流 (Multi-User Stream)", checks.rss_user, maxMs) : null,
-          checks.html_user ? instCheckRow("HTML 后备解析爬虫 (Fallback Search Scraper)", checks.html_user, maxMs) : null,
-          checks.search ? instCheckRow("标签 / 关键词搜索端点 (Tag Query Endpoint)", checks.search, maxMs) : null,
+          checks.html_user ? instCheckRow("HTML 后备解析爬虫 (Fallback Timeline Scraper)", checks.html_user, maxMs) : null,
           checks.list ? instCheckRow("List 时间线端点 (List Timeline)", checks.list, maxMs) : null,
         ].filter(Boolean);
 
@@ -996,7 +989,7 @@ async function probeMirror(e) {
                 }),
               ]),
               h("div", { class: "inst-desc", text: r.success
-                ? "自建节点 · 承载博主多账号流、列表流与标签搜索"
+                ? "自建节点 · 承载博主多账号流与列表流"
                 : "部分能力不可用，详见下方检查项" }),
             ]),
             durations.length ? h("div", { class: "inst-latency" }, [
@@ -1007,7 +1000,7 @@ async function probeMirror(e) {
           ]),
           h("div", { class: "probe-checks" }, rows.length ? rows : [
             h("div", { class: "inst-row" }, [
-              h("span", { text: "未指定测试目标（用户名 / 搜索词 / List ID）" }),
+              h("span", { text: "未指定测试目标（用户名 / List ID）" }),
               h("span", { text: "skipped" }),
             ]),
           ]),
@@ -1105,5 +1098,3 @@ function renderStorage() {
 
   root.replaceChildren(cacheBox, seenBox);
 }
-
-

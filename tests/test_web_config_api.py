@@ -10,7 +10,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from quart import Quart
 
-from media_support.html_backend.query import MAX_QUERY_LENGTH
 from plugin_api.api import NitterWebAPI
 from plugin_api.api_config import WebAPIConfigMixin
 from shared.utils import TweetItem
@@ -182,7 +181,6 @@ async def test_writable_policy_matches_schema_even_if_dedicated_fields_become_vi
         ("default_limit", True),
         ("default_limit", 1.2),
         ("default_limit", 0),
-        ("search_max_limit", -1),
         ("cooldown_seconds", False),
         ("cooldown_seconds", -0.1),
         ("request_timeout", 0),
@@ -213,7 +211,6 @@ async def test_config_round_trips_numeric_boundaries_and_multiline_list(make_con
     config = make_config()
     changes = {
         "default_limit": 15,
-        "search_max_limit": 1,
         "cooldown_seconds": 0,
         "request_timeout": 3,
         "html_max_pages": 10,
@@ -539,23 +536,6 @@ def _probe_tweet(status_id: str = "1") -> TweetItem:
     )
 
 
-def test_web_probe_reports_query_length_before_backend_call():
-    plugin = MagicMock()
-    plugin.config = {}
-    result = asyncio.run(
-        NitterWebAPI(plugin).probe_mirror(
-            {
-                "instance": "https://mirror.example",
-                "mode": "search",
-                "query": "x" * (MAX_QUERY_LENGTH + 1),
-            }
-        )
-    )
-    assert result["success"] is False
-    assert str(MAX_QUERY_LENGTH) in result["error"]
-    plugin.nitter.search.assert_not_called()
-
-
 def test_web_probe_all_rss_instances_is_serial_and_keeps_partial_failures():
     first = "https://rss-a.example"
     second = "https://rss-b.example"
@@ -573,7 +553,6 @@ def test_web_probe_all_rss_instances_is_serial_and_keeps_partial_failures():
                 (second, [_probe_tweet("2")]),
             ]
         ),
-        search=MagicMock(),
     )
     plugin = SimpleNamespace(config={}, default_limit=5, nitter=nitter)
     api = NitterWebAPI(plugin)
@@ -601,33 +580,26 @@ def test_web_probe_all_rss_instances_is_serial_and_keeps_partial_failures():
         ("start", second),
         ("finish", second),
     ]
-    plugin.nitter.search.assert_not_called()
-    assert "search" not in result["results"][0]["checks"]
 
 
 def test_web_probe_all_instances_returns_all_failed_rows():
     nitter = SimpleNamespace(
-        instances=["https://search-a.example"],
+        instances=["https://mirror-a.example"],
         fetch_tweets_from_instance=AsyncMock(side_effect=RuntimeError("rss")),
         fetch_user_html=MagicMock(side_effect=RuntimeError("html")),
-        search=MagicMock(side_effect=RuntimeError("429")),
     )
     plugin = SimpleNamespace(config={}, default_limit=5, nitter=nitter)
 
     result = asyncio.run(
-        NitterWebAPI(plugin).probe_mirror({"query": "#AI", "instance": ""})
+        NitterWebAPI(plugin).probe_mirror({"username": "nasa", "instance": ""})
     )
 
     assert result["success"] is True
     assert result["summary"] == {"total": 1, "succeeded": 0, "failed": 1}
     assert result["results"][0]["success"] is False
-    assert "rss_user" not in result["results"][0]["checks"]
-    assert "html_user" not in result["results"][0]["checks"]
-    nitter.fetch_tweets_from_instance.assert_not_called()
-    nitter.fetch_user_html.assert_not_called()
-    nitter.search.assert_called_once_with(
-        "#AI", 5, kind="tag", instance="https://search-a.example"
-    )
+    assert set(result["results"][0]["checks"]) == {"rss_user", "html_user"}
+    nitter.fetch_tweets_from_instance.assert_awaited_once()
+    nitter.fetch_user_html.assert_called_once()
 
 
 def test_web_probe_requires_at_least_one_target():
@@ -648,7 +620,6 @@ def test_web_probe_list_only():
         instances=["https://mirror.example"],
         fetch_tweets_from_instance=AsyncMock(),
         fetch_user_html=MagicMock(),
-        search=MagicMock(),
         fetch_list=MagicMock(
             return_value=("https://mirror.example", [_probe_tweet("10")])
         ),
@@ -664,13 +635,11 @@ def test_web_probe_list_only():
     assert "list" in res["results"][0]["checks"]
     assert "rss_user" not in res["results"][0]["checks"]
     assert "html_user" not in res["results"][0]["checks"]
-    assert "search" not in res["results"][0]["checks"]
     nitter.fetch_list.assert_called_once_with(
         "12345678", 5, instance="https://mirror.example"
     )
     nitter.fetch_tweets_from_instance.assert_not_called()
     nitter.fetch_user_html.assert_not_called()
-    nitter.search.assert_not_called()
 
 
 def test_web_probe_invalid_list_id_rejects():
@@ -704,9 +673,6 @@ def test_web_probe_all_requires_configured_instances_but_single_url_stays_compat
         return_value=("https://single.example", [_probe_tweet("2")])
     )
     plugin.nitter.fetch_user_html = MagicMock(
-        return_value=("https://single.example", [_probe_tweet("2")])
-    )
-    plugin.nitter.search = MagicMock(
         return_value=("https://single.example", [_probe_tweet("2")])
     )
     single = asyncio.run(

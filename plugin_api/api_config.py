@@ -31,7 +31,6 @@ _WRITABLE_TYPES = frozenset({"bool", "int", "float", "list", "string", "text"})
 _DEDICATED_KEYS = frozenset({"tweet_groups", "target_blocked_users"})
 _NUMERIC_BOUNDS = {
     "default_limit": (1, None),
-    "search_max_limit": (1, None),
     "cooldown_seconds": (0, 3600),
     "request_timeout": (3, 60),
     "html_max_pages": (1, 10),

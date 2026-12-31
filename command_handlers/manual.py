@@ -17,7 +17,7 @@ try:
     from ..shared import safe_call
     from ..shared.delivery_trace import take_delivery_trace
     from ..shared.observability import safe_block_log, safe_task_log
-    from . import manual_probe, manual_query, manual_search
+    from . import manual_probe, manual_query
 except ImportError:
     from ai import format_ai_tweet_summary
     from config import config_get, parse_config_bool
@@ -26,7 +26,7 @@ except ImportError:
     from shared import safe_call
     from shared.delivery_trace import take_delivery_trace
     from shared.observability import safe_block_log, safe_task_log
-    from command_handlers import manual_probe, manual_query, manual_search
+    from command_handlers import manual_probe, manual_query
 
 
 _send_manual_with_result = manual_query._send_manual_with_result
@@ -36,24 +36,6 @@ class ManualCommandMixin:
     @property
     def fetch_backend(self) -> str:
         return resolve_fetch_backend(getattr(self, "config", None))
-
-    @property
-    def search_sort(self) -> str:
-        val = (
-            str(
-                config_get(getattr(self, "config", {}), "search_sort", "latest")
-                or "latest"
-            )
-            .strip()
-            .lower()
-        )
-        return "top" if val == "top" else "latest"
-
-    @property
-    def fxtwitter_client(self) -> FxTwitterClient:
-        client = resolve_fxtwitter_client(self, cache_on_host=True, source="trends")
-        assert client is not None
-        return client
 
     def _get_fxtwitter_client(self) -> FxTwitterClient | None:
         return resolve_fxtwitter_client(self, cache_on_host=True, source="manual")
@@ -243,40 +225,6 @@ class ManualCommandMixin:
             force_media=force_media,
         )
 
-    async def _cmd_tweet_search_impl(
-        self,
-        event: AstrMessageEvent,
-        args=GreedyStr,
-        *,
-        is_media_search: bool = False,
-    ):
-        return await manual_search._cmd_tweet_search_impl(
-            self, event, args, is_media_search=is_media_search
-        )
-
-    def _parse_search_args(
-        self,
-        event: AstrMessageEvent,
-        args=GreedyStr,
-        *,
-        extra_prefixes: tuple[str, ...] = (),
-    ):
-        return manual_search._parse_search_args(
-            self, event, args, extra_prefixes=extra_prefixes
-        )
-
-    def _search_session_id(self, event: AstrMessageEvent) -> str:
-        return manual_search._search_session_id(self, event)
-
-    def _search_query_key(self, query: str, sort: str = "") -> str:
-        return manual_search._search_query_key(self, query, sort)
-
-    def _get_search_session_store(self):
-        return manual_search._get_search_session_store(self)
-
-    async def _cmd_tweet_trends_impl(self, event: AstrMessageEvent):
-        return await manual_search._cmd_tweet_trends_impl(self, event)
-
     async def _cmd_mirror_probe_impl(self, event: AstrMessageEvent, args=GreedyStr):
         return await manual_probe._cmd_mirror_probe_impl(self, event, args)
 
@@ -355,22 +303,17 @@ class ManualCommandMixin:
                 return True
         return False
 
-    def _cooldown_key(self, event: AstrMessageEvent, scope: str = "tweet") -> str:
+    def _cooldown_key(self, event: AstrMessageEvent) -> str:
         sender = safe_call(event, "get_sender_id") or "unknown"
         group = safe_call(event, "get_group_id") or "private"
-        return f"{scope}:{group}:{sender}"
+        return f"{group}:{sender}"
 
-    def _cooldown_seconds_for(self, scope: str = "tweet") -> float:
-        if scope == "search":
-            return float(getattr(self, "search_cooldown_seconds", 30.0) or 0.0)
-        return float(getattr(self, "cooldown_seconds", 0.0) or 0.0)
-
-    def _cooldown_left(self, event: AstrMessageEvent, scope: str = "tweet") -> float:
-        seconds = self._cooldown_seconds_for(scope)
+    def _cooldown_left(self, event: AstrMessageEvent) -> float:
+        seconds = float(getattr(self, "cooldown_seconds", 0.0) or 0.0)
         if seconds <= 0:
             return 0
-        last = self._cooldowns.get(self._cooldown_key(event, scope), 0)
+        last = self._cooldowns.get(self._cooldown_key(event), 0)
         return max(0.0, seconds - (time.time() - last))
 
-    def _mark_cooldown(self, event: AstrMessageEvent, scope: str = "tweet") -> None:
-        self._cooldowns[self._cooldown_key(event, scope)] = time.time()
+    def _mark_cooldown(self, event: AstrMessageEvent) -> None:
+        self._cooldowns[self._cooldown_key(event)] = time.time()

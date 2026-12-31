@@ -111,7 +111,7 @@ class PendingTweetBatch:
 
 @dataclass(slots=True)
 class PendingBaselineRebuild:
-    """A Tag/List source whose scan never reached the old watermark.
+    """A List source whose scan never reached the old watermark.
 
     `max_tweets_per_check > 0` still delivers up to that many tweets, so the
     rebuild has to wait until sending finishes: `selected_ids` collects what
@@ -426,7 +426,6 @@ class ScheduledCheckResult:
         """Format a complete, sanitized multi-line check summary."""
         type_map = {
             "blogger": "博主推文",
-            "tag": "标签 / 关键词",
             "list": "Twitter List",
         }
         type_cn = type_map.get(self.group_type, self.group_type)
@@ -838,7 +837,6 @@ class ScheduledCheckResult:
         if self.skipped_reason:
             reason_text = {
                 "no_watch_users": "未配置 watch_users",
-                "no_watch_queries": "未配置 watch_queries",
                 "no_watch_lists": "未配置 watch_lists",
                 "no_push_targets": "未配置有效 push_targets",
                 "check_already_running": "已有一次检查正在运行",
@@ -999,7 +997,7 @@ class UserFetchResult:
     scan_complete: bool = True
     plain_text_filtered: int = 0
     error: SchedulerTaskError | None = None
-    # HTML search keeps these internal counters so a tag's first RT-only
+    # HTML keeps these internal counters so a List's first RT-only
     # response can be distinguished from a genuinely empty page.
     retweet_filtered: int = 0
     html_raw_item_count: int = 0

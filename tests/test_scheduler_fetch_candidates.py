@@ -47,7 +47,6 @@ from tests.scheduler_test_helpers import (
 def _group(kind="blogger", **options):
     sources = {
         "blogger": {"watch_users": ["alice"]},
-        "tag": {"watch_queries": ["#news"]},
         "list": {"watch_lists": ["12345"]},
     }
     raw = {"group_id": "test", "group_type": kind, **sources[kind], **options}
@@ -91,9 +90,6 @@ def test_fetch_mixin_preserves_signatures_and_constants():
         "fetch_group_users_merged",
         "fetch_group_user",
         "fetch_user_html_after_rss",
-        "fetch_group_tag",
-        "fetch_group_query",
-        "fetch_group_tag_html",
         "fetch_group_list",
         "filter_html_tweets_plain_text",
     ):
@@ -195,7 +191,7 @@ async def test_failed_fetch_preserves_watermark_and_records_sanitized_attempts(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["blogger", "tag", "list"])
+@pytest.mark.parametrize("kind", ["blogger", "list"])
 async def test_first_scan_seeds_only_the_anchor_window(scheduler, kind):
     group = _group(kind)
     key = group.account_keys[0]
@@ -219,11 +215,8 @@ async def test_first_scan_seeds_only_the_anchor_window(scheduler, kind):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["tag", "list"])
-async def test_empty_first_scan_waits_but_fully_filtered_page_initializes(
-    scheduler, kind
-):
-    group = _group(kind, filter_plain_text_enabled=True)
+async def test_empty_first_scan_waits_but_fully_filtered_page_initializes(scheduler):
+    group = _group("list", filter_plain_text_enabled=True)
     key = group.account_keys[0]
     empty, result = await _collect(
         scheduler, group, _page(key, fetch_status=SourceStatus.EMPTY)
@@ -282,7 +275,7 @@ async def test_incomplete_without_limit_rebuilds_atomically(
 
 @pytest.mark.asyncio
 async def test_incomplete_with_limit_defers_rebuild_until_delivery(scheduler):
-    group = _group("tag", max_tweets_per_check=1)
+    group = _group("list", max_tweets_per_check=1)
     key = group.account_keys[0]
     storage = scheduler.storage
     await storage.put_scan_baseline("test", key, ["100"])
@@ -1695,7 +1688,6 @@ class SchedulerCandidatesTest(SQLiteSchedulerCase):
         group = SimpleNamespace(
             group_id="test",
             group_type="blogger",
-            is_tag_group=False,
             is_list_group=False,
         )
         with patch.object(

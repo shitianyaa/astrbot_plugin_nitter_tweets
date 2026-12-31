@@ -1,4 +1,4 @@
-"""手动查询和订阅共用的抓取策略。List 固定走 Nitter，热搜固定走 FxTwitter。"""
+"""手动查询和订阅共用的抓取策略。List 固定走 Nitter。"""
 
 from __future__ import annotations
 
@@ -39,9 +39,9 @@ def resolve_fxtwitter_client(
     *,
     create_if_missing: bool = True,
     cache_on_host: bool = False,
-    source: Literal["scheduler", "manual", "trends"] = "scheduler",
+    source: Literal["scheduler", "manual"] = "scheduler",
 ) -> FxTwitterClient | None:
-    """优先复用已有实例，仅缓存本次创建的客户端。热搜不受时间线策略限制。"""
+    """优先复用已有实例，仅缓存本次创建的客户端。"""
     client = getattr(host, "fxtwitter", None)
     if client is None and source == "scheduler":
         client = getattr(getattr(host, "owner", None), "fxtwitter", None)
@@ -59,7 +59,7 @@ def resolve_fxtwitter_client(
     )
     # 没有显式策略且只有简化版 Nitter 接口的宿主，沿用其原有抓取能力。
     has_nitter_client = isinstance(nitter, NitterClient)
-    if source != "trends" and backend != "fx" and not has_nitter_client:
+    if backend != "fx" and not has_nitter_client:
         if not raw_backend or not backend_uses_fx(raw_backend):
             return None
 

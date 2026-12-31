@@ -153,8 +153,7 @@ class SchedulerFetcher:
         accounts = list(group.account_keys)
         if not accounts:
             return []
-        if group.is_tag_group or group.is_list_group:
-            # Tag 和 List 共用 HTML 实例，按来源串行抓取。
+        if group.is_list_group:
             return await self._fetch_serial(
                 group,
                 list(enumerate(accounts)),
@@ -299,9 +298,6 @@ class SchedulerFetcher:
         index: int,
         username: str,
         tweets: list[TweetItem],
-        *,
-        plain_text_filtered: int = 0,
-        retweet_filtered: int = 0,
     ) -> UserFetchResult:
         scanned_ids = [t.status_id for t in tweets if t.status_id]
         anchor_ids = [t.status_id for t in tweets[:20] if t.status_id]
@@ -314,8 +310,6 @@ class SchedulerFetcher:
             anchor_status_ids=anchor_ids,
             latest_status_id=(tweets[0].status_id if tweets else ""),
             scan_complete=True,
-            plain_text_filtered=plain_text_filtered,
-            retweet_filtered=retweet_filtered,
             fetch_status=(SourceStatus.SUCCESS if tweets else SourceStatus.EMPTY),
             host_attempts=["FxTwitter=成功"],
         )
@@ -479,17 +473,6 @@ class SchedulerFetcher:
         require_html_watermark: bool = False,
     ) -> UserFetchResult:
         filter_reposts = self._repost_policy(group)
-        if group.is_tag_group:
-            fetch_tag = getattr(self._host, "_fetch_group_tag", self.fetch_group_tag)
-            return await fetch_tag(
-                group,
-                index,
-                username,
-                fetch_limit,
-                skip_plain_text=skip_plain_text,
-                filter_reposts=filter_reposts,
-                scan_watermark=scan_watermark,
-            )
         if group.is_list_group:
             fetch_list = getattr(self._host, "_fetch_group_list", self.fetch_group_list)
             return await fetch_list(
@@ -746,168 +729,6 @@ class SchedulerFetcher:
         kept = [tweet for tweet in tweets if tweet.media]
         return kept, len(tweets) - len(kept)
 
-    async def fetch_group_tag(
-        self,
-        group: ScheduleGroup,
-        index: int,
-        account_key: str,
-        fetch_limit: int,
-        *,
-        skip_plain_text: bool = False,
-        filter_reposts: bool = True,
-        scan_watermark: list[str] | None = None,
-    ) -> UserFetchResult:
-        query_item = next(
-            (item for item in group.queries if item.account_key == account_key),
-            None,
-        )
-        if query_item is None:
-            return UserFetchResult(
-                index=index,
-                username=account_key,
-                error=SchedulerTaskError.from_exception(
-                    RuntimeError(f"missing watch query for {account_key}")
-                ),
-            )
-        source_label = format_subscription_source(account_key, group.group_type)
-
-        backend, fx_client = self._fx_route()
-        fx_failed_attempt: str | None = None
-
-        if fx_client is not None:
-            try:
-                self._host._log_verbose_info(
-                    f"[NitterTweets] FxTwitter 搜索订阅抓取开始: group={group.group_id}, "
-                    f"source={source_label}, type={query_item.type}, limit={fetch_limit}"
-                )
-                effective_query = query_item.query
-                tweets, _ = await asyncio.to_thread(
-                    fx_client.search_tweets,
-                    effective_query,
-                    count=fetch_limit,
-                    is_media=skip_plain_text,
-                )
-                retweet_filtered = 0
-                if filter_reposts:
-                    orig_len = len(tweets)
-                    tweets = [t for t in tweets if not t.is_retweet]
-                    retweet_filtered = orig_len - len(tweets)
-                tweets, plain_text_filtered = self.filter_html_tweets_plain_text(
-                    tweets, skip_plain_text=skip_plain_text
-                )
-                self._host._log_verbose_info(
-                    f"[NitterTweets] FxTwitter 搜索订阅抓取成功: group={group.group_id}, "
-                    f"source={source_label}, instance=FxTwitter, "
-                    f"tweets={len(tweets)}"
-                )
-                return self._fx_result(
-                    index,
-                    account_key,
-                    tweets,
-                    plain_text_filtered=plain_text_filtered,
-                    retweet_filtered=retweet_filtered,
-                )
-            except Exception as exc:
-                if not backend_uses_nitter(backend):
-                    self._log(
-                        "debug",
-                        f"[NitterTweets] FxTwitter 搜索订阅抓取失败 (fx模式): group={group.group_id}, "
-                        f"source={source_label}, error={type(exc).__name__}: {sanitize_sensitive_text(str(exc))}",
-                    )
-                    return self._fx_error(index, account_key, exc)
-                self._log(
-                    "debug",
-                    f"[NitterTweets] FxTwitter 标签搜索抓取异常，平滑回退自建 Nitter HTML: "
-                    f"group={group.group_id}, source={source_label}, "
-                    f"error={type(exc).__name__}: {sanitize_sensitive_text(str(exc))}",
-                )
-                fx_failed_attempt = _failed_fetch_attempt("FxTwitter", exc)
-
-        fetch_html = getattr(
-            self._host, "_fetch_group_tag_html", self.fetch_group_tag_html
-        )
-        res = await fetch_html(
-            group,
-            index,
-            account_key,
-            query_item,
-            source_label,
-            fetch_limit,
-            skip_plain_text=skip_plain_text,
-            filter_reposts=filter_reposts,
-            scan_watermark=scan_watermark,
-        )
-        if fx_failed_attempt:
-            nitter_attempt = "Nitter=成功" if not res.error else "Nitter=失败"
-            res.host_attempts = [
-                fx_failed_attempt,
-                *(res.host_attempts or [nitter_attempt]),
-            ]
-        return res
-
-    fetch_group_query = fetch_group_tag
-
-    async def fetch_group_tag_html(
-        self,
-        group: ScheduleGroup,
-        index: int,
-        account_key: str,
-        query_item,
-        source_label: str,
-        fetch_limit: int,
-        *,
-        skip_plain_text: bool = False,
-        filter_reposts: bool = True,
-        scan_watermark: list[str] | None = None,
-    ) -> UserFetchResult:
-        self._host._log_verbose_info(
-            f"[NitterTweets] 搜索订阅抓取开始: group={group.group_id}, "
-            f"source={source_label}, type={query_item.type}, limit={fetch_limit}"
-        )
-
-        try:
-            # When filter_plain_text is on, append filter:media for server-side
-            # filtering so Nitter returns only media-carrying tweets.
-            effective_query = query_item.query
-            if skip_plain_text and "filter:media" not in effective_query:
-                effective_query = f"{effective_query} filter:media"
-            search_kwargs = {
-                "kind": query_item.type,
-                "filter_reposts": filter_reposts,
-                # Background tag scanning must always use f=tweets (time order)
-                # for correct incremental seen/watermark logic; never f=top.
-                "sort": "latest",
-            }
-            if scan_watermark is not None:
-                search_kwargs["anchor_ids"] = scan_watermark
-            instance, tweets = await asyncio.to_thread(
-                lambda: self._host.nitter.search(
-                    effective_query,
-                    fetch_limit,
-                    **search_kwargs,
-                )
-            )
-            page = self._html_page(index, account_key, instance, tweets)
-            self._host._log_verbose_info(
-                f"[NitterTweets] 搜索订阅抓取成功: group={group.group_id}, "
-                f"source={source_label}, "
-                f"tweets={len(page.tweets)}"
-            )
-        except Exception as exc:
-            self._log(
-                "debug",
-                f"[NitterTweets] 搜索订阅抓取失败: group={group.group_id}, "
-                f"source={source_label}, "
-                f"error={sanitize_sensitive_text(redact_instance_urls(str(exc)))}",
-            )
-            return UserFetchResult(
-                index=index,
-                username=account_key,
-                host_attempts=[_failed_fetch_attempt("HTML", exc)],
-                error=SchedulerTaskError.from_exception(exc),
-            )
-        return self._filter_html_page(page, skip_plain_text)
-
     async def fetch_group_list(
         self,
         group: ScheduleGroup,
@@ -1030,7 +851,7 @@ class SchedulerFetcher:
     def _html_page(
         index: int, account_key: str, instance: str, tweets: list[TweetItem]
     ) -> UserFetchResult:
-        """保留 Tag/List 过滤前的首屏锚点和抓取统计。"""
+        """保留 List 过滤前的首屏锚点和抓取统计。"""
         anchors = getattr(tweets, "anchor_status_ids", None)
         return UserFetchResult(
             index=index,

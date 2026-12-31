@@ -172,7 +172,7 @@ async def test_history_author_search_keeps_sources_and_pages(tmp_path):
     db = SQLiteStorage(tmp_path / "history.db")
     await db.connect()
     try:
-        for index, key in enumerate(["list:123", "q:#space", "reader", "list:456"], 1):
+        for index, key in enumerate(["list:123", "list:234", "reader", "list:456"], 1):
             author = "Sky_Lab" if index < 4 else "SkyXLab"
             tweet = TweetItem(
                 text="hello",
@@ -186,18 +186,18 @@ async def test_history_author_search_keeps_sources_and_pages(tmp_path):
                 )
         # 旧记录仅在推文快照中保留链接。
         db.conn.execute(
-            "UPDATE push_history SET original_link = '' WHERE username='q:#space'"
+            "UPDATE push_history SET original_link = '' WHERE username='list:234'"
         )
         db.conn.execute(
             "UPDATE push_history SET original_link = 'https://host/nitter/Sky_Lab/status/1' WHERE username='list:123'"
         )
         assert db.count_push_history(GROUP, "@sKy_l", status="success") == 3
-        for source in ["123", "#space", "reader"]:
+        for source in ["123", "234", "reader"]:
             assert db.count_push_history(GROUP, source) == 1
         assert db.count_push_history(GROUP, "x.com") == 0
         assert db.count_push_history(GROUP, "%") == 0
         assert db.count_push_history(GROUP, "Sky", status="failed") == 0
-        for offset, source in enumerate(["reader", "q:#space", "list:123"]):
+        for offset, source in enumerate(["reader", "list:234", "list:123"]):
             rows = db.get_push_history(
                 GROUP, "@sKy_l", limit=1, offset=offset, status="success"
             )
@@ -518,24 +518,6 @@ def test_history_group_exposes_failed_status_and_error():
 
     assert grouped[0]["delivery_status"] == "failed"
     assert grouped[0]["delivery_error"] == "消息内容违规"
-
-
-def test_history_group_exposes_tag_type_for_query_display():
-    record = _history_record(
-        record_id=1,
-        target="telegram:FriendMessage:1",
-        pushed_at=100,
-        status="success",
-    )
-    record.username = "q:#Space"
-
-    grouped = WebAPIHistoryMixin._group_history_records(
-        [record],
-        {},
-        {"default": types.SimpleNamespace(targets=[], group_type="tag")},
-    )
-
-    assert grouped[0]["group_type"] == "tag"
 
 
 # 日志接口与脱敏

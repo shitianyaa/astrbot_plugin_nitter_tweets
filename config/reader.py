@@ -16,8 +16,6 @@ CONFIG_GROUP_BY_KEY = {
     "link_preview_groups": "basic",
     "link_preview_preferred_source": "basic",
     "link_preview_arbiter_enabled": "basic",
-    "search_max_limit": "basic",
-    "search_sort": "basic",
     "html_max_pages": "basic",
     "fetch_backend": "basic",
     "http_proxy_scope": "basic",

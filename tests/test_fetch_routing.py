@@ -126,15 +126,7 @@ def test_client_timeout_proxy_and_cache(backend, expected_timeout):
     client = manual._get_fxtwitter_client()
     assert client.timeout == 15
     assert client.proxy_url == scheduled.proxy_url
-    assert client is manual.fxtwitter is manual.fxtwitter_client
-
-
-def test_trends_still_gets_a_client_without_timeline_fx():
-    host = ManualCommandMixin()
-    host.config = {"fetch_backend": "nitter"}
-    assert host._get_fxtwitter_client() is None
-    assert isinstance(host.fxtwitter_client, FxTwitterClient)
-    assert host.fxtwitter is host.fxtwitter_client
+    assert client is manual.fxtwitter
 
 
 # 后端切换与增量回退
@@ -171,21 +163,6 @@ def _blogger_group(users: list[str], filter_reposts: bool = True):
                 "group_type": "blogger",
                 "watch_users": users,
                 "filter_reposts_enabled": filter_reposts,
-            }
-        ],
-    }
-    return SchedulerConfigReader(config, context=None).schedule_groups()[0]
-
-
-def _tag_group(queries: list[str]):
-    config = {
-        "send_user_interval": 0.0,
-        "tweet_groups": [
-            {
-                "group_id": "test_tags",
-                "group_type": "tag",
-                "watch_queries": queries,
-                "filter_reposts_enabled": True,
             }
         ],
     }
@@ -583,56 +560,6 @@ async def test_multi_blogger_all_fail_falls_back_to_nitter():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "error",
-    [FxTwitterNotFoundError("Search 404"), FxTwitterError("Search 503")],
-    ids=["404", "503"],
-)
-async def test_tag_search_mix_falls_back_to_nitter_html(error):
-    mock_nitter = MagicMock()
-    mock_nitter.search = MagicMock(
-        return_value=("http://nitter-html.test", [_make_tweet("taguser", "9999")])
-    )
-
-    mock_fx = MagicMock()
-    mock_fx.search_tweets = MagicMock(side_effect=error)
-
-    runner = DummyRunner({"fetch_backend": "mix"}, mock_nitter, mock_fx)
-    results = await runner._fetch_group_users(
-        _tag_group(["#nsfw"]), fetch_limit=10, skip_plain_text=False, scan_watermarks={}
-    )
-
-    assert len(results) == 1
-    mock_fx.search_tweets.assert_called_once()
-    mock_nitter.search.assert_called_once()
-    assert results[0].error is None
-    assert results[0].instance == "http://nitter-html.test"
-
-
-@pytest.mark.asyncio
-async def test_tag_search_mix_fx_success_does_not_call_nitter():
-    mock_nitter = MagicMock()
-    mock_nitter.search = MagicMock()
-
-    mock_fx = MagicMock()
-    mock_fx.base_url = "https://api.fxtwitter.com"
-    mock_fx.search_tweets = MagicMock(
-        return_value=([_make_tweet("news", "5555")], None)
-    )
-
-    runner = DummyRunner({"fetch_backend": "mix"}, mock_nitter, mock_fx)
-    results = await runner._fetch_group_users(
-        _tag_group(["#news"]), fetch_limit=10, skip_plain_text=False, scan_watermarks={}
-    )
-
-    assert len(results) == 1
-    mock_fx.search_tweets.assert_called_once()
-    mock_nitter.search.assert_not_called()
-    assert results[0].instance == "FxTwitter"
-    assert results[0].host_attempts == ["FxTwitter=成功"]
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("backend_mode", ["mix", "fx", "nitter"])
 async def test_list_subscription_always_uses_nitter_never_fx(backend_mode: str):
     mock_nitter = MagicMock()
@@ -649,7 +576,6 @@ async def test_list_subscription_always_uses_nitter_never_fx(backend_mode: str):
 
     mock_fx = MagicMock()
     mock_fx.fetch_user_timeline = MagicMock()
-    mock_fx.search_tweets = MagicMock()
 
     runner = DummyRunner({"fetch_backend": backend_mode}, mock_nitter, mock_fx)
     results = await runner._fetch_group_users(
@@ -661,7 +587,6 @@ async def test_list_subscription_always_uses_nitter_never_fx(backend_mode: str):
 
     assert len(results) == 1
     mock_fx.fetch_user_timeline.assert_not_called()
-    mock_fx.search_tweets.assert_not_called()
     mock_nitter.fetch_list_for_scheduler.assert_called_once()
     assert results[0].instance == "http://nitter-list.test"
 
@@ -681,9 +606,6 @@ async def test_fetch_backend_nitter_mode_never_calls_fx():
             },
         )
     )
-    mock_nitter.search = MagicMock(
-        return_value=("http://nitter.test", [_make_tweet("t", "2001")])
-    )
 
     mock_fx = MagicMock()
     runner = DummyRunner({"fetch_backend": "nitter"}, mock_nitter, mock_fx)
@@ -691,20 +613,15 @@ async def test_fetch_backend_nitter_mode_never_calls_fx():
     await runner._fetch_group_users(_blogger_group(["alice", "bob"]), 10, False, {})
     mock_fx.fetch_user_timeline.assert_not_called()
 
-    await runner._fetch_group_users(_tag_group(["#test"]), 10, False, {})
-    mock_fx.search_tweets.assert_not_called()
-
 
 @pytest.mark.asyncio
 async def test_fetch_backend_fx_mode_never_calls_nitter():
     mock_nitter = MagicMock()
     mock_nitter.fetch_merged_for_scheduler = AsyncMock()
     mock_nitter.fetch_tweets_for_scheduler = AsyncMock()
-    mock_nitter.search = MagicMock()
 
     mock_fx = MagicMock()
     mock_fx.fetch_user_timeline = MagicMock(side_effect=FxTwitterError("Timeline 500"))
-    mock_fx.search_tweets = MagicMock(side_effect=FxTwitterNotFoundError("Search 404"))
 
     runner = DummyRunner({"fetch_backend": "fx"}, mock_nitter, mock_fx)
 
@@ -717,12 +634,6 @@ async def test_fetch_backend_fx_mode_never_calls_nitter():
     assert all(
         r.error is not None and "Timeline 500" in r.error.message for r in b_results
     )
-
-    t_results = await runner._fetch_group_users(_tag_group(["#test"]), 10, False, {})
-    assert len(t_results) == 1
-    mock_nitter.search.assert_not_called()
-    assert t_results[0].error is not None
-    assert "Search 404" in t_results[0].error.message
 
 
 @pytest.mark.asyncio
@@ -1277,168 +1188,6 @@ class TestFxTwitterClientRoutesAndGuards:
         assert next_cursor is None
 
 
-class TestFxTwitterClientSearch:
-    def test_search_tweets_normal(self, monkeypatch):
-        client = FxTwitterClient()
-        requested_urls: list[str] = []
-
-        sample_data = {
-            "code": 200,
-            "results": [
-                {
-                    "type": "status",
-                    "id": "100",
-                    "text": "Search result 1",
-                    "url": "https://x.com/a/status/100",
-                },
-                {
-                    "type": "status",
-                    "id": "101",
-                    "text": "Search result 2",
-                    "url": "https://x.com/b/status/101",
-                },
-            ],
-            "cursor": "next_page_cursor",
-        }
-
-        def mock_fetch_json(url: str, **kwargs) -> dict[str, Any]:
-            requested_urls.append(url)
-            return sample_data
-
-        monkeypatch.setattr(client, "_fetch_json", mock_fetch_json)
-
-        tweets, next_cursor = client.search_tweets("SpaceX", count=5)
-        assert len(requested_urls) == 1
-        assert "/2/search" in requested_urls[0]
-        assert "q=SpaceX" in requested_urls[0]
-        assert "feed=latest" in requested_urls[0]
-        assert len(tweets) == 2
-        assert next_cursor == "next_page_cursor"
-
-    def test_search_tweets_supports_feed_parameter(self, monkeypatch):
-        client = FxTwitterClient()
-        requested_urls: list[str] = []
-
-        sample_data = {
-            "code": 200,
-            "results": [],
-            "cursor": {"top": None, "bottom": None},
-        }
-
-        def mock_fetch_json(url: str, **kwargs):
-            requested_urls.append(url)
-            return sample_data
-
-        monkeypatch.setattr(client, "_fetch_json", mock_fetch_json)
-
-        client.search_tweets("SpaceX", feed="top")
-        assert len(requested_urls) == 1
-        assert "feed=top" in requested_urls[0]
-
-    def test_search_tweets_is_media_appends_filter(self, monkeypatch):
-        client = FxTwitterClient()
-        requested_urls: list[str] = []
-
-        sample_data = {
-            "code": 200,
-            "results": [
-                {
-                    "type": "status",
-                    "id": "200",
-                    "text": "Media tweet",
-                    "url": "https://x.com/a/status/200",
-                    "media": {
-                        "all": [
-                            {"type": "photo", "url": "https://pbs.twimg.com/pic.jpg"}
-                        ]
-                    },
-                },
-                {
-                    "type": "status",
-                    "id": "201",
-                    "text": "No media tweet",
-                    "url": "https://x.com/b/status/201",
-                },
-            ],
-        }
-
-        def mock_fetch_json(url: str, **kwargs) -> dict[str, Any]:
-            requested_urls.append(url)
-            return sample_data
-
-        monkeypatch.setattr(client, "_fetch_json", mock_fetch_json)
-
-        tweets, _ = client.search_tweets("#art", is_media=True)
-        assert (
-            "filter%3Amedia" in requested_urls[0] or "filter:media" in requested_urls[0]
-        )
-        # Only the tweet with media is kept
-        assert len(tweets) == 1
-        assert tweets[0].status_id == "200"
-
-    def test_search_tweets_empty_query(self):
-        client = FxTwitterClient()
-        tweets, cursor = client.search_tweets("")
-        assert tweets == []
-        assert cursor is None
-
-    def test_search_tweets_404_raises_fxtwitter_not_found(self, monkeypatch):
-        client = FxTwitterClient()
-
-        def mock_fetch_json(url: str, **kwargs):
-            raise FxTwitterNotFoundError("404 Not Found")
-
-        monkeypatch.setattr(client, "_fetch_json", mock_fetch_json)
-
-        with pytest.raises(FxTwitterNotFoundError) as exc_info:
-            client.search_tweets("test_query")
-        assert "404" in str(exc_info.value)
-
-
-class TestFxTwitterClientFetchTrends:
-    def test_fetch_trends_success(self, monkeypatch):
-        client = FxTwitterClient()
-        raw_trends = [
-            {"name": "Topic 1", "rank": None, "context": "Trending in Japan"},
-            {"name": "Topic 2", "rank": 2, "context": "Sports · Trending"},
-            {"name": "Topic 3", "rank": "3"},
-        ]
-
-        def mock_fetch_json(url: str, **kwargs) -> dict[str, Any]:
-            assert url == f"{DEFAULT_FXTWITTER_BASE_URL}/2/trends"
-            return {
-                "code": 200,
-                "timeline_type": "trends",
-                "trends": raw_trends,
-            }
-
-        monkeypatch.setattr(client, "_fetch_json", mock_fetch_json)
-
-        trends = client.fetch_trends()
-        assert len(trends) == 3
-        assert trends[0]["name"] == "Topic 1"
-        assert trends[0]["rank"] is None
-        assert trends[0]["context"] == "Trending in Japan"
-
-    def test_fetch_trends_raises_exception_for_caller_audit(self, monkeypatch):
-        client = FxTwitterClient()
-
-        def mock_fetch_json(url: str, **kwargs):
-            raise FxTwitterError("Network error")
-
-        monkeypatch.setattr(client, "_fetch_json", mock_fetch_json)
-
-        # fetch_trends must raise FxTwitterError so caller can log failure audit
-        with pytest.raises(FxTwitterError):
-            client.fetch_trends()
-
-    def test_fetch_trends_missing_trends_field(self, monkeypatch):
-        client = FxTwitterClient()
-        monkeypatch.setattr(client, "_fetch_json", lambda url, **kwargs: {"code": 200})
-        trends = client.fetch_trends()
-        assert trends == []
-
-
 class TestFxTwitterClientFetchJson:
     def test_fetch_json_http_404(self, monkeypatch):
         client = FxTwitterClient()
@@ -1453,7 +1202,7 @@ class TestFxTwitterClientFetchJson:
         )
 
         with pytest.raises(FxTwitterNotFoundError) as exc_info:
-            client._fetch_json("https://api.fxtwitter.com/2/search?q=test")
+            client._fetch_json("https://api.fxtwitter.com/2/profile/u/statuses")
         assert "404" in str(exc_info.value)
 
     def test_fetch_json_payload_code_404(self, monkeypatch):
@@ -1466,7 +1215,7 @@ class TestFxTwitterClientFetchJson:
         )
 
         with pytest.raises(FxTwitterNotFoundError) as exc_info:
-            client._fetch_json("https://api.fxtwitter.com/2/search?q=test")
+            client._fetch_json("https://api.fxtwitter.com/2/profile/u/statuses")
         assert "404" in str(exc_info.value)
 
     def test_fetch_json_other_http_error(self, monkeypatch):
@@ -1486,7 +1235,7 @@ class TestFxTwitterClientFetchJson:
         )
 
         with pytest.raises(FxTwitterError) as exc_info:
-            client._fetch_json("https://api.fxtwitter.com/2/trends")
+            client._fetch_json("https://api.fxtwitter.com/2/profile/u/statuses")
         assert "500" in str(exc_info.value)
 
     def test_fetch_json_invalid_json(self, monkeypatch):
@@ -1498,5 +1247,5 @@ class TestFxTwitterClientFetchJson:
         )
 
         with pytest.raises(FxTwitterError) as exc_info:
-            client._fetch_json("https://api.fxtwitter.com/2/trends")
+            client._fetch_json("https://api.fxtwitter.com/2/profile/u/statuses")
         assert "json" in str(exc_info.value).lower()

@@ -219,10 +219,8 @@ function buildCmdkItems() {
     run: () => switchView(view),
   }));
   for (const g of state.groups) {
-    const count = g.group_type === "tag"
-      ? (g.watch_queries || []).length
-      : g.group_type === "list" ? (g.watch_lists || []).length : (g.watch_users || []).length;
-    const unit = g.group_type === "tag" ? "关键词" : g.group_type === "list" ? "列表" : "博主";
+    const count = g.group_type === "list" ? (g.watch_lists || []).length : (g.watch_users || []).length;
+    const unit = g.group_type === "list" ? "列表" : "博主";
     items.push({
       title: `编辑分组：${g.name}`,
       sub: `${count} ${unit}`,

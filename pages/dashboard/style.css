@@ -2110,7 +2110,7 @@ input[type="number"] { -moz-appearance: textfield; }
 }
 .inst-form-grid {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: 1fr 1fr minmax(115px, 0.55fr);
   gap: 12px 16px;
 }
 .inst-form-full { grid-column: 1 / -1; }

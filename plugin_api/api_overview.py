@@ -41,7 +41,6 @@ class WebAPIOverviewMixin:
         groups = self._schedule_groups()
 
         blogger_groups = [group for group in groups if group.is_blogger_group]
-        tag_groups = [group for group in groups if group.is_tag_group]
         list_groups = [group for group in groups if group.is_list_group]
         total_raw_users = sum(group.users_info.raw_count for group in blogger_groups)
         total_duplicate_users = sum(
@@ -49,13 +48,6 @@ class WebAPIOverviewMixin:
         )
         total_invalid_users = sum(
             len(group.users_info.invalid_entries) for group in blogger_groups
-        )
-        total_raw_queries = sum(group.queries_info.raw_count for group in tag_groups)
-        total_duplicate_queries = sum(
-            len(group.queries_info.duplicates) for group in tag_groups
-        )
-        total_invalid_queries = sum(
-            len(group.queries_info.invalid_entries) for group in tag_groups
         )
         total_raw_lists = sum(group.lists_info.raw_count for group in list_groups)
         total_duplicate_lists = sum(
@@ -77,10 +69,6 @@ class WebAPIOverviewMixin:
             "raw_watch_users": total_raw_users,
             "duplicate_watch_users": total_duplicate_users,
             "invalid_watch_users": total_invalid_users,
-            "watch_queries": sum(len(group.queries) for group in tag_groups),
-            "raw_watch_queries": total_raw_queries,
-            "duplicate_watch_queries": total_duplicate_queries,
-            "invalid_watch_queries": total_invalid_queries,
             "watch_lists": sum(len(group.list_ids) for group in list_groups),
             "raw_watch_lists": total_raw_lists,
             "duplicate_watch_lists": total_duplicate_lists,
@@ -212,7 +200,7 @@ class WebAPIOverviewMixin:
                     "key": "no_instances",
                     "level": "warning",
                     "title": "未配置 Nitter 实例",
-                    "detail": "手动查询、镜像测试和后台检查都需要可用实例。",
+                    "detail": "List 订阅、Nitter 抓取和混合模式的 Nitter 回退需要可用实例。",
                 }
             )
         if int(counts.get("groups", 0)) <= 0:
@@ -249,15 +237,6 @@ class WebAPIOverviewMixin:
                     "level": "warning",
                     "title": "存在无效关注账号",
                     "detail": f"{counts['invalid_watch_users']} 个关注账号格式无效。",
-                }
-            )
-        if int(counts.get("invalid_watch_queries", 0)) > 0:
-            items.append(
-                {
-                    "key": "invalid_watch_queries",
-                    "level": "warning",
-                    "title": "存在无效搜索订阅",
-                    "detail": f"{counts['invalid_watch_queries']} 个搜索订阅格式无效。",
                 }
             )
         if int(counts.get("invalid_watch_lists", 0)) > 0:
@@ -298,11 +277,6 @@ class WebAPIOverviewMixin:
             for group in enabled_groups
             if group.is_blogger_group and not group.users
         ]
-        no_watch_queries = [
-            group
-            for group in enabled_groups
-            if group.is_tag_group and not group.queries
-        ]
         no_watch_lists = [
             group
             for group in enabled_groups
@@ -325,18 +299,6 @@ class WebAPIOverviewMixin:
                     ),
                 }
             )
-        if no_watch_queries:
-            items.append(
-                {
-                    "key": "groups_without_watch_queries",
-                    "level": "warning",
-                    "title": "启用标签分组没有搜索订阅",
-                    "detail": (
-                        "这些分组不会检查任何查询："
-                        + WebAPIOverviewMixin._format_group_names(no_watch_queries)
-                    ),
-                }
-            )
         if no_watch_lists:
             items.append(
                 {
@@ -349,26 +311,11 @@ class WebAPIOverviewMixin:
                     ),
                 }
             )
-        invalid_queries = [
-            group
-            for group in enabled_groups
-            if group.is_tag_group and group.queries_info.invalid_entries
-        ]
         invalid_lists = [
             group
             for group in enabled_groups
             if group.is_list_group and group.lists_info.invalid_entries
         ]
-        if invalid_queries:
-            items.append(
-                {
-                    "key": "groups_with_invalid_watch_queries",
-                    "level": "warning",
-                    "title": "启用搜索分组存在无效订阅",
-                    "detail": "这些分组包含无效搜索订阅："
-                    + WebAPIOverviewMixin._format_group_names(invalid_queries),
-                }
-            )
         if invalid_lists:
             items.append(
                 {
@@ -431,13 +378,6 @@ class WebAPIOverviewMixin:
             "raw_watch_user_count": group.users_info.raw_count,
             "duplicate_watch_users": list(group.users_info.duplicates),
             "invalid_watch_users": list(group.users_info.invalid_entries),
-            "watch_queries": [
-                {"query": item.query, "type": item.type} for item in group.queries
-            ],
-            "watch_query_count": len(group.queries),
-            "raw_watch_query_count": group.queries_info.raw_count,
-            "duplicate_watch_queries": list(group.queries_info.duplicates),
-            "invalid_watch_queries": list(group.queries_info.invalid_entries),
             "watch_lists": list(group.list_ids),
             "watch_list_count": len(group.list_ids),
             "raw_watch_list_count": group.lists_info.raw_count,
@@ -495,17 +435,7 @@ class WebAPIOverviewMixin:
                     "detail": "停用分组不会参与后台检查。",
                 }
             )
-        if group.is_tag_group:
-            if not group.queries:
-                items.append(
-                    {
-                        "key": "no_watch_queries",
-                        "level": "warning",
-                        "title": "无搜索订阅",
-                        "detail": "该标签分组没有可检查的搜索订阅。",
-                    }
-                )
-        elif group.is_list_group:
+        if group.is_list_group:
             if not group.list_ids:
                 items.append(
                     {
@@ -533,16 +463,7 @@ class WebAPIOverviewMixin:
                     "detail": "新推文没有可发送的推送目标。",
                 }
             )
-        if group.is_tag_group and group.queries_info.invalid_entries:
-            items.append(
-                {
-                    "key": "invalid_watch_queries",
-                    "level": "warning",
-                    "title": "搜索订阅无效",
-                    "detail": f"{len(group.queries_info.invalid_entries)} 个搜索订阅格式无效。",
-                }
-            )
-        elif group.is_list_group and group.lists_info.invalid_entries:
+        if group.is_list_group and group.lists_info.invalid_entries:
             items.append(
                 {
                     "key": "invalid_watch_lists",

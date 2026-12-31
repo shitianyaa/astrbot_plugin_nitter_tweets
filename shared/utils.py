@@ -114,7 +114,7 @@ def format_tweet_published(raw: str) -> str:
     """Normalize any tweet timestamp to Asia/Shanghai ``YYYY-MM-DD HH:MM:SS``.
 
     Covers RSS pubDate, Twitter ``created_at``, Fx/Vx strings, and common
-    Nitter ``tweet-date`` title values (List/search HTML). Unparseable input
+    Nitter ``tweet-date`` title values (List HTML). Unparseable input
     is returned unchanged.
 
     Display-form guard: strings already matching ``YYYY-MM-DD HH:MM:SS`` are
@@ -191,33 +191,23 @@ def _parse_tweet_datetime(text: str) -> dt.datetime | None:
 def format_subscription_count(count: int, group_type: str = "blogger") -> str:
     """Return the user-facing quantity phrase for a subscription group."""
     kind = str(group_type or "blogger").strip().lower()
-    if kind == "tag":
-        noun = "个搜索订阅"
-    elif kind == "list":
-        noun = "个 List"
-    else:
-        noun = "位博主"
+    noun = "个 List" if kind == "list" else "位博主"
     return f"{int(count)} {noun}"
 
 
 def format_subscription_source(source: str, group_type: str = "blogger") -> str:
-    """Render a stored account/query/List key without internal prefixes."""
+    """Render a stored account/List key without internal prefixes."""
     raw = str(source or "").strip()
     if raw.startswith("@"):
         raw = raw[1:].strip()
     lowered = raw.lower()
     kind = str(group_type or "blogger").strip().lower()
-    if lowered.startswith("q:"):
-        kind = "tag"
-        raw = raw[2:].strip()
-    elif lowered.startswith("list:"):
+    if lowered.startswith("list:"):
         kind = "list"
         raw = raw[5:].strip()
 
     if not raw:
         return "-"
-    if kind == "tag":
-        return f"搜索「{raw}」"
     if kind == "list":
         return f"List {raw}"
     return f"@{raw}"
@@ -498,16 +488,10 @@ def normalize_username(value: str) -> str:
 
 
 def normalize_seen_account_key(value: str) -> str:
-    """Normalize username, tag-query, and Twitter List seen/scan keys."""
+    """Normalize username and Twitter List seen/scan keys."""
     value = (value or "").strip()
     if not value:
         return ""
-    if value[:2].casefold() == "q:":
-        body = value[2:].strip()
-        folded = body.casefold()
-        if not body or len(body) > 200 or len(folded) > 200:
-            return ""
-        return "q:" + folded
     if value[:5].casefold() == "list:":
         list_id = value[5:].strip()
         if not list_id.isdigit() or len(list_id) > 20 or int(list_id) <= 0:

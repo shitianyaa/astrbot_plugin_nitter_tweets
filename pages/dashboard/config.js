@@ -32,7 +32,7 @@ function configSectionTitle(groupKey, key) {
     if (key === "auto_parse_tweet_links_enabled" || key.startsWith("link_preview_")
         || key === "filter_manual_and_preview_sensitive_enabled") return "链接预览";
     if (key === "request_timeout" || key.startsWith("http_proxy_")) return "网络与代理";
-    return "抓取与搜索";
+    return "抓取与查询";
   }
   if (groupKey === "push") {
     if (key === "tweet_groups") return "订阅管理";
@@ -517,4 +517,3 @@ function configControl(item, value) {
   wrap.append(input);
   return wrap;
 }
-
