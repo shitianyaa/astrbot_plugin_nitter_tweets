@@ -8,7 +8,12 @@ from collections.abc import Callable
 try:
     from ..config import config_get
     from ..media_support.client import NitterClient
-    from ..media_support.fxtwitter_client import FxTwitterClient
+    from ..media_support.fxtwitter_client import (
+        FxTimelineScan,
+        FxTwitterClient,
+        FxTwitterError,
+        FxTwitterIncompleteError,
+    )
     from ..media_support.merged_rss import (
         MERGED_RSS_MAX_PAGES as MERGED_RSS_MAX_PAGES,
         has_complete_merged_result,
@@ -31,7 +36,12 @@ try:
 except ImportError:
     from config import config_get
     from media_support.client import NitterClient
-    from media_support.fxtwitter_client import FxTwitterClient
+    from media_support.fxtwitter_client import (
+        FxTimelineScan,
+        FxTwitterClient,
+        FxTwitterError,
+        FxTwitterIncompleteError,
+    )
     from media_support.merged_rss import (
         MERGED_RSS_MAX_PAGES as MERGED_RSS_MAX_PAGES,
         has_complete_merged_result,
@@ -83,6 +93,7 @@ def _classify_html_fetch(
 
 
 FX_FETCH_CONCURRENCY = 3
+FX_FAILURE_THRESHOLD = 3
 
 
 def _failed_fetch_attempt(stage: str, error: Exception) -> str:
@@ -173,6 +184,7 @@ class SchedulerFetcher:
                 fetch_limit,
                 skip_plain_text,
                 self._repost_policy(group),
+                scan_watermarks,
             )
             if not backend_uses_nitter(backend) or all(not r.error for r in results):
                 return results
@@ -252,22 +264,45 @@ class SchedulerFetcher:
         fetch_limit: int,
         skip_plain_text: bool,
         filter_reposts: bool,
+        scan_watermarks: dict[str, list[str]],
     ) -> list[UserFetchResult]:
         semaphore = asyncio.Semaphore(FX_FETCH_CONCURRENCY)
+        consecutive_failures = 0
 
         async def fetch_one(index: int, username: str) -> UserFetchResult:
+            nonlocal consecutive_failures
             async with semaphore:
+                if consecutive_failures >= FX_FAILURE_THRESHOLD:
+                    reason = "本轮连续系统性失败"
+                    return UserFetchResult(
+                        index=index,
+                        username=username,
+                        scan_complete=False,
+                        fetch_status=SourceStatus.FAILED,
+                        host_attempts=[f"FxTwitter=跳过: {reason}"],
+                        error=SchedulerTaskError(
+                            f"FxTwitter {reason}，已跳过请求", kind="FxCircuitOpen"
+                        ),
+                    )
                 try:
-                    return await self._fetch_fx_user(
+                    result = await self._fetch_fx_user(
                         client,
                         index,
                         username,
                         fetch_limit,
                         skip_plain_text,
                         filter_reposts,
+                        scan_watermarks.get(username),
                     )
                 except Exception as exc:
-                    return self._fx_error(index, username, exc)
+                    result = self._fx_error(index, username, exc)
+                    failed = isinstance(exc, FxTwitterError) and exc.system_failure
+                else:
+                    failed = False
+                # 按账号完成顺序更新。熔断后仍接收在途结果，但本轮不再放行。
+                if consecutive_failures < FX_FAILURE_THRESHOLD:
+                    consecutive_failures = consecutive_failures + 1 if failed else 0
+                return result
 
         return await asyncio.gather(
             *(fetch_one(i, username) for i, username in enumerate(accounts))
@@ -281,7 +316,9 @@ class SchedulerFetcher:
         fetch_limit: int,
         skip_plain_text: bool,
         filter_reposts: bool,
+        scan_watermark: list[str] | None,
     ) -> UserFetchResult:
+        scan = FxTimelineScan(scan_watermark)
         tweets, _ = await asyncio.to_thread(
             client.fetch_user_timeline,
             username,
@@ -290,36 +327,41 @@ class SchedulerFetcher:
             filter_reposts=filter_reposts,
             max_pages=getattr(self._host, "html_max_pages", None)
             or self.html_max_pages,
+            scan=scan,
         )
-        return self._fx_result(index, username, tweets)
-
-    @staticmethod
-    def _fx_result(
-        index: int,
-        username: str,
-        tweets: list[TweetItem],
-    ) -> UserFetchResult:
         scanned_ids = [t.status_id for t in tweets if t.status_id]
-        anchor_ids = [t.status_id for t in tweets[:20] if t.status_id]
+        status = SourceStatus.SUCCESS
+        if not tweets:
+            status = (
+                SourceStatus.FILTERED_EMPTY
+                if scan.retweet_filtered or scan.plain_text_filtered
+                else SourceStatus.EMPTY
+            )
         return UserFetchResult(
             index=index,
             username=username,
             instance="FxTwitter",
             tweets=tweets,
             scanned_status_ids=scanned_ids,
-            anchor_status_ids=anchor_ids,
+            anchor_status_ids=scanned_ids[:20],
+            boundary_id=scan.boundary_id,
+            retweet_filtered=scan.retweet_filtered,
+            plain_text_filtered=scan.plain_text_filtered,
             latest_status_id=(tweets[0].status_id if tweets else ""),
             scan_complete=True,
-            fetch_status=(SourceStatus.SUCCESS if tweets else SourceStatus.EMPTY),
+            fetch_status=status,
             host_attempts=["FxTwitter=成功"],
         )
 
     @staticmethod
     def _fx_error(index: int, username: str, exc: Exception) -> UserFetchResult:
+        incomplete = isinstance(exc, FxTwitterIncompleteError)
         return UserFetchResult(
             index=index,
             username=username,
             instance="FxTwitter",
+            scan_complete=False,
+            fetch_status=SourceStatus.INCOMPLETE if incomplete else SourceStatus.FAILED,
             host_attempts=[_failed_fetch_attempt("FxTwitter", exc)],
             error=SchedulerTaskError.from_exception(exc),
         )
@@ -334,7 +376,7 @@ class SchedulerFetcher:
         self._log(
             "debug",
             f"[NitterTweets] FxTwitter 抓取异常平滑回退自建 Nitter: "
-            f"group={group.group_id}, 失败博主数={len(failed_accounts)} "
+            f"group={group.group_id}, 补查博主数={len(failed_accounts)} "
             f"({sanitize_sensitive_text(failed_preview)}), 回退路径={fallback_path}",
         )
 
@@ -496,6 +538,7 @@ class SchedulerFetcher:
                     fetch_limit,
                     skip_plain_text,
                     filter_reposts,
+                    scan_watermark,
                 )
             except Exception as exc:
                 if not backend_uses_nitter(backend):

@@ -165,7 +165,11 @@ class CandidateStage:
         elif fetched.instance:
             result.source_attempts[username] = ["Nitter=成功"]
         if fetched.error:
-            result.source_statuses[username] = SourceStatus.FAILED
+            result.source_statuses[username] = (
+                SourceStatus.INCOMPLETE
+                if fetched.fetch_status == SourceStatus.INCOMPLETE
+                else SourceStatus.FAILED
+            )
             result.failed_users[username] = redact_instance_urls(fetched.error.message)
             safe_block_log(
                 "debug",
@@ -221,7 +225,11 @@ class CandidateStage:
             self._record_empty(result, username, source_label)
             return
         scanned_ids, tweets = self._clip_at_watermark(
-            scanned_ids, fetched.tweets, scan.watermarks.get(username)
+            scanned_ids,
+            fetched.tweets,
+            [fetched.boundary_id]
+            if fetched.boundary_id
+            else scan.watermarks.get(username),
         )
         if not fetched.scan_complete and not await self._allow_incomplete_scan(
             scan, collected, fetched, source_label

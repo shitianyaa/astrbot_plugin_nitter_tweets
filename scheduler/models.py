@@ -509,10 +509,18 @@ class ScheduledCheckResult:
         successful_instances: list[str] = []
         routes: dict[str, list[str]] = {}
         failures: dict[str, str] = {}
+        fx_failed = fx_skipped = fx_recovered = 0
         if self.source_attempts:
             for source_name, attempts in self.source_attempts.items():
                 if not attempts:
                     continue
+                if attempts[0].startswith(("FxTwitter=失败", "FxTwitter=跳过")):
+                    if attempts[0].startswith("FxTwitter=跳过"):
+                        fx_skipped += 1
+                    else:
+                        fx_failed += 1
+                    if any(item.endswith("=成功") for item in attempts[1:]):
+                        fx_recovered += 1
                 for item in attempts:
                     inst, separator, status = str(item).partition("=")
                     if separator and status == "成功":
@@ -551,6 +559,11 @@ class ScheduledCheckResult:
                     trace_str = " ➔ ".join(trace_parts)
                     routes.setdefault(trace_str, []).append(label)
 
+        if fx_skipped:
+            lines.append(
+                f"  FxTwitter 熔断: 请求失败 {fx_failed} 个源，跳过 {fx_skipped} 个源，"
+                f"补查成功 {fx_recovered} 个源"
+            )
         if successful_instances:
             lines.append(
                 "  生效实例: "
@@ -1003,6 +1016,8 @@ class UserFetchResult:
     html_raw_item_count: int = 0
     fetch_status: str = ""
     host_attempts: list[str] = field(default_factory=list)
+    # Fx 已排除可疑置顶项时，候选裁剪须沿用相同的边界。
+    boundary_id: str = ""
 
 
 @dataclass(slots=True)

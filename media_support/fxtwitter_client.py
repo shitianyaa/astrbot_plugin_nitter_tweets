@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import socket
+from dataclasses import dataclass
 from typing import Any
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import Request
 
@@ -68,13 +70,74 @@ MAX_RESPONSE_BYTES = 5_000_000
 class FxTwitterError(RuntimeError):
     """Base exception for FxTwitter client errors."""
 
-    def __init__(self, message: str, *, http_status: int | None = None):
+    def __init__(
+        self,
+        message: str,
+        *,
+        http_status: int | None = None,
+        connection_failed: bool = False,
+    ):
         super().__init__(message)
         self.http_status = http_status
+        self.system_failure = (
+            connection_failed
+            or http_status == 429
+            or (http_status is not None and 500 <= http_status < 600)
+        )
 
 
 class FxTwitterNotFoundError(FxTwitterError):
     """Raised when FxTwitter returns 404."""
+
+
+class FxTwitterIncompleteError(FxTwitterError):
+    """定时扫描无法确认边界，不能更新来源进度。"""
+
+
+@dataclass(slots=True)
+class FxTimelineScan:
+    """单次订阅扫描的输入和统计，手动查询不创建此对象。"""
+
+    watermark: list[str] | None
+    boundary_id: str = ""
+    retweet_filtered: int = 0
+    plain_text_filtered: int = 0
+
+    def match_boundary(
+        self, tweets: list[TweetItem], *, final: bool, limit: int
+    ) -> bool:
+        """只用连续、同序的两个旧锚点提前停页，最终裁剪允许单个幸存锚点。"""
+        if not self.watermark or not tweets:
+            return False
+        positions = {sid: i for i, sid in enumerate(self.watermark)}
+        ids = [tweet.status_id for tweet in tweets]
+        # 旧置顶可能排在新帖之前。数值逆序只用于排除可疑首项，
+        # 不能单凭 ID 大小断定后续条目是新帖或到达了边界。
+        pinned = (
+            ids[0] in positions
+            and len(ids) > 1
+            and not tweets[0].is_retweet
+            and not tweets[1].is_retweet
+            and int(ids[1]) > int(ids[0])
+        )
+        for i in range(1 if pinned else 0, len(ids)):
+            sid = ids[i]
+            if sid not in positions:
+                continue
+            # 旧边界前已有确定会被返回上限截掉的记录，不能静默写入新水位。
+            if i > limit:
+                raise FxTwitterIncompleteError("FxTwitter 新帖超出扫描窗口，扫描未完整")
+            confirmed = (
+                i + 1 < len(ids)
+                and ids[i + 1] in positions
+                and positions[sid] < positions[ids[i + 1]]
+            )
+            if confirmed or final:
+                self.boundary_id = sid
+            return confirmed
+        if pinned and final:
+            raise FxTwitterIncompleteError("FxTwitter 仅命中疑似置顶帖，扫描未完整")
+        return False
 
 
 class FxTwitterClient:
@@ -139,8 +202,12 @@ class FxTwitterClient:
         except FxTwitterError:
             raise
         except Exception as exc:
+            reason = exc.reason if isinstance(exc, URLError) else exc
             raise FxTwitterError(
-                f"FxTwitter request failed: {type(exc).__name__}"
+                f"FxTwitter request failed: {type(exc).__name__}",
+                connection_failed=isinstance(
+                    reason, (TimeoutError, ConnectionError, socket.gaierror)
+                ),
             ) from None
 
         raw = b"".join(chunks)
@@ -174,16 +241,18 @@ class FxTwitterClient:
         return None
 
     @staticmethod
-    def _extract_results(data: dict[str, Any]) -> list[dict[str, Any]]:
-        results = data.get("results")
-        if isinstance(results, list):
-            return [item for item in results if isinstance(item, dict)]
-        tweets = data.get("tweets")
-        if isinstance(tweets, list):
-            return [item for item in tweets if isinstance(item, dict)]
-        statuses = data.get("statuses")
-        if isinstance(statuses, list):
-            return [item for item in statuses if isinstance(item, dict)]
+    def _extract_results(
+        data: dict[str, Any], *, strict: bool = False
+    ) -> list[dict[str, Any]]:
+        for key in ("results", "tweets", "statuses"):
+            rows = data.get(key)
+            if isinstance(rows, list):
+                items = [item for item in rows if isinstance(item, dict)]
+                if strict and len(items) != len(rows):
+                    raise FxTwitterError("FxTwitter 时间线条目无效")
+                return items
+        if strict:
+            raise FxTwitterError("FxTwitter 时间线响应缺少结果列表")
         return []
 
     def _tweet_from_payload(self, data: dict[str, Any]) -> TweetItem | None:
@@ -243,6 +312,7 @@ class FxTwitterClient:
         media_filter: str = "",
         *,
         allow_partial_fallback: bool = False,
+        scan: FxTimelineScan | None = None,
     ) -> tuple[list[TweetItem], str | None]:
         clean_user = username.strip().lstrip("@")
         if not clean_user:
@@ -261,7 +331,7 @@ class FxTwitterClient:
         profile = f"{self.base_url}/2/profile/{clean_user}"
         endpoint = f"{profile}/media" if use_media else f"{profile}/statuses"
         fallback = False
-        fallback_ids: set[str] = set()
+        collected_ids: set[str] = set()
 
         if skip_plain_text:
             per_page = max(20, min(target_count * 2, 100))
@@ -300,17 +370,21 @@ class FxTwitterClient:
             pages_fetched += 1
 
             last_cursor = self._extract_cursor(data)
-            raw_results = self._extract_results(data)
+            raw_results = self._extract_results(data, strict=scan is not None)
             cursor_stalled = bool(last_cursor and last_cursor == current_cursor)
-            if not raw_results and not fallback:
+            if not raw_results and not fallback and scan is None:
                 break
 
             for raw in raw_results:
                 tweet = self._tweet_from_payload(raw)
                 if tweet is None:
+                    if scan is not None:
+                        raise FxTwitterError("FxTwitter 时间线条目无法解析")
                     continue
                 # 转推过滤
                 if filter_reposts and tweet.is_retweet:
+                    if scan is not None:
+                        scan.retweet_filtered += 1
                     continue
                 # 媒体类型过滤
                 if mf == "video":
@@ -320,15 +394,30 @@ class FxTwitterClient:
                     if not any(m.is_image for m in tweet.media):
                         continue
                 elif skip_plain_text and not tweet.media:
+                    if scan is not None:
+                        scan.plain_text_filtered += 1
                     continue
-                # 同一媒体可能跨页重复，不能用重复项凑满降级结果。
-                if fallback:
-                    if tweet.status_id in fallback_ids:
+                # 跨页重复项不能凑满降级结果，也不能充当第二个水位锚点。
+                if fallback or scan is not None:
+                    if tweet.status_id in collected_ids:
                         continue
-                    fallback_ids.add(tweet.status_id)
+                    collected_ids.add(tweet.status_id)
                 accumulated.append(tweet)
 
-            if not last_cursor or cursor_stalled or len(accumulated) >= target_count:
+            final = (
+                not last_cursor
+                or cursor_stalled
+                or len(accumulated) >= target_count
+                or pages_fetched >= pages_limit
+            )
+            if final:
+                break
+            if (
+                scan is not None
+                and filter_reposts
+                and not fallback
+                and scan.match_boundary(accumulated, final=False, limit=target_count)
+            ):
                 break
             current_cursor = last_cursor
 
@@ -339,8 +428,12 @@ class FxTwitterClient:
                 not accumulated
                 or (not allow_partial_fallback and len(accumulated) < target_count)
             ):
-                raise FxTwitterError("FxTwitter 媒体降级后时间线扫描未完整")
-            return accumulated[:target_count], None
+                raise FxTwitterIncompleteError("FxTwitter 媒体降级后时间线扫描未完整")
+        if scan is not None:
+            if not accumulated and last_cursor:
+                raise FxTwitterIncompleteError("FxTwitter 零命中且仍有游标，扫描未完整")
+            if not scan.boundary_id:
+                scan.match_boundary(accumulated, final=True, limit=target_count)
 
-        effective_cursor = None if cursor_stalled else last_cursor
+        effective_cursor = None if fallback or cursor_stalled else last_cursor
         return accumulated[:target_count], effective_cursor

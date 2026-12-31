@@ -415,6 +415,67 @@ async def test_cancel_between_sources_leaves_discovered_tweets_pending(scheduler
 
 
 class SchedulerCandidatesTest(SQLiteSchedulerCase):
+    async def test_fx_old_pin_does_not_hide_new_tweets_or_replay_history(self):
+        scheduler = self._create_scheduler(
+            {
+                "basic": {"fetch_backend": "fx", "html_max_pages": 3},
+                "tweet_groups": [
+                    {
+                        "group_id": "default",
+                        "watch_users": ["alice"],
+                        "push_targets": ["telegram:FriendMessage:1"],
+                    }
+                ],
+            }
+        )
+        scheduler.fxtwitter = FxTwitterClient()
+
+        def page(*ids, cursor=None):
+            return {
+                "results": [{"id": str(sid), "text": "post"} for sid in ids],
+                "cursor": cursor,
+            }
+
+        first = page(12, 120, 119)
+        updated = page(12, 130, 129, 120, 119, 118, cursor="older")
+        pages = [
+            {
+                "results": [{"id": "121", "text": "rt", "is_retweet": True}],
+                "cursor": "next",
+            },
+            first,
+            page(12, 130, cursor="stalled"),
+            page(12, 130, cursor="stalled"),
+            updated,
+            updated,
+            page(131, 129, 117),
+        ]
+        with patch.object(
+            scheduler.fxtwitter, "_fetch_json", side_effect=pages
+        ) as fetch:
+            baseline = await scheduler.run_check(reason="baseline")
+            self.assertEqual(baseline.retweet_filtered, 1)
+            self.assertEqual(fetch.call_count, 2)
+            incomplete = await scheduler.run_check(reason="stalled")
+            self.assertEqual(
+                incomplete.source_statuses["alice"], SourceStatus.INCOMPLETE
+            )
+            self.assertFalse(incomplete.has_visible_no_update())
+            self.assertEqual(
+                await scheduler.storage.get_group_scan_watermarks("default"),
+                {"alice": ["12", "120", "119"]},
+            )
+            self.assertFalse(scheduler.sender.sent)
+            change = await scheduler.run_check(reason="new")
+            self.assertEqual(change.new_tweet_count, 2)
+            self.assertEqual(fetch.call_count, 5)
+            repeat = await scheduler.run_check(reason="repeat")
+            self.assertEqual(repeat.new_tweet_count, 0)
+            await scheduler.run_check(reason="surviving-anchor")
+        self.assertEqual(
+            [item[3] for item in scheduler.sender.sent], [["130"], ["129"], ["131"]]
+        )
+
     async def test_truncated_fx_media_fallback_keeps_first_baseline_pending(self):
         config = {
             "basic": {
