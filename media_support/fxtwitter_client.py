@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import errno
 import json
 import socket
 from dataclasses import dataclass
@@ -67,6 +68,16 @@ __all__ = [
 MAX_RESPONSE_BYTES = 5_000_000
 
 
+def _is_connection_failure(exc: Exception) -> bool:
+    reason = exc.reason if isinstance(exc, URLError) else exc
+    if isinstance(reason, (TimeoutError, ConnectionError, socket.gaierror)):
+        return True
+    return isinstance(reason, OSError) and reason.errno in {
+        errno.ENETUNREACH,
+        errno.EHOSTUNREACH,
+    }
+
+
 class FxTwitterError(RuntimeError):
     """Base exception for FxTwitter client errors."""
 
@@ -103,6 +114,21 @@ class FxTimelineScan:
     retweet_filtered: int = 0
     plain_text_filtered: int = 0
 
+    @staticmethod
+    def _boundary_start(tweets: list[TweetItem], positions: dict[str, int]) -> int:
+        """转推 ID 代表原帖，不能用来判断转推时间或确认首条是否置顶。"""
+        first = tweets[0]
+        if first.is_retweet or first.status_id not in positions:
+            return 0
+        for i, tweet in enumerate(tweets[1:], 1):
+            if not tweet.is_retweet:
+                # 旧置顶与下一条原创之间的转推仍参与投递和去重，但不作截断点。
+                return i if int(tweet.status_id) > int(first.status_id) else 0
+        # 只有转推且出现未知 ID 时无法确认边界，不能把它们直接写入水位。
+        if any(t.status_id not in positions for t in tweets[1:]):
+            return len(tweets)
+        return 0
+
     def match_boundary(
         self, tweets: list[TweetItem], *, final: bool, limit: int
     ) -> bool:
@@ -111,16 +137,8 @@ class FxTimelineScan:
             return False
         positions = {sid: i for i, sid in enumerate(self.watermark)}
         ids = [tweet.status_id for tweet in tweets]
-        # 旧置顶可能排在新帖之前。数值逆序只用于排除可疑首项，
-        # 不能单凭 ID 大小断定后续条目是新帖或到达了边界。
-        pinned = (
-            ids[0] in positions
-            and len(ids) > 1
-            and not tweets[0].is_retweet
-            and not tweets[1].is_retweet
-            and int(ids[1]) > int(ids[0])
-        )
-        for i in range(1 if pinned else 0, len(ids)):
+        start = self._boundary_start(tweets, positions)
+        for i in range(start, len(ids)):
             sid = ids[i]
             if sid not in positions:
                 continue
@@ -135,7 +153,7 @@ class FxTimelineScan:
             if confirmed or final:
                 self.boundary_id = sid
             return confirmed
-        if pinned and final:
+        if start and final:
             raise FxTwitterIncompleteError("FxTwitter 仅命中疑似置顶帖，扫描未完整")
         return False
 
@@ -202,12 +220,9 @@ class FxTwitterClient:
         except FxTwitterError:
             raise
         except Exception as exc:
-            reason = exc.reason if isinstance(exc, URLError) else exc
             raise FxTwitterError(
                 f"FxTwitter request failed: {type(exc).__name__}",
-                connection_failed=isinstance(
-                    reason, (TimeoutError, ConnectionError, socket.gaierror)
-                ),
+                connection_failed=_is_connection_failure(exc),
             ) from None
 
         raw = b"".join(chunks)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import io
 import json
 import threading
@@ -865,21 +866,32 @@ async def test_fx_outage_skips_only_unsent_accounts_then_resets(backend):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reset", [404, 200])
+@pytest.mark.parametrize(
+    "reset", [404, 200, URLError(OSError(errno.EINVAL, "invalid"))]
+)
 async def test_fx_outage_requires_consecutive_system_failures(monkeypatch, reset):
     # 固定完成顺序，单独验证错误分类和复位；真实并发由整组故障用例覆盖。
     monkeypatch.setattr("scheduler.fetch.FX_FETCH_CONCURRENCY", 1)
-    statuses = [503, 429, reset, 500, 429, 502, 200]
-    users = [f"author{i}" for i in range(len(statuses))]
+    responses = [
+        _make_response(b"", status=503),
+        _make_response(b"", status=429),
+        _make_response(b'{"results":[]}', status=reset)
+        if isinstance(reset, int)
+        else reset,
+        URLError(OSError(errno.ENETUNREACH, "network unreachable")),
+        OSError(errno.EHOSTUNREACH, "host unreachable"),
+        _make_response(b"", status=502),
+        _make_response(b'{"results":[]}'),
+    ]
+    users = [f"author{i}" for i in range(len(responses))]
     runner = DummyRunner({"fetch_backend": "fx"}, MagicMock(), FxTwitterClient())
-    responses = [_make_response(b'{"results":[]}', status=s) for s in statuses]
     with patch(
         "media_support.fxtwitter_client.safe_urlopen", side_effect=responses
     ) as send:
         results = await runner._fetch_group_users(_blogger_group(users), 20, False, {})
     assert send.call_count == 6
     assert results[-1].error.kind == "FxCircuitOpen"
-    assert bool(results[2].error) == (reset == 404)
+    assert bool(results[2].error) == (reset != 200)
 
 
 # FxTwitter 客户端

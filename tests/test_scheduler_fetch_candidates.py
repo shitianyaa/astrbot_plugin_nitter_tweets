@@ -65,6 +65,16 @@ def _page(key, *ids, **options):
     )
 
 
+def _fx_page(*ids, cursor=None, reposts=()):
+    return {
+        "results": [
+            {"id": str(sid), "text": "post", "is_retweet": sid in reposts}
+            for sid in ids
+        ],
+        "cursor": cursor,
+    }
+
+
 @pytest.fixture
 def scheduler(make_scheduler, monkeypatch):
     host = make_scheduler()
@@ -415,7 +425,7 @@ async def test_cancel_between_sources_leaves_discovered_tweets_pending(scheduler
 
 
 class SchedulerCandidatesTest(SQLiteSchedulerCase):
-    async def test_fx_old_pin_does_not_hide_new_tweets_or_replay_history(self):
+    def _fx_scheduler(self, *, filter_reposts=True):
         scheduler = self._create_scheduler(
             {
                 "basic": {"fetch_backend": "fx", "html_max_pages": 3},
@@ -423,32 +433,59 @@ class SchedulerCandidatesTest(SQLiteSchedulerCase):
                     {
                         "group_id": "default",
                         "watch_users": ["alice"],
+                        "filter_reposts_enabled": filter_reposts,
                         "push_targets": ["telegram:FriendMessage:1"],
                     }
                 ],
             }
         )
         scheduler.fxtwitter = FxTwitterClient()
+        return scheduler
 
-        def page(*ids, cursor=None):
-            return {
-                "results": [{"id": str(sid), "text": "post"} for sid in ids],
-                "cursor": cursor,
-            }
+    async def test_fx_pin_with_intervening_reposts_preserves_new_originals(self):
+        scheduler = self._fx_scheduler(filter_reposts=False)
 
-        first = page(12, 120, 119)
-        updated = page(12, 130, 129, 120, 119, 118, cursor="older")
         pages = [
-            {
-                "results": [{"id": "121", "text": "rt", "is_retweet": True}],
-                "cursor": "next",
-            },
-            first,
-            page(12, 130, cursor="stalled"),
-            page(12, 130, cursor="stalled"),
+            _fx_page(100, 99),
+            _fx_page(100, 90, reposts=(90,)),
+            _fx_page(100, 90, 150, 99, reposts=(90,)),
+            _fx_page(100, 90, 155, 150, 99, reposts=(90,)),
+            _fx_page(100, 160, 150, 99),
+        ]
+        with patch.object(scheduler.fxtwitter, "_fetch_json", side_effect=pages):
+            await scheduler.run_check(reason="baseline")
+            ambiguous = await scheduler.run_check(reason="only-reposts")
+            self.assertEqual(
+                ambiguous.source_statuses["alice"], SourceStatus.INCOMPLETE
+            )
+            self.assertEqual(
+                await scheduler.storage.get_group_scan_watermarks("default"),
+                {"alice": ["100", "99"]},
+            )
+            self.assertFalse(scheduler.sender.sent)
+            await scheduler.run_check(reason="new-original")
+            self.assertCountEqual(
+                [item[3] for item in scheduler.sender.sent], [["90"], ["150"]]
+            )
+            await scheduler.run_check(reason="known-repost")
+            await scheduler.run_check(reason="following")
+            self.assertCountEqual(
+                [item[3] for item in scheduler.sender.sent],
+                [["90"], ["150"], ["155"], ["160"]],
+            )
+
+    async def test_fx_old_pin_does_not_hide_new_tweets_or_replay_history(self):
+        scheduler = self._fx_scheduler()
+
+        updated = _fx_page(12, 130, 129, 120, 119, 118, cursor="older")
+        pages = [
+            _fx_page(121, reposts=(121,), cursor="next"),
+            _fx_page(12, 120, 119),
+            _fx_page(12, 130, cursor="stalled"),
+            _fx_page(12, 130, cursor="stalled"),
             updated,
             updated,
-            page(131, 129, 117),
+            _fx_page(131, 129, 117),
         ]
         with patch.object(
             scheduler.fxtwitter, "_fetch_json", side_effect=pages
