@@ -12,7 +12,7 @@
 | 工具 | 基线 | 用途 |
 | --- | --- | --- |
 | Python | 3.12 及以上，CI 用 3.13 | 运行插件、测试与构建工具 |
-| AstrBot | 开发依赖固定 4.27.3 | 导入真实 SDK，运行契约测试 |
+| AstrBot | 开发依赖固定 4.30.5 | 导入真实 SDK，运行契约测试 |
 | Node.js | CI 用 24 | Dashboard 语法检查和行为测试 |
 | Ruff | 0.15.22 | 静态检查和格式检查 |
 | Git | 本机可用 | 枚举跟踪文件、检查差异和复现发布内容 |
@@ -39,10 +39,11 @@ ruff --version
 ### 目录与本地数据
 
 - 长期测试放在 `tests/`，[pytest.ini](../pytest.ini)限定默认收集范围。
-- 一次性探测、临时脚本和门禁产物放在 `Temp/<任务短名>/`。默认门禁目录是 `Temp/quality-gate/`。
+- 门禁脚本默认将产物写入 `Temp/quality-gate/`，可用 `--temp-root` 指定其他目录。
 - 本地排除规则可通过 `git rev-parse --git-path info/exclude` 定位。个人目录不写进共享忽略规则。
 - `Progress/`、个人 `.agents/`、虚拟环境、缓存、数据库及 WAL / SHM 文件均不提交。
 - 不把宿主数据目录当成测试夹具。SQLite 测试使用临时库，文件测试使用隔离目录。
+- 导入 AstrBot SDK 时可能自动迁移当前目录下的 `data/`。运行测试前，将测试进程的 `ASTRBOT_ROOT` 指向独立目录，避免改写已有配置。
 
 ## 贡献流程
 

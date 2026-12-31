@@ -101,7 +101,10 @@
 - 重试测试局部替换等待并断言次数和退避时长，取消与锁竞争保留真实调度。
 - 合并重复的全仓扫描和前端进程启动，保留各场景的独立断言。
 
-使用真实 AstrBot SDK、Node 和 Ruff `0.15.22`。完整检查运行 `python scripts/check.py`。
+使用真实 AstrBot SDK、Node 和 Ruff `0.15.22`。若仓库内有 `.agents/notes/astrbot-sdk.md`，
+直接使用其中指定的 Python 和 Ruff。其他环境按[开发文档](./docs/development.md#开发环境)准备。
+导入 SDK 前，为测试进程设置独立的 `ASTRBOT_ROOT`，避免自动迁移已有宿主数据。
+完整检查运行 `python scripts/check.py`。
 定位问题时可拆开运行以下命令。
 
 ```powershell
@@ -127,7 +130,7 @@ git diff --check
 
 - 只修改任务相关内容。禁止未经授权的破坏性 Git 操作、覆盖他人改动或强推。
 - 提交仅描述真实变更，无 AI 署名、`Co-Authored-By` 或生成工具尾注。
-- 临时产物放 `Temp/<任务短名>/`。不提交 `Progress/`、个人 `.agents/`、数据、缓存和下载物。
+- 临时文件位置由执行者自行选择。不提交临时产物、`Progress/`、个人 `.agents/`、数据、缓存和下载物。
 - 用户可见变化同步使用说明与 [CHANGELOG.md](./CHANGELOG.md)，只描述相对主分支的行为变化。
 - 使用数字候选版本，禁止 `Unreleased` 和「未发布」标题。版本同步元数据、注册装饰器与 README 徽章。
 - 发布前补实际日期。主分支的 CHANGELOG 变化可能触发自动发版，合并前说明影响并确认授权。
