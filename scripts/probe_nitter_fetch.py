@@ -81,15 +81,16 @@ async def _main() -> None:
     _configure_output_encoding()
     _install_astrbot_logger_stub()
     from media_support import NitterClient
+    from shared import clamp_float
 
     args = _parse_args()
     skip_plain_text = args.skip_plain_text
     config = {
         "instances": args.instances,
-        "request_timeout": args.timeout,
         "basic": {"filter_reposts_enabled": not args.include_reposts},
     }
     client = NitterClient(config)
+    client.timeout = clamp_float(args.timeout, 3.0, 60.0)
     client.retry_delay_seconds = args.retry_delay
 
     instance, tweets = await client.fetch_tweets(

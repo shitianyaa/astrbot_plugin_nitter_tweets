@@ -256,6 +256,13 @@ def test_real_config_can_retry_failed_save_without_advancing_disk_version(
     assert not migrate_plugin_config(reloaded)
 
 
+def expected_push_after_cleanup(stored):
+    push = copy.deepcopy(stored["push"])
+    for key in ("send_target_interval", "send_user_interval", "manual_send_interval"):
+        del push[key]
+    return push
+
+
 @pytest.mark.parametrize("version", VERSIONS)
 def test_sample_group_types_agree_before_startup(version):
     from config import resolve_tweet_group_type
@@ -263,7 +270,7 @@ def test_sample_group_types_agree_before_startup(version):
 
     stored = sample_config(version)
     cleaned = simulate_host_cleanup(stored, SCHEMA)
-    assert cleaned["push"] == stored["push"]
+    assert cleaned["push"] == expected_push_after_cleanup(stored)
     for group, expected in zip(
         cleaned["push"]["tweet_groups"], ("blogger", "list"), strict=True
     ):
@@ -278,11 +285,13 @@ def test_supported_settings_survive_cleanup_startup_and_reload(version, load_con
     stored = sample_config(version)
     config = load_config(stored)
     expected = {
-        key: copy.deepcopy(stored[key])
-        for key in ("basic", "push", "media", "ai_translation")
+        key: copy.deepcopy(stored[key]) for key in ("basic", "media", "ai_translation")
     }
     expected[CONFIG_VERSION_KEY] = 0
     expected["basic"]["fxtwitter_base_url"] = ""
+    expected["basic"].pop("request_timeout")
+    expected["media"].pop("media_timeout")
+    expected["push"] = expected_push_after_cleanup(stored)
     if version == "v2.5.0":
         assert expected["ai_translation"].pop("translate_max_chars") == 1234
         assert "translate_max_chars" not in config["ai_translation"]
@@ -343,13 +352,13 @@ def test_v240_jump_disables_old_groups_only_once(load_config, old_enabled, monke
     config = load_config(stored)
     assert "schedule" not in config
     assert "translate_max_chars" not in config["ai_translation"]
-    assert config["push"] == stored["push"]
+    expected_push = expected_push_after_cleanup(stored)
+    assert config["push"] == expected_push
     assert config[CONFIG_VERSION_KEY] == 0
 
     warnings = []
     monkeypatch.setattr(observability.logger, "warning", warnings.append)
     assert migrate_plugin_config(config) is True
-    expected_push = copy.deepcopy(stored["push"])
     for group in expected_push["tweet_groups"]:
         del group["interval_check_enabled"]
         group.update(

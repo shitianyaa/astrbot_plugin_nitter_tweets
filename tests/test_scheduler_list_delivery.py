@@ -8,6 +8,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import AsyncMock, patch
 
+import pytest
+
 import tests.scheduler_test_helpers as base
 from media_support.client import SchedulerFetchResult
 from media_support.html_backend.pool import HtmlListResult
@@ -86,6 +88,7 @@ class _SeenWriterHarness(SchedulerSeenMixin):
         self.storage = storage
 
 
+@pytest.mark.usefixtures("no_scheduler_intervals")
 class ListSchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.temp_dir = TemporaryDirectory()
@@ -142,8 +145,6 @@ class ListSchedulerDeliveryTest(unittest.IsolatedAsyncioTestCase):
                     "enabled": True,
                 }
             ],
-            "send_target_interval": 0,
-            "send_user_interval": 0,
         }
 
     def _create_scheduler(self, html_backend, sender=None, nitter=None, config=None):

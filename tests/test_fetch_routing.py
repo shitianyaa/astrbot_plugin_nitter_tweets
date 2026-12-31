@@ -114,7 +114,8 @@ def test_client_timeout_proxy_and_cache(backend, expected_timeout):
             "fxtwitter_base_url": "https://test.example/Key%2FAb/api/",
         }
     }
-    nitter = NitterClient({"request_timeout": 23})
+    nitter = NitterClient({})
+    nitter.timeout = 23
     nitter.fxtwitter = None
     runner = SchedulerFetchMixin()
     runner.config, runner.nitter = config, nitter
@@ -159,7 +160,6 @@ class DummyRunner(SchedulerFetchMixin):
 
 def _blogger_group(users: list[str], filter_reposts: bool = True):
     config = {
-        "send_user_interval": 0.0,
         "tweet_groups": [
             {
                 "group_id": "test_bloggers",
@@ -169,12 +169,13 @@ def _blogger_group(users: list[str], filter_reposts: bool = True):
             }
         ],
     }
-    return SchedulerConfigReader(config, context=None).schedule_groups()[0]
+    group = SchedulerConfigReader(config, context=None).schedule_groups()[0]
+    group.send_user_interval = 0
+    return group
 
 
 def _list_group(list_ids: list[str]):
     config = {
-        "send_user_interval": 0.0,
         "tweet_groups": [
             {
                 "group_id": "test_lists",
@@ -184,7 +185,9 @@ def _list_group(list_ids: list[str]):
             }
         ],
     }
-    return SchedulerConfigReader(config, context=None).schedule_groups()[0]
+    group = SchedulerConfigReader(config, context=None).schedule_groups()[0]
+    group.send_user_interval = 0
+    return group
 
 
 @pytest.mark.asyncio

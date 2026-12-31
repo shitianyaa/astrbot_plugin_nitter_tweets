@@ -67,10 +67,8 @@ COPY = "list:67890"
 
 
 @pytest.fixture
-def scheduler(make_scheduler, monkeypatch):
+def scheduler(make_scheduler, monkeypatch, no_scheduler_intervals):
     config = {
-        "send_target_interval": 0,
-        "send_user_interval": 0,
         "merge_tweet_threshold": 1,
         "tweet_groups": [
             {

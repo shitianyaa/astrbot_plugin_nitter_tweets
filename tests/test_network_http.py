@@ -106,19 +106,21 @@ def test_media_enrichment_uses_api_proxy_in_api_only_mode(monkeypatch, tmp_path)
                 "http_proxy_scope": "api",
                 "http_proxy_url": PROXY_URL,
                 "fxtwitter_base_url": "https://site.workers.dev/api",
-            }
+            },
+            "media": {"media_timeout": 5},
         }
     )
+    assert media.timeout == 25.0
     tweet = TweetItem(text="", link="https://x.com/u/status/1", published="")
     calls = []
 
     def resolve(link, *, timeout, media_quality, proxy_url, fxtwitter_base_url):
-        calls.append((link.status_id, proxy_url, fxtwitter_base_url))
+        calls.append((link.status_id, timeout, proxy_url, fxtwitter_base_url))
         return tweet
 
     monkeypatch.setattr(media_module, "resolve_status_tweet", resolve)
     assert media._resolve_candidates_from_status(tweet) == []
-    assert calls == [("1", PROXY_URL, "https://site.workers.dev/api")]
+    assert calls == [("1", 8.0, PROXY_URL, "https://site.workers.dev/api")]
     assert media.media_proxy_url is None
 
 

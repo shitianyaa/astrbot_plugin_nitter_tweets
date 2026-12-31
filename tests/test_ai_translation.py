@@ -273,7 +273,7 @@ async def test_partial_links_are_restored_per_source_after_dedupe():
 @pytest.mark.parametrize("merge", [False, True])
 async def test_manual_prepares_once_and_keeps_delivery_order(merge):
     host = ManualCommandMixin()
-    host.config = {"manual_send_interval": 0}
+    host.config = {}
     host.sender = MagicMock()
     host.sender.should_merge_for_event.return_value = merge
     host.media = SimpleNamespace(

@@ -13,7 +13,7 @@ try:
         resolve_media_only_mode,
         resolve_tweet_group_type,
     )
-    from ..shared import clamp_float, clamp_int, load_instances, normalize_username
+    from ..shared import clamp_int, load_instances, normalize_username
     from ..shared.group_ids import (
         DEFAULT_GROUP_ALIASES,
         DEFAULT_GROUP_ID,
@@ -33,7 +33,7 @@ except ImportError:
         resolve_media_only_mode,
         resolve_tweet_group_type,
     )
-    from shared import clamp_float, clamp_int, load_instances, normalize_username
+    from shared import clamp_int, load_instances, normalize_username
     from shared.group_ids import (
         DEFAULT_GROUP_ALIASES,
         DEFAULT_GROUP_ID,
@@ -88,6 +88,9 @@ class WatchListsInfo:
 
 GROUP_TYPE_BLOGGER = "blogger"
 GROUP_TYPE_LIST = "list"
+
+SEND_TARGET_INTERVAL = 1.5
+SEND_USER_INTERVAL = 2.0
 
 
 @dataclass(slots=True)
@@ -174,8 +177,8 @@ class SchedulerConfigReader:
             daily_check_enabled=False,
             daily_check_times=[],
             scheduled_fetch_limit=20,
-            send_target_interval=1.5,
-            send_user_interval=2.0,
+            send_target_interval=SEND_TARGET_INTERVAL,
+            send_user_interval=SEND_USER_INTERVAL,
             notify_no_updates=False,
             filter_plain_text_enabled=False,
             media_only_enabled=False,
@@ -289,16 +292,8 @@ class SchedulerConfigReader:
             daily_check_enabled=bool(daily_check_times),
             daily_check_times=daily_check_times,
             scheduled_fetch_limit=20,
-            send_target_interval=clamp_float(
-                config_get(self.config, "send_target_interval", 1.5),
-                0.0,
-                60.0,
-            ),
-            send_user_interval=clamp_float(
-                config_get(self.config, "send_user_interval", 2.0),
-                0.0,
-                60.0,
-            ),
+            send_target_interval=SEND_TARGET_INTERVAL,
+            send_user_interval=SEND_USER_INTERVAL,
             notify_no_updates=self.parse_bool(
                 raw_group.get("notify_no_updates", False), False
             ),

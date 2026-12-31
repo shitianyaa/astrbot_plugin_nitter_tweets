@@ -17,7 +17,6 @@ try:
     from ..config import config_get, fetch_proxy_url, parse_config_bool
     from ..shared import (
         TweetItem,
-        clamp_float,
         load_instances,
         redact_instance_urls,
         safe_block_log,
@@ -26,7 +25,6 @@ except ImportError:
     from config import config_get, fetch_proxy_url, parse_config_bool
     from shared import (
         TweetItem,
-        clamp_float,
         load_instances,
         redact_instance_urls,
         safe_block_log,
@@ -133,9 +131,7 @@ class NitterClient:
             )
             if self._legacy_instance_value(config, key)
         }
-        self.timeout = clamp_float(
-            config_get(config, "request_timeout", 12.0), 3.0, 60.0
-        )
+        self.timeout = 12.0
         self.retry_attempts = 2
         self.retry_delay_seconds = 5.0
         self.filter_reposts_enabled = parse_config_bool(

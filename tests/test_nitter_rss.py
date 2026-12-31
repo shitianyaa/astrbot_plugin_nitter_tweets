@@ -66,7 +66,6 @@ def _client() -> NitterClient:
     config.get = MagicMock(
         side_effect=lambda key, default=None: {
             "instances": ["http://nitter:8080"],
-            "request_timeout": 12.0,
             "filter_reposts_enabled": True,
         }.get(key, default)
     )
@@ -353,10 +352,11 @@ def test_merged_page_budget_only_rechecks_unconfirmed_account(
     runner.nitter = _client()
     runner.config = {
         "fetch_backend": "nitter",
-        "tweet_groups": [{"watch_users": ["alice", "bob"], "send_user_interval": 0}],
+        "tweet_groups": [{"watch_users": ["alice", "bob"]}],
     }
     runner._log_verbose_info = MagicMock()
     group = SchedulerConfigReader(runner.config, context=None).schedule_groups()[0]
+    group.send_user_interval = 0
 
     alice, bob = asyncio.run(
         runner._fetch_group_users(group, 20, False, {"alice": ["1005"], "bob": ["900"]})
@@ -417,10 +417,11 @@ def test_merged_rechecks_only_unrepresented_new_posts(monkeypatch, case):
     runner.nitter = _client()
     runner.config = {
         "fetch_backend": "nitter",
-        "tweet_groups": [{"watch_users": ["alice", "bob"], "send_user_interval": 0}],
+        "tweet_groups": [{"watch_users": ["alice", "bob"]}],
     }
     runner._log_verbose_info = MagicMock()
     group = SchedulerConfigReader(runner.config, context=None).schedule_groups()[0]
+    group.send_user_interval = 0
 
     alice, bob = asyncio.run(
         runner._fetch_group_users(group, 20, False, {"alice": ["980"], "bob": ["1000"]})
@@ -496,7 +497,6 @@ def _client_with_instance(instance: str = "http://nitter:8080") -> NitterClient:
     config.get = MagicMock(
         side_effect=lambda key, default=None: {
             "instances": [instance],
-            "request_timeout": 12.0,
             "filter_reposts_enabled": True,
         }.get(key, default)
     )

@@ -86,12 +86,6 @@
         "default": true,
         "hint": "OneBot 群聊里有多个同类机器人时，通过消息贴表情抢答来避免刷屏（表情会留在原消息上）。群里只有这一个机器人时建议关闭，可减少约 1 秒等待。"
       },
-      "request_timeout": {
-        "description": "Nitter 请求超时（秒）",
-        "type": "float",
-        "default": 12.0,
-        "hint": "每次等待单个实例响应的最长时间。"
-      },
       "html_max_pages": {
         "description": "网页与 FxTwitter 最多翻页数",
         "type": "int",
@@ -121,7 +115,7 @@
   "push": {
     "description": "订阅与发送",
     "type": "object",
-    "hint": "推送分组、合并转发和发送间隔。",
+    "hint": "推送分组、消息内容和合并转发。",
     "items": {
       "tweet_groups": {
         "description": "推送分组",
@@ -411,24 +405,6 @@
         "default": true,
         "hint": "推送时是否附带“本批共几条、含几个附件”这类汇总提示（同时影响手动查询和定时推送）。关闭后只发推文内容本身。"
       },
-      "send_target_interval": {
-        "description": "目标之间的发送间隔（秒）",
-        "type": "float",
-        "default": 1.5,
-        "hint": "同一内容发给多个群或私聊时，每个目标之间的等待秒数（范围 0–60）。"
-      },
-      "send_user_interval": {
-        "description": "订阅源之间的发送间隔（秒）",
-        "type": "float",
-        "default": 2.0,
-        "hint": "同时检查或发送多个订阅源之间的等待秒数（范围 0–60）。"
-      },
-      "manual_send_interval": {
-        "description": "手动查询发送间隔（秒）",
-        "type": "float",
-        "default": 0.0,
-        "hint": "手动查询逐条发送时每条之间的等待秒数，0 表示不等待（范围 0–60，合并转发不用）。"
-      },
       "target_blocked_users": {
         "description": "目标作者黑名单",
         "type": "list",
@@ -477,12 +453,6 @@
         "type": "int",
         "default": 0,
         "hint": "仅限制订阅推送（含手动「/推文检查」）每条推文最多发几个附件。范围 0–12，0 表示不限；手动查询和历史重推不限。"
-      },
-      "media_timeout": {
-        "description": "媒体处理超时（秒）",
-        "type": "float",
-        "default": 25.0,
-        "hint": "单个媒体解析与下载的等待超时秒数。"
       },
       "media_max_size_mb": {
         "description": "单个媒体大小上限（MB）",

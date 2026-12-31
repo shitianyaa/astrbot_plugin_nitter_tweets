@@ -661,8 +661,6 @@ class SchedulerControlTest(SQLiteSchedulerCase):
                     "push_targets": [target],
                 }
             ],
-            "send_target_interval": 0,
-            "send_user_interval": 0,
         }
         nitter = _MultiUserNitter({"NASA": [make_tweet("NASA", "101")]})
         media = _BlockingMedia("101", expected_attached=1)
@@ -804,8 +802,6 @@ class SchedulerControlTest(SQLiteSchedulerCase):
                     "push_targets": [first, second],
                 }
             ],
-            "send_target_interval": 0,
-            "send_user_interval": 0,
         }
         nitter = _MultiUserNitter({"NASA": [make_tweet("NASA", "101")]})
         sender = BlockingSender()

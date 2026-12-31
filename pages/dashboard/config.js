@@ -31,12 +31,11 @@ function configSectionTitle(groupKey, key) {
   if (groupKey === "basic") {
     if (key === "auto_parse_tweet_links_enabled" || key.startsWith("link_preview_")
         || key === "filter_manual_and_preview_sensitive_enabled") return "链接预览";
-    if (key === "request_timeout" || key.startsWith("http_proxy_")) return "网络与代理";
+    if (key.startsWith("http_proxy_")) return "网络与代理";
     return "抓取与查询";
   }
   if (groupKey === "push") {
     if (key === "tweet_groups") return "订阅管理";
-    if (["send_target_interval", "send_user_interval", "manual_send_interval"].includes(key)) return "发送节奏";
     return "消息内容与合并";
   }
   return "";

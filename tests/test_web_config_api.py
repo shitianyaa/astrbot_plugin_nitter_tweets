@@ -70,8 +70,8 @@ def test_schema_renders_groups_only_with_values():
     assert sensitive["type"] == "bool"
     assert sensitive["value"] is True
     # 未配置项回落到 schema default
-    assert by_key["request_timeout"]["value"] == _schema_default(
-        "basic", "request_timeout"
+    assert by_key["cooldown_seconds"]["value"] == _schema_default(
+        "basic", "cooldown_seconds"
     )
     # 分组内不允许出现顶层 legacy 键
     assert "storage_backend" not in by_key
@@ -136,7 +136,7 @@ async def test_writable_policy_matches_schema_even_if_dedicated_fields_become_vi
                 "tweet_groups": {"type": "list"},
                 "target_blocked_users": {"type": "list"},
                 "future": {"type": "file"},
-                "manual_send_interval": {"type": "float"},
+                "merge_tweet_threshold": {"type": "int"},
             },
         },
     }
@@ -150,7 +150,7 @@ async def test_writable_policy_matches_schema_even_if_dedicated_fields_become_vi
             "tweet_groups": False,
             "target_blocked_users": False,
             "future": False,
-            "manual_send_interval": True,
+            "merge_tweet_threshold": True,
         }
         for key in (
             "secret",
@@ -164,7 +164,7 @@ async def test_writable_policy_matches_schema_even_if_dedicated_fields_become_vi
             ]
         assert config.save_calls == 0
         assert (
-            await host.update_config_item({"key": "manual_send_interval", "value": 0})
+            await host.update_config_item({"key": "merge_tweet_threshold", "value": 0})
         )["success"]
 
 
@@ -190,13 +190,15 @@ async def test_writable_policy_matches_schema_even_if_dedicated_fields_become_vi
         ("default_limit", 0),
         ("cooldown_seconds", False),
         ("cooldown_seconds", -0.1),
-        ("request_timeout", 0),
-        ("media_timeout", -1),
+        ("media_max_size_mb", 0),
+        ("cooldown_seconds", "nan"),
         ("media_max_size_mb", 0),
         ("html_max_pages", 0),
-        ("send_target_interval", -0.1),
-        ("send_user_interval", 61),
-        ("manual_send_interval", "nan"),
+        ("send_target_interval", 1.5),
+        ("send_user_interval", 2.0),
+        ("manual_send_interval", 0),
+        ("request_timeout", 12),
+        ("media_timeout", 25),
         ("translate_batch_size", 0),
         ("merge_tweet_threshold", 21),
         ("max_media_per_tweet", 13),
@@ -219,15 +221,10 @@ async def test_config_round_trips_numeric_boundaries_and_multiline_list(make_con
     changes = {
         "default_limit": 15,
         "cooldown_seconds": 0,
-        "request_timeout": 3,
         "html_max_pages": 10,
         "merge_tweet_threshold": 0,
-        "send_target_interval": 0,
-        "send_user_interval": 60,
-        "manual_send_interval": 0,
         "max_video_duration_minutes": 1,
         "max_media_per_tweet": 0,
-        "media_timeout": 120,
         "media_max_size_mb": 200,
         "translate_batch_size": 100,
     }
@@ -317,7 +314,7 @@ def test_batch_update_is_atomic_and_saves_once():
     invalid_host = _Host(invalid_config)
     invalid = asyncio.run(
         invalid_host.update_config_items(
-            {"changes": {"default_limit": "15", "request_timeout": "bad"}}
+            {"changes": {"default_limit": "15", "cooldown_seconds": "bad"}}
         )
     )
     assert invalid["success"] is False
@@ -331,7 +328,7 @@ def test_batch_update_restores_config_when_save_fails():
             self.saved += 1
             raise OSError("save failed")
 
-    original_basic = {"default_limit": 7, "request_timeout": 12}
+    original_basic = {"default_limit": 7, "cooldown_seconds": 12}
     config = _FailingConfig({"basic": original_basic})
     host = _Host(config)
 
@@ -397,7 +394,7 @@ def test_save_config_does_not_reload_when_validation_fails():
     host.plugin = plugin
 
     result = asyncio.run(
-        host.save_config_and_reload({"changes": {"request_timeout": "bad"}})
+        host.save_config_and_reload({"changes": {"cooldown_seconds": "bad"}})
     )
 
     assert result["success"] is False
@@ -448,7 +445,7 @@ def test_update_rejects_bad_number_and_option():
     config = _FakeConfig()
     host = _Host(config)
     bad_number = asyncio.run(
-        host.update_config_item({"key": "request_timeout", "value": "abc"})
+        host.update_config_item({"key": "cooldown_seconds", "value": "abc"})
     )
     assert bad_number["success"] is False
     bad_option = asyncio.run(
@@ -477,7 +474,7 @@ def test_update_rejects_non_finite_number():
     config = _FakeConfig()
     host = _Host(config)
     result = asyncio.run(
-        host.update_config_item({"key": "request_timeout", "value": "inf"})
+        host.update_config_item({"key": "cooldown_seconds", "value": "inf"})
     )
     assert result["success"] is False
     assert config.saved == 0

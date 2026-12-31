@@ -14,7 +14,6 @@ CONFIG_GROUP_BY_KEY = {
     "instances": "basic",
     "fxtwitter_base_url": "basic",
     "default_limit": "basic",
-    "request_timeout": "basic",
     "cooldown_seconds": "basic",
     "filter_reposts_enabled": "basic",
     "filter_manual_and_preview_sensitive_enabled": "basic",
@@ -32,7 +31,6 @@ CONFIG_GROUP_BY_KEY = {
     "media_quality": "media",
     "max_video_duration_minutes": "media",
     "max_media_per_tweet": "media",
-    "media_timeout": "media",
     "media_max_size_mb": "media",
     "translate_enabled": "ai_translation",
     "translation_provider_id": "ai_translation",
@@ -44,9 +42,6 @@ CONFIG_GROUP_BY_KEY = {
     "send_batch_summary_enabled": "push",
     "merge_tweet_threshold": "push",
     "forward_reject_plain_fallback_enabled": "push",
-    "send_target_interval": "push",
-    "send_user_interval": "push",
-    "manual_send_interval": "push",
     "target_blocked_users": "push",
     "tweet_groups": "push",
     "platform_id": "basic",
@@ -160,15 +155,6 @@ def resolve_show_original_when_translated(config) -> bool:
 def resolve_hide_original_when_translated(config) -> bool:
     """Original-body policy for manual queries and link previews."""
     return not resolve_show_original_when_translated(config)
-
-
-def resolve_manual_send_interval(config) -> float:
-    """Seconds between sequential manual tweet messages (0 = no delay)."""
-    try:
-        value = float(config_get(config, "manual_send_interval", 0.0) or 0.0)
-    except (TypeError, ValueError):
-        value = 0.0
-    return max(0.0, min(60.0, value))
 
 
 MEDIA_ONLY_MODES = ("完整推文", "仅媒体（保留作者）", "仅媒体（不含文字）")

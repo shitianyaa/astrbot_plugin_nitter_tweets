@@ -32,15 +32,10 @@ _DEDICATED_KEYS = frozenset({"tweet_groups", "target_blocked_users"})
 _NUMERIC_BOUNDS = {
     "default_limit": (1, None),
     "cooldown_seconds": (0, 3600),
-    "request_timeout": (3, 60),
     "html_max_pages": (1, 10),
     "merge_tweet_threshold": (0, 20),
-    "send_target_interval": (0, 60),
-    "send_user_interval": (0, 60),
-    "manual_send_interval": (0, 60),
     "max_video_duration_minutes": (1, 8),
     "max_media_per_tweet": (0, 12),
-    "media_timeout": (5, 120),
     "media_max_size_mb": (1, 200),
     "translate_batch_size": (1, 100),
 }

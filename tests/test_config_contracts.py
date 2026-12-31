@@ -46,6 +46,11 @@ def test_compat_exports_the_public_config_api():
 
 def test_retired_reader_keys_are_unmapped_but_platform_id_still_round_trips():
     retired = {
+        "send_target_interval",
+        "send_user_interval",
+        "manual_send_interval",
+        "request_timeout",
+        "media_timeout",
         "html_request_timeout",
         "search_cooldown_seconds",
         "search_default_limit",
@@ -211,6 +216,7 @@ def test_group_templates_share_field_order_and_complete_definitions():
     }
     for kind, source in GROUP_SOURCES.items():
         items = templates[kind]["items"]
+        assert {"send_target_interval", "send_user_interval"}.isdisjoint(items)
         assert set(items) & set(GROUP_SOURCES.values()) == {source}
         assert ("filter_sensitive_enabled" in items) == (kind == "blogger")
         assert {
@@ -531,28 +537,35 @@ def test_schema_exposes_only_instances():
     assert basic["filter_reposts_enabled"]["description"] == "手动查询过滤转推"
 
 
-def test_removed_user_agent_config_is_persisted_by_startup_migration():
-    class SavingConfig(dict):
-        save_calls = 0
-
-        def save_config(self):
-            self.save_calls += 1
-
-    config = SavingConfig(
-        {
-            "basic": {"user_agent": "legacy-rss", "request_timeout": 12.0},
-            "media": {"media_user_agent": "legacy-media", "media_timeout": 25.0},
-            "user_agent": "legacy-top-level-rss",
-            "media_user_agent": "legacy-top-level-media",
-            CONFIG_VERSION_KEY: CURRENT_CONFIG_VERSION,
-        }
+def test_startup_only_cleans_retired_user_agents_from_raw_config(make_config):
+    intervals = {
+        "send_target_interval": 3,
+        "send_user_interval": 4,
+        "manual_send_interval": 5,
+    }
+    config = make_config(
+        _config_version=CURRENT_CONFIG_VERSION,
+        basic={"request_timeout": 21},
+        push=intervals,
+        media={"media_timeout": 35},
+        ai_translation={"translate_batch_size": 9},
+        request_timeout=21,
+        media_timeout=35,
+        **intervals,
     )
+    # 绕过宿主的 Schema 清理时，废弃的调参值也不应触发插件写回。
+    before = deepcopy(dict(config))
+    assert not migrate_plugin_config(config)
+    assert config == before and config.save_calls == 0
 
-    assert migrate_plugin_config(config) is True
-    assert config["basic"] == {"request_timeout": 12.0}
-    assert config["media"] == {"media_timeout": 25.0}
-    assert "user_agent" not in config
-    assert "media_user_agent" not in config
+    config["basic"]["user_agent"] = "legacy-rss"
+    config["media"]["media_user_agent"] = "legacy-media"
+    config.update(
+        user_agent="legacy-top-level-rss", media_user_agent="legacy-top-level-media"
+    )
+    assert migrate_plugin_config(config)
+    assert config == before
+    assert not migrate_plugin_config(config)
     assert config.save_calls == 1
 
 
@@ -561,12 +574,19 @@ def test_unified_service_uses_instances_for_rss_and_html():
         {
             "instances": ["http://nitter:8080"],
             "filter_reposts_enabled": "off",
+            "request_timeout": 31,
             "html_max_pages": "4",
         }
     )
 
     assert service.instances == ["http://nitter:8080"]
     assert service.html.config.instances == service.instances
+    assert (
+        service.timeout
+        == service.html.config.timeout
+        == service.fxtwitter.timeout
+        == 12.0
+    )
     assert service.html.config.filter_reposts is False
     assert service.html.config.max_pages == 4
     assert callable(service.html.log.debug_emit)
@@ -638,31 +658,21 @@ def test_host_drops_flat_subscriptions_without_changing_existing_groups(tmp_path
     assert reloaded["push"]["tweet_groups"] == [group]
 
 
-def test_group_send_intervals_only_use_global_config():
-    schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
-    push = schema["push"]["items"]
-    assert push["send_target_interval"]["default"] == 1.5
-    assert push["send_user_interval"]["default"] == 2.0
-    for template in push["tweet_groups"]["templates"].values():
-        assert (
-            not {"send_target_interval", "send_user_interval"}
-            & template["items"].keys()
-        )
-
-    config = _DummyConfig(
-        {"push": {"send_target_interval": 0.5, "send_user_interval": 8.0}}
+def test_group_send_intervals_ignore_legacy_global_and_per_group_settings(make_config):
+    old = {"send_target_interval": 0.5, "send_user_interval": 8.0}
+    config = make_config(
+        push={
+            **old,
+            "tweet_groups": [{"group_id": "g", "watch_users": ["NASA"], **old}],
+        },
+        **old,
     )
+    before = deepcopy(dict(config))
     reader = SchedulerConfigReader(config, context=None)
-    raw_group = {
-        "group_id": "g",
-        "watch_users": ["NASA"],
-        "send_target_interval": 1.5,
-        "send_user_interval": 2.0,
-    }
-    group = reader.parse_schedule_group(raw_group, index=1, log_invalid_targets=False)
-    assert group is not None
-    assert group.send_target_interval == 0.5
-    assert group.send_user_interval == 8.0
+    (group,) = reader.schedule_groups()
+    for parsed in (reader.global_group(), group):
+        assert (parsed.send_target_interval, parsed.send_user_interval) == (1.5, 2.0)
+    assert config == before and config.save_calls == 0
 
 
 def test_group_sensitive_filter_is_blogger_only():
@@ -807,7 +817,7 @@ def test_explicit_repairs_roll_back_nested_and_flat_config(
     ]
     data = {
         "tweet_groups": groups,
-        "push": {"tweet_groups": groups, "send_user_interval": 0},
+        "push": {"tweet_groups": groups, "merge_tweet_threshold": 3},
     }
     config = make_config(data, save_error=OSError("disk full")) if writable else data
     reader = SchedulerConfigReader(config, None)

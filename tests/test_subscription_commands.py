@@ -462,7 +462,7 @@ async def test_blacklist_command_preserves_unrelated_raw_entries_and_rolls_back(
         {"target_umo": target, "blocked_users": ["nasa"]},
     ]
     config = make_config(
-        push={"target_blocked_users": entries, "send_target_interval": 2},
+        push={"target_blocked_users": entries, "merge_tweet_threshold": 2},
         save_error=OSError("disk full") if fail else None,
     )
     plugin = make_subscription_plugin(config)
@@ -504,6 +504,7 @@ class _WebAPITargetBlacklist(WebAPITargetBlacklistMixin):
         return {"success": False, "error": str(error or "操作失败")}
 
 
+@pytest.mark.usefixtures("no_scheduler_intervals")
 class TargetBlacklistTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.temp_dir = TemporaryDirectory()
@@ -523,8 +524,6 @@ class TargetBlacklistTest(unittest.IsolatedAsyncioTestCase):
         self.temp_dir.cleanup()
 
     def _create_scheduler(self, config, nitter, sender):
-        config.setdefault("send_target_interval", 0)
-        config.setdefault("send_user_interval", 0)
         scheduler = NitterTweetScheduler(
             base._Owner(),
             context=None,
@@ -965,8 +964,6 @@ class TargetBlacklistTest(unittest.IsolatedAsyncioTestCase):
                     "enabled": True,
                 }
             ],
-            "send_target_interval": 0,
-            "send_user_interval": 0,
         }
         scans = base._SchedulerNitter(
             {

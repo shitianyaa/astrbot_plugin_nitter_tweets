@@ -159,9 +159,7 @@ class MediaService:
             )
             * 60
         )
-        self.timeout = clamp_float(
-            config_get(config, "media_timeout", 25.0), 5.0, 120.0
-        )
+        self.timeout = 25.0
         self.max_bytes = clamp_float(
             config_get(config, "media_max_size_mb", 25.0), 1.0, 200.0
         )

@@ -9,6 +9,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+import pytest
+
 from media_support.client import SchedulerFetchResult
 from scheduler import NitterTweetScheduler
 from shared import TweetItem, TweetMedia
@@ -463,6 +465,7 @@ class _PartialMergedDeliverySender(_Sender):
         return outcome
 
 
+@pytest.mark.usefixtures("no_scheduler_intervals")
 class SQLiteSchedulerCase(unittest.IsolatedAsyncioTestCase):
     """同一用例中的多个调度器共用临时数据库，便于模拟重启。"""
 
@@ -493,9 +496,6 @@ class SQLiteSchedulerCase(unittest.IsolatedAsyncioTestCase):
         sender=None,
         translator=None,
     ):
-        # Tests that exercise delivery waits can opt in with explicit intervals.
-        config.setdefault("send_target_interval", 0)
-        config.setdefault("send_user_interval", 0)
         scheduler = NitterTweetScheduler(
             _Owner(),
             context=None,

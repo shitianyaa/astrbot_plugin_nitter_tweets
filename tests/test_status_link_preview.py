@@ -337,7 +337,6 @@ async def test_force_media_ignores_global_disable_and_max_zero(tmp_path, monkeyp
         "send_image_attachments": False,
         "send_video_attachments": False,
         "max_media_per_tweet": 0,
-        "media_timeout": 5,
         "media_max_size_mb": 25,
     }
     service = MediaService(config)

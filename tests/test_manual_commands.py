@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import inspect
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock
@@ -13,7 +12,6 @@ from command_handlers import manual, manual_probe, manual_query
 from command_handlers.manual import ManualCommandMixin
 from config.compat import (
     resolve_hide_original_when_translated,
-    resolve_manual_send_interval,
     resolve_show_original_when_translated,
 )
 from main import NitterTweetsPlugin
@@ -568,76 +566,13 @@ def test_resolve_hide_uses_manual_policy():
     )
 
 
-def test_resolve_manual_send_interval_clamp():
-    assert resolve_manual_send_interval(_Cfg()) == 0.0
-    assert resolve_manual_send_interval(_Cfg({"manual_send_interval": 1.5})) == 1.5
-    assert (
-        resolve_manual_send_interval(_Cfg({"push": {"manual_send_interval": 99}}))
-        == 60.0
-    )
-    assert resolve_manual_send_interval(_Cfg({"manual_send_interval": -1})) == 0.0
-
-
 @pytest.mark.asyncio
-async def test_manual_sequential_sleeps_between_tweets(monkeypatch):
-    sleeps: list[float] = []
-
-    async def fake_sleep(seconds):
-        sleeps.append(float(seconds))
-
-    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+@pytest.mark.parametrize("show_original", [True, False])
+async def test_manual_global_hide_original_passed(show_original):
 
     class Host(ManualCommandMixin):
         def __init__(self):
-            self.config = _Cfg(
-                {
-                    "manual_send_interval": 1.25,
-                    "show_original_when_translated": True,
-                }
-            )
-            self.sender = MagicMock()
-            self.sender.should_merge_for_event = MagicMock(return_value=False)
-            self.sender.send = AsyncMock(return_value=True)
-            self.media = MagicMock()
-            self.media.cleanup_after_send = MagicMock()
-            self.translator = MagicMock()
-            self.translator.attach_translations = AsyncMock(return_value=None)
-
-        async def _prepare_manual_tweets(self, *args, **kwargs):
-            return []
-
-    host = Host()
-    tweets = [
-        SimpleNamespace(
-            text=f"t{i}",
-            link=f"https://x.com/u/status/{i}",
-            published="",
-            media=[],
-            translation="",
-            media_warnings=[],
-            ai_warnings=[],
-        )
-        for i in range(1, 4)
-    ]
-    event = MagicMock()
-    event.unified_msg_origin = "aiocqhttp:GroupMessage:1"
-
-    await host._send_tweets_response(event, "u", "https://nitter.example", tweets)
-
-    assert sleeps == [1.25, 1.25]
-    assert host.sender.send.await_count == 3
-    # hide_original forwarded (global show → False)
-    for call in host.sender.send.await_args_list:
-        assert call.kwargs.get("hide_original_when_translated") is False
-
-
-@pytest.mark.asyncio
-async def test_manual_global_hide_original_passed(monkeypatch):
-    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
-
-    class Host(ManualCommandMixin):
-        def __init__(self):
-            self.config = _Cfg({"show_original_when_translated": False})
+            self.config = _Cfg({"show_original_when_translated": show_original})
             self.sender = MagicMock()
             self.sender.should_merge_for_event = MagicMock(return_value=False)
             self.sender.send = AsyncMock(return_value=True)
@@ -648,19 +583,18 @@ async def test_manual_global_hide_original_passed(monkeypatch):
             return []
 
     host = Host()
-    tweet = SimpleNamespace(
-        text="hi",
-        link="https://x.com/u/status/1",
-        published="",
-        media=[],
-        translation="你好",
-        media_warnings=[],
-        ai_warnings=[],
-    )
+    tweets = [_make_tweet("u", str(i)) for i in range(1, 4)]
+    for tweet in tweets:
+        tweet.translation = "你好"
     event = MagicMock()
     event.unified_msg_origin = "telegram:GroupMessage:1"
-    await host._send_tweets_response(event, "u", "https://nitter.example", [tweet])
-    assert host.sender.send.await_args.kwargs["hide_original_when_translated"] is True
+    assert (
+        await host._send_tweets_response(event, "u", "https://nitter.example", tweets)
+        == 3
+    )
+    assert host.sender.send.await_count == 3
+    for call in host.sender.send.await_args_list:
+        assert call.kwargs["hide_original_when_translated"] is (not show_original)
 
 
 @pytest.mark.asyncio
@@ -770,8 +704,7 @@ async def test_manual_plain_fallback_sends_only_unconfirmed_suffix():
 
 
 @pytest.mark.asyncio
-async def test_manual_sequential_returns_confirmed_prefix_on_send_failure(monkeypatch):
-    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+async def test_manual_sequential_returns_confirmed_prefix_on_send_failure():
 
     class Host(ManualCommandMixin):
         def __init__(self):
@@ -813,8 +746,7 @@ async def test_manual_sequential_returns_confirmed_prefix_on_send_failure(monkey
 
 
 @pytest.mark.asyncio
-async def test_manual_none_send_result_remains_legacy_success(monkeypatch):
-    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+async def test_manual_none_send_result_remains_legacy_success():
 
     class Host(ManualCommandMixin):
         def __init__(self):

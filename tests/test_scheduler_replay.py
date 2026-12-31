@@ -35,9 +35,8 @@ MERGED = "aiocqhttp:GroupMessage:2"
 
 
 @pytest.fixture
-def scheduler(make_scheduler, monkeypatch):
+def scheduler(make_scheduler, monkeypatch, no_scheduler_intervals):
     config = {
-        "send_target_interval": 0,
         "merge_tweet_threshold": 2,
         "tweet_groups": [
             {
@@ -430,7 +429,6 @@ class SchedulerReplayTest(SQLiteSchedulerCase):
                     "translate_enabled": True,
                 }
             ],
-            "send_target_interval": 0,
         }
         scheduler = self._create_scheduler(config, nitter=nitter, sender=sender)
         scheduler.translator.attach_translations = AsyncMock(

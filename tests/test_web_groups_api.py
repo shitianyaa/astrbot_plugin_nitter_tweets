@@ -495,7 +495,7 @@ async def test_web_subscription_save_failure_restores_snapshot_and_skips_sync(
         "watch_users": ["@NASA", "bad name"],
         "push_targets": ["group:9"],
     }
-    data = {"push": {"tweet_groups": [group], "send_user_interval": 0}}
+    data = {"push": {"tweet_groups": [group], "merge_tweet_threshold": 3}}
     config = make_config(data, save_error=OSError("disk full")) if writable else data
     api = NitterWebAPI(make_subscription_plugin(config))
     before = deepcopy(dict(config))
