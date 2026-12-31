@@ -160,7 +160,12 @@ async def test_manual_cmd_tweet_pic_mix_fx_success(monkeypatch):
     await NitterTweetsPlugin.cmd_tweet_pic(host, event, "nasa", "5")
 
     mock_fx.fetch_user_timeline.assert_called_once_with(
-        "nasa", count=5, skip_plain_text=True, filter_reposts=True, max_pages=3
+        "nasa",
+        count=5,
+        skip_plain_text=True,
+        filter_reposts=True,
+        max_pages=3,
+        allow_partial_fallback=True,
     )
     mock_nitter.fetch_user.assert_not_called()
     assert len(logged_tasks) == 1
@@ -197,7 +202,12 @@ async def test_manual_cmd_tweet_pic_mix_fx_error_falls_back_to_nitter(monkeypatc
     await host._cmd_tweets_impl(event, "nasa", "5", is_media_only=True)
 
     mock_fx.fetch_user_timeline.assert_called_once_with(
-        "nasa", count=5, skip_plain_text=True, filter_reposts=True, max_pages=3
+        "nasa",
+        count=5,
+        skip_plain_text=True,
+        filter_reposts=True,
+        max_pages=3,
+        allow_partial_fallback=True,
     )
     mock_nitter.fetch_user.assert_called_once_with(
         "nasa", 5, filter_reposts=True, skip_plain_text=True
@@ -342,7 +352,12 @@ async def test_manual_cmd_tweets_respects_global_filter_reposts_disabled():
     await host._cmd_tweets_impl(event, "nasa", "5")
 
     mock_fx.fetch_user_timeline.assert_called_once_with(
-        "nasa", count=5, skip_plain_text=False, filter_reposts=False, max_pages=3
+        "nasa",
+        count=5,
+        skip_plain_text=False,
+        filter_reposts=False,
+        max_pages=3,
+        allow_partial_fallback=True,
     )
 
 
@@ -369,7 +384,12 @@ async def test_manual_cmd_tweet_pic_respects_global_filter_reposts_disabled():
     await host._cmd_tweets_impl(event, "nasa", "5", is_media_only=True)
 
     mock_fx.fetch_user_timeline.assert_called_once_with(
-        "nasa", count=5, skip_plain_text=True, filter_reposts=False, max_pages=3
+        "nasa",
+        count=5,
+        skip_plain_text=True,
+        filter_reposts=False,
+        max_pages=3,
+        allow_partial_fallback=True,
     )
     mock_nitter.fetch_user.assert_called_once_with(
         "nasa", 5, filter_reposts=False, skip_plain_text=True
@@ -405,6 +425,7 @@ async def test_manual_cmd_tweet_pic_video_mode_passes_media_filter_and_force_med
         skip_plain_text=True,
         filter_reposts=True,
         max_pages=3,
+        allow_partial_fallback=True,
         media_filter="video",
     )
     assert captured_kwargs.get("force_media") is True

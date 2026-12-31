@@ -6,10 +6,16 @@ import datetime as dt
 import json
 from typing import Any
 from urllib.error import HTTPError
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 from urllib.request import Request
 
 try:
+    from ..config import (
+        DEFAULT_FXTWITTER_BASE_URL,
+        config_get,
+        fetch_proxy_url,
+        normalize_fxtwitter_base_url,
+    )
     from ..shared.utils import (
         TweetItem,
         format_tweet_published,
@@ -18,16 +24,24 @@ try:
     from .status_resolve import (
         _candidates_from_fxtwitter,
         _extract_status_text,
+        _fx_status_url,
         _fx_username,
         _is_fxtwitter_repost,
         _media_from_fxtwitter,
         _quote_from_fxtwitter,
     )
 except ImportError:
+    from config import (
+        DEFAULT_FXTWITTER_BASE_URL,
+        config_get,
+        fetch_proxy_url,
+        normalize_fxtwitter_base_url,
+    )
     from media_support.network import build_request_headers, safe_urlopen
     from media_support.status_resolve import (
         _candidates_from_fxtwitter,
         _extract_status_text,
+        _fx_status_url,
         _fx_username,
         _is_fxtwitter_repost,
         _media_from_fxtwitter,
@@ -48,12 +62,15 @@ __all__ = [
     "logger",
 ]
 
-DEFAULT_FXTWITTER_BASE_URL = "https://api.fxtwitter.com"
 MAX_RESPONSE_BYTES = 5_000_000
 
 
 class FxTwitterError(RuntimeError):
     """Base exception for FxTwitter client errors."""
+
+    def __init__(self, message: str, *, http_status: int | None = None):
+        super().__init__(message)
+        self.http_status = http_status
 
 
 class FxTwitterNotFoundError(FxTwitterError):
@@ -70,28 +87,43 @@ class FxTwitterClient:
         *,
         proxy_url: str | None = None,
     ):
-        self.base_url = (base_url or DEFAULT_FXTWITTER_BASE_URL).rstrip("/")
+        try:
+            self.base_url = (
+                normalize_fxtwitter_base_url(base_url) or DEFAULT_FXTWITTER_BASE_URL
+            )
+        except ValueError:
+            # 保持启动和其他来源可用，非法配置不能落到默认官方站。
+            self.base_url = None
         self.timeout = timeout
         self.proxy_url = proxy_url
 
+    @classmethod
+    def from_config(cls, config, *, timeout: float = 15.0) -> FxTwitterClient:
+        return cls(
+            base_url=config_get(config, "fxtwitter_base_url", ""),
+            timeout=timeout,
+            proxy_url=fetch_proxy_url(config, "api"),
+        )
+
+    @staticmethod
+    def _http_error(status: int) -> FxTwitterError:
+        error = FxTwitterNotFoundError if status == 404 else FxTwitterError
+        return error(f"FxTwitter HTTP error {status}", http_status=status)
+
     def _fetch_json(self, url: str, *, timeout: float | None = None) -> dict[str, Any]:
         eff_timeout = self.timeout if timeout is None else timeout
-        request = Request(
-            url,
-            headers=build_request_headers(accept="application/json,text/plain,*/*"),
-            method="GET",
-        )
         try:
+            request = Request(
+                url,
+                headers=build_request_headers(accept="application/json,text/plain,*/*"),
+                method="GET",
+            )
             with safe_urlopen(
                 request, timeout=eff_timeout, proxy_url=self.proxy_url
             ) as response:
                 status = int(getattr(response, "status", 0) or 0)
-                if status == 404:
-                    raise FxTwitterNotFoundError(
-                        f"FxTwitter resource not found (404): {url}"
-                    )
                 if status >= 400:
-                    raise FxTwitterError(f"FxTwitter HTTP error {status}")
+                    raise self._http_error(status)
                 chunks: list[bytes] = []
                 total = 0
                 while True:
@@ -103,36 +135,30 @@ class FxTwitterClient:
                         raise FxTwitterError("FxTwitter response too large")
                     chunks.append(piece)
         except HTTPError as exc:
-            if exc.code == 404:
-                raise FxTwitterNotFoundError(
-                    f"FxTwitter resource not found (404): {url}"
-                ) from exc
-            raise FxTwitterError(
-                f"FxTwitter HTTP error {exc.code}: {exc.reason}"
-            ) from exc
+            raise self._http_error(exc.code) from None
         except FxTwitterError:
             raise
         except Exception as exc:
-            raise FxTwitterError(f"FxTwitter request failed: {exc}") from exc
+            raise FxTwitterError(
+                f"FxTwitter request failed: {type(exc).__name__}"
+            ) from None
 
         raw = b"".join(chunks)
         if not raw:
             raise FxTwitterError("empty response")
         try:
             data = json.loads(raw.decode("utf-8", errors="replace"))
-        except Exception as exc:
-            raise FxTwitterError(f"invalid json response: {exc}") from exc
+        except (ValueError, RecursionError):
+            raise FxTwitterError("invalid json response") from None
 
         if not isinstance(data, dict):
             raise FxTwitterError("invalid json object")
 
         code = data.get("code")
         if code == 404:
-            raise FxTwitterNotFoundError(
-                f"FxTwitter returned code 404: {data.get('message', '')}"
-            )
+            raise FxTwitterNotFoundError("FxTwitter returned code 404")
         if isinstance(code, int) and code >= 400:
-            raise FxTwitterError(f"FxTwitter error {code}: {data.get('message', '')}")
+            raise FxTwitterError(f"FxTwitter returned code {code}")
 
         return data
 
@@ -167,12 +193,6 @@ class FxTwitterClient:
         if not isinstance(tw, dict):
             return None
 
-        author = tw.get("author") if isinstance(tw.get("author"), dict) else {}
-        username = str(
-            author.get("screen_name") or author.get("username") or ""
-        ).lstrip("@")
-        status_id = str(tw.get("id") or tw.get("id_str") or "").strip()
-
         text = _extract_status_text(tw)
         media = _media_from_fxtwitter(tw)
         candidates = _candidates_from_fxtwitter(tw)
@@ -180,11 +200,9 @@ class FxTwitterClient:
         if not text and not media and not candidates and quote is None:
             return None
 
-        status_url = str(tw.get("url") or "").strip()
-        if not status_url and username and status_id:
-            status_url = f"https://x.com/{username}/status/{status_id}"
-        elif not status_url and status_id:
-            status_url = f"https://x.com/i/status/{status_id}"
+        status_url = _fx_status_url(tw)
+        if not status_url:
+            return None
 
         # Normalize published time
         raw_time = str(tw.get("created_at") or "").strip()
@@ -223,6 +241,8 @@ class FxTwitterClient:
         cursor: str | None = None,
         max_pages: int = 3,
         media_filter: str = "",
+        *,
+        allow_partial_fallback: bool = False,
     ) -> tuple[list[TweetItem], str | None]:
         clean_user = username.strip().lstrip("@")
         if not clean_user:
@@ -232,18 +252,16 @@ class FxTwitterClient:
         if target_count == 0:
             return [], None
 
+        if self.base_url is None:
+            raise FxTwitterError("fxtwitter_base_url 配置无效")
         mf = str(media_filter or "").strip().lower()
-        if mf == "video":
-            skip_plain_text = True
-        elif mf in ("image", "photo"):
-            skip_plain_text = True
-
-        # 转推守卫：仅当 skip_plain_text=True 且 filter_reposts=True 时允许调用 /media；
-        # 若 filter_reposts=False，必须调用 /statuses 并在本地过滤纯文本，防止转推媒体丢失；
-        if skip_plain_text and filter_reposts:
-            endpoint = f"{self.base_url}/2/profile/{clean_user}/media"
-        else:
-            endpoint = f"{self.base_url}/2/profile/{clean_user}/statuses"
+        skip_plain_text = skip_plain_text or mf in {"video", "image", "photo"}
+        # 保留转推时不能走媒体专线。
+        use_media = skip_plain_text and filter_reposts
+        profile = f"{self.base_url}/2/profile/{clean_user}"
+        endpoint = f"{profile}/media" if use_media else f"{profile}/statuses"
+        fallback = False
+        fallback_ids: set[str] = set()
 
         if skip_plain_text:
             per_page = max(20, min(target_count * 2, 100))
@@ -262,20 +280,30 @@ class FxTwitterClient:
             if current_cursor:
                 params["cursor"] = current_cursor
 
-            url = f"{endpoint}?{urlencode(params)}"
-            data = self._fetch_json(url)
+            try:
+                data = self._fetch_json(f"{endpoint}?{urlencode(params)}")
+            except FxTwitterError as exc:
+                if (
+                    not use_media
+                    or fallback
+                    or pages_fetched
+                    or cursor is not None
+                    or exc.http_status != 500
+                    or (urlsplit(self.base_url).hostname or "").rstrip(".").lower()
+                    == "api.fxtwitter.com"
+                ):
+                    raise
+                # 失败的媒体探测不消耗成功页预算，只切换本次调用。
+                endpoint = f"{profile}/statuses"
+                fallback = True
+                continue
             pages_fetched += 1
 
             last_cursor = self._extract_cursor(data)
             raw_results = self._extract_results(data)
-            if not raw_results:
+            cursor_stalled = bool(last_cursor and last_cursor == current_cursor)
+            if not raw_results and not fallback:
                 break
-
-            if not last_cursor or last_cursor == current_cursor:
-                cursor_stalled = True
-            elif current_cursor is None and last_cursor:
-                # 初始页（未传入游标）拿到的游标若非空，继续下一页循环时若需要可作为 current_cursor
-                pass
 
             for raw in raw_results:
                 tweet = self._tweet_from_payload(raw)
@@ -293,11 +321,26 @@ class FxTwitterClient:
                         continue
                 elif skip_plain_text and not tweet.media:
                     continue
+                # 同一媒体可能跨页重复，不能用重复项凑满降级结果。
+                if fallback:
+                    if tweet.status_id in fallback_ids:
+                        continue
+                    fallback_ids.add(tweet.status_id)
                 accumulated.append(tweet)
 
-            if cursor_stalled or len(accumulated) >= target_count:
+            if not last_cursor or cursor_stalled or len(accumulated) >= target_count:
                 break
             current_cursor = last_cursor
 
-        effective_cursor = None if (cursor_stalled or not last_cursor) else last_cursor
+        if fallback:
+            # 页数不足或游标未推进时，不能让订阅用部分结果建立或推进基线。
+            if (
+                not allow_partial_fallback
+                and len(accumulated) < target_count
+                and last_cursor
+            ):
+                raise FxTwitterError("FxTwitter 媒体降级后时间线扫描未完整")
+            return accumulated[:target_count], None
+
+        effective_cursor = None if cursor_stalled else last_cursor
         return accumulated[:target_count], effective_cursor

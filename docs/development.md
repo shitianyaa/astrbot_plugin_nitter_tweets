@@ -112,11 +112,11 @@ ruff --version
 | `test_maintenance_commands.py` | 暂停恢复、缓存与记录清理 |
 | `test_subscription_commands.py` | 订阅保存失败、订阅显示、检查结果和目标黑名单 |
 | `test_status_link_preview.py` | 链接校验、双源解析、群聊范围、仲裁与防抖 |
-| `test_fetch_routing.py` | 后端选择、FxTwitter 和回退路径 |
+| `test_fetch_routing.py` | 后端选择、Fx 基址前缀、媒体专线 HTTP 500 降级与游标边界 |
 | `test_nitter_rss.py` | RSS 解析、合并抓取、按账号补查、List RSS 和回退 |
 | `test_html_backend.py` | 页面分类、时间线解析、限流与轮换 |
 | `test_list_support.py` | List 标识与模板、HTML 游标、水位、面板编辑和导出 |
-| `test_network_http.py` | URL、HTTP 代理、请求头和重定向 |
+| `test_network_http.py` | URL、HTTP 代理、Fx 媒体补查基址、请求头和重定向 |
 | `test_media_service.py` | 候选、xdown、画质、下载限制、缓存租约和清理 |
 
 ### 翻译、渲染与投递
@@ -135,7 +135,7 @@ ruff --version
 | 文件 | 重点回归 |
 | --- | --- |
 | `test_scheduler_timing.py` | 时间槽、启停、恢复与检查控制 |
-| `test_scheduler_fetch_candidates.py` | 来源抓取、基线、候选归属、去重与组内额度 |
+| `test_scheduler_fetch_candidates.py` | Fx 降级截断后恢复、来源抓取、基线、候选归属、去重与组内额度 |
 | `test_scheduler_prepare_dispatch.py` | 准备失败、重试耗尽、分块结算、水位和清理 |
 | `test_scheduler_replay.py` | 单条与批量重推、并发防重和目标选择 |
 | `test_scheduler_list_delivery.py` | 列表的增量扫描、重建和投递 |

@@ -59,6 +59,27 @@ Schema 给出的初值是 `0`，当前迁移完成后为 `1`，与插件的发�
 聊天中的单条链接有[独立解析来源](#链接预览)。
 即使时间线选择了 `nitter`，链接解析仍可能访问外部服务。
 
+### 自建 FxTwitter
+
+在「抓取与查询」的 `basic.fxtwitter_base_url` 填一个 FxEmbed 或反向代理的 API 基址。
+留空使用 `https://api.fxtwitter.com`。这个地址用于博主时间线、链接预览及媒体补查中的 FxTwitter 请求。
+Nitter / Shitter 仍填在 `instances`，两项独立。
+
+| API 挂载位置 | 基址示例 |
+| --- | --- |
+| 域名根路径 | `https://api.example.com` |
+| Workers 的 `/api` | `https://example.workers.dev/api` |
+| 同一 Docker 网络 | `http://fxembed:8787/api` |
+| 多级反代 | `https://edge.example.org/fx/api` |
+
+请按实际挂载路径填写，插件保留前缀，自动拼接 `/2/profile/…` 或 `/用户名/status/编号`。
+使用 HTTP(S)，不要附加账号密码、查询参数或片段。管理员面板会明文显示该字段。
+保存并重载后生效。若要恢复官方地址，请清空字段并重载。
+
+自建请求失败时插件不会自动改用官方 FxTwitter。站点自身的 HTTP(S) 重定向仍会跟随。
+`mix` 可回退 Nitter，链接预览仍可尝试 VxTwitter。代理范围 `api` 和 `all` **也会代理内网基址**，
+请确认代理能访问容器服务名。需要使用原有网络访问时，可选 `off` 或 `nitter`。
+
 ### 数量与冷却
 
 | `basic` 字段 | 默认值 | 用途 |
@@ -168,7 +189,7 @@ Linux 上如果没有宿主机别名，可配置相应的网关映射，或使�
 优先源报错或未解析出推文时尝试另一源。显式代理配置错误会直接结束解析。
 两者均失败时，可在诊断日志中查看来源尝试和 HTTP 错误。
 
-单条链接向 `api.fxtwitter.com` 或 `api.vxtwitter.com` 发起 JSON GET 请求，单次默认超时 20 秒。
+单条链接向[配置的 FxTwitter 基址](#自建-fxtwitter)或 `api.vxtwitter.com` 发起 JSON GET 请求，单次默认超时 20 秒。
 两条解析路径使用同一组请求头。
 
 | 请求头 | 单条链接解析的值 |

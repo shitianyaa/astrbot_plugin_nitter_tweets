@@ -27,6 +27,7 @@ try:
     )
     from .reader import (
         CONFIG_GROUP_BY_KEY,
+        DEFAULT_FXTWITTER_BASE_URL,
         DEFAULT_MAX_VIDEO_DURATION_MINUTES,
         MEDIA_ONLY_MODES,
         config_get,
@@ -34,6 +35,7 @@ try:
         configured_merge_tweet_threshold,
         fetch_proxy_url,
         media_only_unavailable_reason,
+        normalize_fxtwitter_base_url,
         parse_config_bool,
         resolve_hide_original_when_translated,
         resolve_manual_send_interval,
@@ -70,6 +72,7 @@ except ImportError:
     )
     from config.reader import (
         CONFIG_GROUP_BY_KEY,
+        DEFAULT_FXTWITTER_BASE_URL,
         DEFAULT_MAX_VIDEO_DURATION_MINUTES,
         MEDIA_ONLY_MODES,
         config_get,
@@ -77,6 +80,7 @@ except ImportError:
         configured_merge_tweet_threshold,
         fetch_proxy_url,
         media_only_unavailable_reason,
+        normalize_fxtwitter_base_url,
         parse_config_bool,
         resolve_hide_original_when_translated,
         resolve_manual_send_interval,
@@ -91,6 +95,7 @@ __all__ = [
     "CONFIG_GROUP_BY_KEY",
     "CONFIG_VERSION_KEY",
     "CURRENT_CONFIG_VERSION",
+    "DEFAULT_FXTWITTER_BASE_URL",
     "DEFAULT_MAX_VIDEO_DURATION_MINUTES",
     "IGNORED_TWEET_GROUP_CONFIG_KEYS",
     "MEDIA_ONLY_MODES",
@@ -112,6 +117,7 @@ __all__ = [
     "fetch_proxy_url",
     "media_only_unavailable_reason",
     "migrate_plugin_config",
+    "normalize_fxtwitter_base_url",
     "parse_config_bool",
     "resolve_hide_original_when_translated",
     "resolve_manual_send_interval",

@@ -2,10 +2,17 @@
 
 from __future__ import annotations
 
+try:
+    from ..shared.http_url import UnsafeUrlError, validate_http_url
+except ImportError:
+    from shared.http_url import UnsafeUrlError, validate_http_url
+
+DEFAULT_FXTWITTER_BASE_URL = "https://api.fxtwitter.com"
 DEFAULT_MAX_VIDEO_DURATION_MINUTES = 8.0
 
 CONFIG_GROUP_BY_KEY = {
     "instances": "basic",
+    "fxtwitter_base_url": "basic",
     "default_limit": "basic",
     "request_timeout": "basic",
     "cooldown_seconds": "basic",
@@ -65,6 +72,21 @@ def config_set(config, key: str, value) -> None:
         group = {}
     group[key] = value
     config[group_name] = group
+
+
+def normalize_fxtwitter_base_url(value: object) -> str:
+    """空字符串表示默认站。仅在校验通过后移除尾斜杠，保留反代路径。"""
+    if not isinstance(value, str):
+        raise ValueError("FxTwitter API 基址需要字符串")
+    text = value.strip()
+    if not text:
+        return ""
+    if "?" in text or "#" in text:
+        raise ValueError("FxTwitter API 基址不能包含查询参数或片段")
+    try:
+        return validate_http_url(text).rstrip("/")
+    except UnsafeUrlError:
+        raise ValueError("请填写有效的 HTTP(S) API 基址，不能带账号密码") from None
 
 
 def fetch_proxy_url(config, source: str) -> str | None:

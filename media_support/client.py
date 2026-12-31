@@ -144,9 +144,7 @@ class NitterClient:
         # In-memory instance scores; NitterService shares this book with HTML.
         self.host_scores = HostScoreBook()
         self.proxy_url = fetch_proxy_url(config, "nitter")
-        self.fxtwitter = FxTwitterClient(
-            timeout=self.timeout, proxy_url=fetch_proxy_url(config, "api")
-        )
+        self.fxtwitter = FxTwitterClient.from_config(config, timeout=self.timeout)
         # S2=A: set only for one check/command via begin_run_host_skip().
         # Context-local state prevents overlapping manual and scheduled tasks
         # from marking one another's mirror set.  A property below preserves

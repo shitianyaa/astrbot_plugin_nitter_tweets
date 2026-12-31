@@ -8,7 +8,7 @@ from contextlib import closing
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from astrbot.core.config.astrbot_config import AstrBotConfig
@@ -282,6 +282,7 @@ def test_supported_settings_survive_cleanup_startup_and_reload(version, load_con
         for key in ("basic", "push", "media", "ai_translation")
     }
     expected[CONFIG_VERSION_KEY] = 0
+    expected["basic"]["fxtwitter_base_url"] = ""
     if version == "v2.5.0":
         assert expected["ai_translation"].pop("translate_max_chars") == 1234
         assert "translate_max_chars" not in config["ai_translation"]
@@ -667,6 +668,7 @@ async def test_plugin_startup_migrates_once_without_clearing_media_cache(
     monkeypatch, make_config, fail_save
 ):
     config = make_config(
+        basic={"fxtwitter_base_url": "https://private.example/key?bad"},
         push={"tweet_groups": [{"enabled": True, "interval_check_enabled": True}]},
         save_error=OSError("disk full") if fail_save else None,
     )
@@ -682,7 +684,6 @@ async def test_plugin_startup_migrates_once_without_clearing_media_cache(
     media = Mock()
     monkeypatch.setattr(main, "MediaService", Mock(return_value=media))
     for service in (
-        "FxTwitterClient",
         "TweetSender",
         "TweetTranslator",
         "NitterWebAPI",
@@ -692,7 +693,13 @@ async def test_plugin_startup_migrates_once_without_clearing_media_cache(
     loop = AsyncMock()
     monkeypatch.setattr(main.NitterTweetScheduler, "_loop", loop)
 
-    plugin = main.NitterTweetsPlugin(SimpleNamespace(), config)
+    with patch.object(main, "safe_block_log") as log:
+        plugin = main.NitterTweetsPlugin(SimpleNamespace(), config)
+    assert plugin.fxtwitter.base_url is None
+    warnings = [
+        str(call) for call in log.call_args_list if "fxtwitter_base_url" in str(call)
+    ]
+    assert len(warnings) == 1 and "private.example" not in warnings[0]
     migrate.assert_called_once_with(config)
     media.clear_cache.assert_not_called()
     assert config.save_calls == 1

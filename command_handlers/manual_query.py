@@ -163,6 +163,7 @@ async def _cmd_tweets_impl(
                 "skip_plain_text": is_media_only,
                 "filter_reposts": effective_filter_reposts,
                 "max_pages": effective_max_pages,
+                "allow_partial_fallback": True,
             }
             if media_filter:
                 fetch_kw["media_filter"] = media_filter

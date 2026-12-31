@@ -485,10 +485,33 @@ def test_deleted_instance_fields_are_not_migrated_or_removed():
     assert config["basic"] == before["basic"]
 
 
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("   ", ""),
+        ("https://api.example.org/", "https://api.example.org"),
+        (" http://fxembed:8787/api/ ", "http://fxembed:8787/api"),
+        ("https://[::1]:8080/Key%2FAb/api///", "https://[::1]:8080/Key%2FAb/api"),
+    ],
+)
+def test_fx_base_url_preserves_prefix_without_writing_config(
+    make_config, raw, expected
+):
+    config = make_config(
+        _config_version=CURRENT_CONFIG_VERSION, basic={"fxtwitter_base_url": raw}
+    )
+    before = deepcopy(dict(config))
+    assert config_api.normalize_fxtwitter_base_url(raw) == expected
+    client = NitterClient(config).fxtwitter
+    assert client.base_url == (expected or config_api.DEFAULT_FXTWITTER_BASE_URL)
+    assert config == before and config.save_calls == 0
+
+
 def test_schema_exposes_only_instances():
     schema = json.loads((ROOT / "_conf_schema.json").read_text(encoding="utf-8"))
     basic = schema["basic"]["items"]
     assert basic["instances"]["default"] == []
+    assert basic["fxtwitter_base_url"]["default"] == ""
     for key in (
         "storage_backend",
         "search_instances",

@@ -13,13 +13,19 @@
           "nitter",
           "fx"
         ],
-        "hint": "mix（推荐）：优先走 FxTwitter，失败时回退自建 Nitter；nitter：全程使用自建 Nitter；fx：仅使用 FxTwitter。List 分组固定走自建 Nitter。仅 Nitter 抓取时，新推文缺少敏感标记，无法按敏感标记过滤。"
+        "hint": "mix（推荐）优先走 FxTwitter，失败时回退自建 Nitter / Shitter。nitter 仅使用自建 Nitter / Shitter，fx 仅使用 FxTwitter。List 分组固定走自建 Nitter / Shitter。仅 Nitter 抓取时，新推文缺少敏感标记，无法按敏感标记过滤。"
       },
       "instances": {
-        "description": "自建 Nitter 地址",
+        "description": "自建 Nitter / Shitter 地址",
         "type": "list",
         "default": [],
         "hint": "每行填一个自建 Nitter 或 Shitter 地址（不要填公共站）。同 Docker 网络可填 http://nitter:8080；注意容器里的 127.0.0.1 指的是容器自己。如果带访问密钥，填到密钥路径为止（如 http://nitter:8080/my-key），不要附带用户名或 /rss。"
+      },
+      "fxtwitter_base_url": {
+        "description": "FxTwitter API 基址",
+        "type": "string",
+        "default": "",
+        "hint": "留空使用 https://api.fxtwitter.com。自建 FxEmbed 或反代请填完整 API 基址，如 https://api.example.com 或 http://fxembed:8787/api。保留路径前缀，不要追加 /2、具体接口、查询参数或片段。自建失败不会自动切回官方。代理范围 api、all 也会代理内网地址。"
       },
       "filter_reposts_enabled": {
         "description": "手动查询过滤转推",

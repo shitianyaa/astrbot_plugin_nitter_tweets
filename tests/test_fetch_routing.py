@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import threading
 import time
 from types import SimpleNamespace
@@ -110,6 +111,7 @@ def test_client_timeout_proxy_and_cache(backend, expected_timeout):
             "fetch_backend": backend,
             "http_proxy_scope": "api",
             "http_proxy_url": "http://proxy.example:8080",
+            "fxtwitter_base_url": "https://test.example/Key%2FAb/api/",
         }
     }
     nitter = NitterClient({"request_timeout": 23})
@@ -127,6 +129,7 @@ def test_client_timeout_proxy_and_cache(backend, expected_timeout):
     assert client.timeout == 15
     assert client.proxy_url == scheduled.proxy_url
     assert client is manual.fxtwitter
+    assert client.base_url == scheduled.base_url == "https://test.example/Key%2FAb/api"
 
 
 # 后端切换与增量回退
@@ -735,10 +738,17 @@ async def test_scheduler_fetch_passes_configured_html_max_pages():
 # FxTwitter 客户端
 
 
-def test_fx_timeline_and_status_preserve_quote_and_reposter():
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://twitter.com/author/status/20?s=1",
+        "http://fx:8787/key/api/author/status/20",
+    ],
+)
+def test_fx_timeline_and_status_preserve_quote_and_reposter(url):
     payload = {
         "id": "20",
-        "url": "https://x.com/author/status/20",
+        "url": url,
         "author": {"screen_name": "author"},
         "text": "",
         "reposted_by": {"screen_name": "reader"},
@@ -756,7 +766,7 @@ def test_fx_timeline_and_status_preserve_quote_and_reposter():
     ):
         assert tweet is not None
         assert tweet.is_retweet and tweet.reposted_by == "reader"
-        assert tweet.x_url == "https://x.com/author/status/20"
+        assert tweet.link == tweet.x_url == "https://x.com/author/status/20"
         assert not tweet.media
         assert tweet.quote is not None
         assert tweet.quote.username == "quoted"
@@ -801,6 +811,113 @@ class TestFxTwitterClientRoutesAndGuards:
     def test_default_base_url(self):
         client = FxTwitterClient()
         assert client.base_url == DEFAULT_FXTWITTER_BASE_URL
+
+    @pytest.mark.parametrize("http_error", [True, False])
+    def test_self_hosted_media_500_uses_same_site_and_filters(
+        self, monkeypatch, http_error
+    ):
+        base = "https://edge.example/Key%2FAb/api"
+        client = FxTwitterClient(base + "/")
+        urls = []
+        photo = {"all": [{"type": "photo", "url": "https://pbs.twimg.com/p.jpg"}]}
+        data = {
+            "results": [
+                {"id": "1", "text": "plain"},
+                {"id": "2", "quote": {"text": "quoted", "media": photo}},
+                {"id": "3", "media": photo, "reposted_by": {"screen_name": "reader"}},
+                {"id": "4", "media": photo, "possibly_sensitive": True},
+            ],
+            "cursor": "more",
+        }
+
+        def open_url(req, **kwargs):
+            urls.append(req.full_url)
+            if len(urls) == 1:
+                if http_error:
+                    raise HTTPError(req.full_url, 500, "private", {}, None)
+                return _make_response(b"", 500)
+            return _make_response(json.dumps(data).encode())
+
+        monkeypatch.setattr("media_support.fxtwitter_client.safe_urlopen", open_url)
+        tweets, cursor = client.fetch_user_timeline(
+            "u", count=1, media_filter="image", max_pages=1
+        )
+        assert [t.status_id for t in tweets] == ["4"]
+        assert tweets[0].possibly_sensitive and cursor is None
+        assert urls == [
+            f"{base}/2/profile/u/{endpoint}?count=20"
+            for endpoint in ("media", "statuses")
+        ]
+        client.fetch_user_timeline("u", count=1, skip_plain_text=True)
+        assert urls[-1] == urls[0]
+
+    @pytest.mark.parametrize(
+        ("base", "cursor", "error", "expected"),
+        [
+            ("https://API.FXTWITTER.COM./", None, 500, 1),
+            ("http://fx/api", "resume", 500, 1),
+            ("http://fx/api", None, 503, 1),
+            ("http://fx/api", None, 200, 1),
+            ("http://fx/api", None, 500, 2),
+        ],
+    )
+    def test_media_http_failure_boundaries(
+        self, monkeypatch, base, cursor, error, expected
+    ):
+        private = b'{"code":500,"message":"private site path"}'
+        request = MagicMock(side_effect=lambda *a, **kw: _make_response(private, error))
+        monkeypatch.setattr("media_support.fxtwitter_client.safe_urlopen", request)
+        with pytest.raises(FxTwitterError) as raised:
+            FxTwitterClient(base).fetch_user_timeline(
+                "u", cursor=cursor, skip_plain_text=True
+            )
+        assert raised.value.http_status == (error if error != 200 else None)
+        assert "private" not in str(raised.value)
+        assert request.call_count == expected
+
+    def test_only_first_page_can_switch_and_only_manual_can_accept_partial_media(
+        self, monkeypatch
+    ):
+        client = FxTwitterClient("http://fx/api")
+        first = {"results": [{"id": "1", "text": "post"}], "cursor": "more"}
+        media = {
+            "id": "2",
+            "media": {"all": [{"type": "photo", "url": "https://pbs.twimg.com/2.jpg"}]},
+        }
+        failure = FxTwitterError("HTTP 500", http_status=500)
+        fetch = MagicMock(side_effect=[first, failure])
+        monkeypatch.setattr(client, "_fetch_json", fetch)
+        with pytest.raises(FxTwitterError, match="500"):
+            client.fetch_user_timeline("u", skip_plain_text=True)
+        assert fetch.call_count == 2 and "/media?" in fetch.call_args.args[0]
+
+        for partial in (False, True):
+            fetch.side_effect = [
+                failure,
+                first,
+                {"results": [media, media], "cursor": "more"},
+            ]
+            if partial:
+                tweets, cursor = client.fetch_user_timeline(
+                    "u", count=2, skip_plain_text=True, allow_partial_fallback=True
+                )
+                assert [t.status_id for t in tweets] == ["2"] and cursor is None
+            else:
+                with pytest.raises(FxTwitterError, match="扫描未完整"):
+                    client.fetch_user_timeline("u", count=2, skip_plain_text=True)
+            assert (
+                "/statuses?" in fetch.call_args.args[0]
+                and "cursor=more" in fetch.call_args.args[0]
+            )
+
+    def test_invalid_base_url_never_sends_timeline_request(self, monkeypatch):
+        request = MagicMock()
+        monkeypatch.setattr("media_support.fxtwitter_client.safe_urlopen", request)
+        for raw in (None, "/", "https://example.com/api#fragment"):
+            client = FxTwitterClient.from_config({"basic": {"fxtwitter_base_url": raw}})
+            with pytest.raises(FxTwitterError, match="fxtwitter_base_url"):
+                client.fetch_user_timeline("u")
+        request.assert_not_called()
 
     def test_user_timeline_routing_plain_reposts_true(self, monkeypatch):
         """skip_plain_text=False, filter_reposts=True -> calls /statuses, filters retweets."""

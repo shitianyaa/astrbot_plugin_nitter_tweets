@@ -15,6 +15,7 @@ import pytest
 
 from media_support import merged_rss
 from media_support.client import SchedulerFetchResult
+from media_support.fxtwitter_client import FxTwitterClient, FxTwitterError
 from scheduler.candidates import CandidateStage
 from scheduler.config import SchedulerConfigReader
 from scheduler.fetch import SchedulerFetcher
@@ -414,6 +415,48 @@ async def test_cancel_between_sources_leaves_discovered_tweets_pending(scheduler
 
 
 class SchedulerCandidatesTest(SQLiteSchedulerCase):
+    async def test_truncated_fx_media_fallback_keeps_first_baseline_pending(self):
+        config = {
+            "basic": {
+                "fetch_backend": "fx",
+                "fxtwitter_base_url": "http://fx:8787/api",
+                "html_max_pages": 1,
+            },
+            "tweet_groups": [
+                {
+                    "group_id": "default",
+                    "watch_users": ["alice"],
+                    "filter_plain_text_enabled": True,
+                    "filter_reposts_enabled": True,
+                    "push_targets": ["telegram:FriendMessage:1"],
+                }
+            ],
+        }
+        scheduler = self._create_scheduler(config)
+        scheduler.fxtwitter = FxTwitterClient.from_config(config)
+        photo = {"type": "photo", "url": "https://pbs.twimg.com/old.jpg"}
+        pages = [
+            FxTwitterError("HTTP 500", http_status=500),
+            {"results": [{"id": "101", "text": "plain"}], "cursor": "older"},
+            {"results": [{"id": "100", "media": {"all": [photo]}}]},
+        ]
+        with patch.object(
+            scheduler.fxtwitter, "_fetch_json", side_effect=pages
+        ) as fetch:
+            first = await scheduler.run_check(reason="first")
+            self.assertIn("alice", first.failed_users)
+            self.assertNotIn(
+                "alice", await scheduler.storage.get_group_scan_watermarks("default")
+            )
+            second = await scheduler.run_check(reason="recovered")
+        self.assertEqual(fetch.call_count, 3)
+        self.assertEqual(second.new_tweet_count, 0)
+        self.assertEqual(
+            await scheduler.storage.get_group_scan_watermarks("default"),
+            {"alice": ["100"]},
+        )
+        self.assertFalse(scheduler.sender.sent)
+
     async def test_blogger_sensitive_filter_is_group_scoped_before_preparation_and_quota(
         self,
     ):

@@ -61,7 +61,7 @@ def test_schema_renders_groups_only_with_values():
     assert [item["key"] for item in basic["items"][:3]] == [
         "fetch_backend",
         "instances",
-        "filter_reposts_enabled",
+        "fxtwitter_base_url",
     ]
     by_key = {i["key"]: i for i in basic["items"]}
     # 值:分组值优先于 schema default
@@ -172,6 +172,13 @@ async def test_writable_policy_matches_schema_even_if_dedicated_fields_become_vi
 @pytest.mark.parametrize(
     "key,value",
     [
+        ("fxtwitter_base_url", None),
+        ("fxtwitter_base_url", False),
+        ("fxtwitter_base_url", "/"),
+        ("fxtwitter_base_url", "https://example.org/api?"),
+        ("fxtwitter_base_url", "https://example.org/#"),
+        ("fxtwitter_base_url", "http://a:b@example.org/api"),
+        ("fxtwitter_base_url", "ftp://example.org"),
         ("instances", ["ok", {"url": "invalid"}]),
         ("instances", [["nested"]]),
         ("link_preview_groups", [True]),
@@ -229,6 +236,22 @@ async def test_config_round_trips_numeric_boundaries_and_multiline_list(make_con
     )
     assert result["values"] == {**changes, "link_preview_groups": ["12", "34"]}
     assert config.saved == 1
+
+
+@pytest.mark.asyncio
+async def test_fx_api_prefix_can_be_saved_displayed_and_cleared(make_config):
+    config = make_config()
+    host = _Host(config)
+    key = "fxtwitter_base_url"
+    for value, expected in [
+        (" http://fxembed:8787/p/api/ ", "http://fxembed:8787/p/api"),
+        ("", ""),
+    ]:
+        result = await host.update_config_item({"key": key, "value": value})
+        assert result["value"] == config["basic"][key] == expected
+        items = (await host.build_config_schema())["groups"][0]["items"]
+        assert next(i for i in items if i["key"] == key)["value"] == expected
+    assert config.save_calls == 2
 
 
 def test_missing_save_config_never_reports_success_or_leaves_new_groups():

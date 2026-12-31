@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import time
+import traceback
+from urllib.error import HTTPError
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -10,6 +12,7 @@ import pytest
 
 from command_handlers.manual import ManualCommandMixin
 from media_support.client import NitterClient
+from media_support.fxtwitter_client import FxTwitterClient, FxTwitterError
 from media_support.html_backend.parser import parse_timeline_html
 from media_support.status_link import StatusLink
 from media_support.status_resolve import _tweet_from_fx
@@ -28,6 +31,25 @@ from shared.observability import (
 from shared.utils import format_tweet_published
 
 # 日志脱敏与任务摘要
+
+
+@pytest.mark.parametrize("stage", ["request", "http", "network"])
+def test_fx_errors_do_not_expose_private_base_or_response_reason(monkeypatch, stage):
+    base = "http://internal.test:8787/private-key/api"
+
+    def fail(*args, **kwargs):
+        if stage == "http":
+            raise HTTPError(base, 404, "private-key", {}, None)
+        raise ValueError("internal.test:8787/private-key")
+
+    target = "Request" if stage == "request" else "safe_urlopen"
+    monkeypatch.setattr(f"media_support.fxtwitter_client.{target}", fail)
+    with pytest.raises(FxTwitterError) as caught:
+        FxTwitterClient(base).fetch_user_timeline("u")
+    visible = "".join(traceback.format_exception(caught.value))
+    assert "internal.test" not in visible and "private-key" not in visible
+    if stage == "http":
+        assert caught.value.http_status == 404 and "404" in str(caught.value)
 
 
 def test_format_elapsed_converts_ms_and_seconds():

@@ -22,7 +22,6 @@ try:
     from .config import (
         config_get,
         config_upgrade_pending,
-        fetch_proxy_url,
         migrate_plugin_config,
         parse_config_bool,
     )
@@ -45,7 +44,6 @@ except ImportError:
     from config import (
         config_get,
         config_upgrade_pending,
-        fetch_proxy_url,
         migrate_plugin_config,
         parse_config_bool,
     )
@@ -78,7 +76,12 @@ class NitterTweetsPlugin(
         self.config = config
         migrate_plugin_config(self.config)
         self.nitter = NitterService(config, session_dir=self._html_session_dir())
-        self.fxtwitter = FxTwitterClient(proxy_url=fetch_proxy_url(config, "api"))
+        self.fxtwitter = FxTwitterClient.from_config(config)
+        if self.fxtwitter.base_url is None:
+            safe_block_log(
+                "warning",
+                "[NitterTweets] fxtwitter_base_url 配置无效，已停用 FxTwitter 请求，请修正基址或留空后重载插件。",
+            )
         for key, values in self.nitter.ignored_legacy_instances.items():
             labels = ", ".join(self._instance_log_label(value) for value in values)
             safe_block_log(

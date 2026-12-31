@@ -5,11 +5,11 @@ from __future__ import annotations
 from typing import Literal
 
 try:
-    from ..config import config_get, fetch_proxy_url
+    from ..config import config_get
     from .client import NitterClient
     from .fxtwitter_client import FxTwitterClient
 except ImportError:
-    from config import config_get, fetch_proxy_url
+    from config import config_get
     from media_support.client import NitterClient
     from media_support.fxtwitter_client import FxTwitterClient
 
@@ -63,13 +63,12 @@ def resolve_fxtwitter_client(
         if not raw_backend or not backend_uses_fx(raw_backend):
             return None
 
-    proxy_url = fetch_proxy_url(config, "api")
     if source == "scheduler" and backend != "fx" and has_nitter_client:
-        client = FxTwitterClient(
-            timeout=getattr(nitter, "timeout", 15.0), proxy_url=proxy_url
+        client = FxTwitterClient.from_config(
+            config, timeout=getattr(nitter, "timeout", 15.0)
         )
     else:
-        client = FxTwitterClient(proxy_url=proxy_url)
+        client = FxTwitterClient.from_config(config)
     if cache_on_host:
         host.fxtwitter = client
     return client

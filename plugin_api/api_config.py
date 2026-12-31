@@ -13,9 +13,9 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from ..config.compat import config_get
+    from ..config.compat import config_get, normalize_fxtwitter_base_url
 except ImportError:
-    from config.compat import config_get
+    from config.compat import config_get, normalize_fxtwitter_base_url
 
 try:
     from ..shared.observability import (
@@ -291,6 +291,8 @@ def _provider_entry(provider: Any) -> dict[str, Any] | None:
 def _coerce_config_value(
     item_type: str, raw: Any, item_schema: dict[str, Any], *, key: str = ""
 ) -> Any:
+    if key == "fxtwitter_base_url":
+        return normalize_fxtwitter_base_url(raw)
     if item_type == "bool":
         if isinstance(raw, bool):
             return raw
