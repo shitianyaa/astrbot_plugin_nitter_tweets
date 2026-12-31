@@ -759,6 +759,38 @@ PREFIX = "/astrbot_plugin_nitter_tweets/web/"
 
 
 @pytest.mark.asyncio
+async def test_target_sessions_returns_only_selectable_umos_and_names(
+    dashboard, tmp_path
+):
+    from astrbot.core.db.sqlite import SQLiteDatabase
+
+    api, client = dashboard
+    path = PREFIX + "targets/sessions"
+    unavailable = await (await client.get(path)).get_json()
+    assert not unavailable["success"] and "已知会话" in unavailable["error"]
+    db = SQLiteDatabase(str(tmp_path / "sessions.db"))
+    api.plugin.context = SimpleNamespace(get_db=lambda: db)
+    try:
+        await db.initialize()
+        assert (await (await client.get(path)).get_json())["sessions"] == []
+        group = "bot:GroupMessage:123"
+        private = "other:FriendMessage:room:server"
+        await db.upsert_umo_alias(group, "owner", "航天群", "工作群")
+        await db.upsert_umo_sender(group, "sender", "敏感昵称")
+        await db.upsert_umo_sender(private, "sender", "敏感昵称")
+        for invalid in ("bad", "bot:OtherMessage:123", "bot:GroupMessage:"):
+            await db.upsert_umo_alias(invalid, "owner", "无效", None)
+        result = await (await client.get(path)).get_json()
+        assert result["success"]
+        assert sorted(result["sessions"], key=lambda row: row["umo"]) == [
+            {"umo": group, "alias": "工作群", "name": "航天群"},
+            {"umo": private, "alias": "", "name": ""},
+        ]
+    finally:
+        await db.engine.dispose()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "path,action",
     [

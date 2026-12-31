@@ -67,8 +67,9 @@
       "link_preview_groups": {
         "description": "群聊解析名单",
         "type": "list",
+        "_special": "umo",
         "default": [],
-        "hint": "每行填写一个群号或 /sid 返回的完整群聊 UMO。群号会匹配不同平台的同号群，完整 UMO 仅匹配指定会话。切换模式保留名单。"
+        "hint": "可多选 AstrBot 已知群聊。仅对群聊生效，切换模式保留名单；已有纯群号配置继续兼容。"
       },
       "link_preview_preferred_source": {
         "description": "自动解析优先来源",
@@ -148,8 +149,9 @@
               "push_targets": {
                 "description": "推送目标",
                 "type": "list",
+                "_special": "umo",
                 "default": [],
-                "hint": "在目标群或私聊发一次 /sid，把返回的整串内容复制过来，每行一个。"
+                "hint": "可多选 AstrBot 已知群聊或私聊。"
               },
               "check_interval_minutes": {
                 "description": "检查间隔（分钟）",
@@ -282,8 +284,9 @@
               "push_targets": {
                 "description": "推送目标",
                 "type": "list",
+                "_special": "umo",
                 "default": [],
-                "hint": "在目标群或私聊发一次 /sid，把返回的整串内容复制过来，每行一个。"
+                "hint": "可多选 AstrBot 已知群聊或私聊。"
               },
               "check_interval_minutes": {
                 "description": "检查间隔（分钟）",

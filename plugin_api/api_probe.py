@@ -1,4 +1,4 @@
-"""推送目标探测与镜像连通性测试。
+"""推送目标选择、探测与镜像连通性测试。
 
 `NitterWebAPI` 的 mixin：只通过 `self` 协作，不 import 宿主类。
 """
@@ -16,11 +16,13 @@ try:
     from ..media_support.network import UnsafeUrlError, validate_http_url
     from ..scheduler import ScheduleGroup
     from ..shared import normalize_username
+    from ..shared.observability import safe_block_log
 except ImportError:
     from delivery import PlatformResolver, parse_umo
     from media_support.network import UnsafeUrlError, validate_http_url
     from scheduler import ScheduleGroup
     from shared import normalize_username
+    from shared.observability import safe_block_log
 
 
 def _instance_log_label(value: str) -> str:
@@ -38,6 +40,45 @@ def _instance_log_label(value: str) -> str:
 
 class WebAPIProbeMixin:
     """targets / mirror 探测。"""
+
+    async def list_target_sessions(self) -> dict[str, Any]:
+        """只在打开选择器时读取宿主已知会话，不返回发送者或消息内容。"""
+        try:
+            # 旧版宿主可能没有此服务，延迟导入以保留手动填写和其他面板功能。
+            from astrbot.dashboard.services.session_management_service import (
+                SessionManagementService,
+            )
+
+            # list_active_umos 只使用数据库，不启动或接管宿主生命周期。
+            service = SessionManagementService(None, self.plugin.context.get_db())
+            data = await service.list_active_umos()
+        except Exception as exc:
+            safe_block_log(
+                "warning",
+                f"[NitterTweets] 无法读取已知会话: {type(exc).__name__}",
+            )
+            return self._error(
+                "无法读取 AstrBot 已知会话，请确认 AstrBot 版本支持会话列表后重试"
+            )
+
+        sessions = []
+        for item in data.get("umo_infos", []):
+            umo = item.get("umo", "")
+            platform, kind, session = parse_umo(umo)
+            if (
+                not platform
+                or not session
+                or kind not in {"GroupMessage", "FriendMessage"}
+            ):
+                continue
+            sessions.append(
+                {
+                    "umo": umo,
+                    "alias": item.get("user_alias") or "",
+                    "name": item.get("auto_name") or "",
+                }
+            )
+        return self._ok(sessions=sessions)
 
     async def probe_targets(self, data: dict[str, Any]) -> dict[str, Any]:
         group_id = self._data_text(data, "group_id")
@@ -78,7 +119,7 @@ class WebAPIProbeMixin:
             return {
                 "umo": target_umo,
                 "valid": False,
-                "error": "推送目标必须是 /sid 返回的完整 UMO：platform:MessageType:session_id",
+                "error": "推送目标必须是完整 UMO：platform:MessageType:session_id",
                 "platform_id": platform_id,
                 "message_type": message_type,
                 "session_id": session_id,

@@ -216,6 +216,8 @@ def test_group_templates_share_field_order_and_complete_definitions():
     }
     for kind, source in GROUP_SOURCES.items():
         items = templates[kind]["items"]
+        assert items["push_targets"]["type"] == "list"
+        assert items["push_targets"]["_special"] == "umo"
         assert {"send_target_interval", "send_user_interval"}.isdisjoint(items)
         assert set(items) & set(GROUP_SOURCES.values()) == {source}
         assert ("filter_sensitive_enabled" in items) == (kind == "blogger")
@@ -241,6 +243,9 @@ def test_group_templates_share_field_order_and_complete_definitions():
             assert json.dumps(field, sort_keys=True) == json.dumps(
                 expected, sort_keys=True
             ), (kind, key)
+    preview_groups = schema["basic"]["items"]["link_preview_groups"]
+    assert preview_groups["type"] == "list"
+    assert preview_groups["_special"] == "umo"
 
 
 @pytest.mark.parametrize("kind", GROUP_SOURCES)

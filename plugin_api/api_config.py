@@ -98,6 +98,7 @@ class WebAPIConfigMixin:
                     {
                         "key": item_key,
                         "type": item_type,
+                        "special": str(item_schema.get("_special") or ""),
                         "description": str(item_schema.get("description", item_key)),
                         "hint": str(item_schema.get("hint", "")),
                         "default": item_schema.get("default"),

@@ -152,6 +152,7 @@ function scheduleGroupListRender() {
 function updateDraft(groupId, field, val) {
   const d = state.groupDrafts[groupId]; if (!d) return;
   d[field] = val;
+  if (field === "push_targets" || field === "invalid_push_targets") delete state.targetProbeResults[groupId];
   draftRevCache.set(d, (draftRevCache.get(d) || 0) + 1);
   scheduleGroupListRender();
   // 抽屉里的控件只改草稿：页脚保存按钮要立刻从「已保存」变成可点的「保存」
@@ -270,7 +271,7 @@ function groupCard(g, expandedChecks) {
       ),
     ]),
     h("div", { class: "gc-targets-box" }, [
-      h("div", { class: "gc-targets-title", text: "接收目标群聊:" }),
+      h("div", { class: "gc-targets-title", text: "接收会话:" }),
       ...(targets.length || invalidTargets.length
         ? [
             ...targets.map(t => {
@@ -636,7 +637,12 @@ function rerenderTargetsSection(gid) {
   const d = g ? (state.groupDrafts[g.group_id] || snapshotGroup(g)) : null;
   const section = els.sheetBody?.querySelector('[data-editor-section="targets"]');
   if (!g || !d || !section) { if (sheetOpen) openGroupSheet(gid); return; }
+  const previous = section.querySelector(".target-blacklist");
+  const username = previous?.querySelector('input[type="text"]')?.value;
   section.replaceChildren(renderTargets(g, d));
+  if (username && previous.dataset.umo === state.targetBlacklistTarget) {
+    section.querySelector(".target-blacklist").querySelector('input[type="text"]').value = username;
+  }
 }
 
 /* 抽屉原位刷新：chips 的移除按钮闭包捕获的是渲染时的下标，抽屉不跟着 draft
@@ -662,14 +668,6 @@ function rerenderEntityChips(gid) {
   if (!g || !d) return;
   const container = els.sheetBody?.querySelector('[data-entity-chips="true"]');
   if (container) renderEntityChips(container, g, d);
-}
-
-function rerenderTargetChips(gid) {
-  const g = state.groups.find(x => x.group_id === gid);
-  const d = g ? (state.groupDrafts[gid] || snapshotGroup(g)) : null;
-  if (!g || !d) return;
-  const container = els.sheetBody?.querySelector('[data-target-chips="true"]');
-  if (container) container.replaceWith(renderTargetChips(g, d, state.targetProbeResults[gid]));
 }
 
 function toggleRow(checked, label, onChange) {
@@ -819,11 +817,12 @@ function renderBulkSubscriptions(group) {
   ]);
 }
 
-/* 推送目标 chips 独立成节点并带 data-target-chips 标记：添加类操作后
-   rerenderTargetChips 用 replaceWith 原位替换这一块，其余控件不动。 */
 function renderTargetChips(group, draft, probe) {
   const targets = draft.push_targets || [];
-  return h("div", { class: "chip-list", "data-target-chips": "true" },
+  if (!targets.length) {
+    return h("span", { class: "hint-subtle", text: "暂未选择推送目标，点击「选择会话」添加。" });
+  }
+  return h("div", { class: "chip-list" },
     targets.map(t => {
       const info = probe?.targets?.find(x => x.umo === t);
       const split = t.indexOf(":", t.indexOf(":") + 1);
@@ -860,48 +859,55 @@ function renderTargetChips(group, draft, probe) {
   );
 }
 
+function appendTargets(gid, values) {
+  const live = state.groupDrafts[gid];
+  if (!live || state.actionBusy || gid !== state.selectedGroupId) return false;
+  const known = new Set([...live.push_targets, ...live.invalid_push_targets]);
+  const additions = [...new Set(values)].filter(umo => !known.has(umo));
+  if (!additions.length) return false;
+  updateDraft(gid, "push_targets", [...live.push_targets, ...additions]);
+  rerenderTargetsSection(gid);
+  return true;
+}
+
+async function chooseTargetSessions(gid, button) {
+  const draft = state.groupDrafts[gid];
+  if (!draft) return;
+  await openSessionPicker({
+    button,
+    title: "选择推送会话",
+    existing: new Set([...draft.push_targets, ...draft.invalid_push_targets]),
+    emptyText: "暂无已知群聊或私聊，请先在目标会话发送一条消息后再刷新选择。",
+    hintText: "仅列出 AstrBot 已记录的会话，支持按名称、别名、平台或 ID 搜索。",
+    isStillActive: () => sheetOpen && gid === state.selectedGroupId &&
+      els.sheetBody.querySelector(".choose-sessions") === button,
+    onAdd: values => appendTargets(gid, values),
+  });
+}
+
 function renderTargets(group, draft) {
   const targets = draft.push_targets || [];
   const invalidTargets = draft.invalid_push_targets || [];
   const probe = state.targetProbeResults[group.group_id];
 
   return h("div", { class: "subsection" }, [
-    h("div", { class: "row row-between" }, [
-      h("span", { class: "section-head" }, [iconEl("send", 16), "推送目标 (UMO)"]),
-      h("span", { class: "row" }, [
+    h("div", { class: "row row-between row-wrap" }, [
+      h("span", { class: "section-head" }, [iconEl("send", 16), "推送目标"]),
+      h("span", { class: "row row-wrap" }, [
         probe?.summary ? h("span", {
           class: `badge ${probe.summary.invalid ? "badge-warn" : "badge-ok"}`,
           title: `平台在线 ${probe.summary.platform_found}/${probe.summary.total}，支持合并转发 ${probe.summary.supports_merged_forward}/${probe.summary.total}`,
           text: `连通性 ${probe.summary.valid}/${probe.summary.total}`,
         }) : null,
         h("button", { class: "btn btn-sm btn-ghost", html: svgIcon("probe", 14), text: "测试连通性", disabled: !targets.length && !invalidTargets.length, onClick: () => probeTargets(group.group_id) }),
+        h("button", {
+          type: "button", class: "btn btn-sm choose-sessions", text: "选择会话",
+          onClick: e => chooseTargetSessions(group.group_id, e.target),
+        }),
       ]),
     ]),
     renderTargetChips(group, draft, probe),
     renderInvalidTargets(group, draft, probe),
-    h("div", { class: "input-action-row" }, [
-      h("input", {
-        id: "newTargetInput", type: "text", placeholder: "aiocqhttp:GroupMessage:123456",
-        onInput: () => { const err = document.getElementById("targetError"); if (err) err.style.display = "none"; },
-      }),
-      h("button", { class: "btn btn-sm", html: svgIcon("plus", 14), text: "添加", onClick: () => {
-        const inp = document.getElementById("newTargetInput");
-        const v = inp?.value.trim(); if (!v) return;
-        if (state.actionBusy) return;
-        // 免确认路径用实时 draft 查重，避免保存失败重试时重复追加
-        const live = state.groupDrafts[group.group_id] || draft;
-        const known = new Set([...(live.push_targets || []), ...(live.invalid_push_targets || [])]);
-        if (known.has(v)) {
-          flashInputError(inp, document.getElementById("targetError"), "推送目标已存在");
-          return;
-        }
-        // 纯增量可逆操作：只写草稿，点页脚「保存」时统一提交
-        updateDraft(group.group_id, "push_targets", [...(live.push_targets || []), v]);
-        if (inp) inp.value = "";
-        rerenderTargetChips(group.group_id);
-      }}),
-    ]),
-    h("span", { id: "targetError", class: "field-error", style: { display: "none" } }),
     renderTargetBlacklist(group, draft),
   ]);
 }
@@ -1012,7 +1018,7 @@ function renderTargetBlacklist(group, draft) {
   if (!targets.includes(state.targetBlacklistTarget)) state.targetBlacklistTarget = targets[0] || "";
   const selected = state.targetBlacklistTarget;
   const serverUsers = [...((rows.find(r => r.target_umo === selected) || {}).blocked_users || [])];
-  const box = h("div", { class: "subsection" }, [
+  const box = h("div", { class: "subsection target-blacklist", dataset: { umo: selected } }, [
     h("div", { class: "section-head" }, [
       iconEl("ban", 16), "目标作者黑名单",
       h("span", { class: "hint", text: "同一目标在所有分组中共用，仅影响后台推送。保存后生效。" }),
@@ -1258,7 +1264,10 @@ function confirmDeleteGroup(gid) {
 
 async function probeTargets(gid) {
   await withAction(async () => {
-    const res = await apiPost("web/targets/probe", { group_id: gid });
+    const draft = state.groupDrafts[gid];
+    const res = await apiPost("web/targets/probe", {
+      group_id: gid, target_umos: [...draft.push_targets, ...draft.invalid_push_targets],
+    });
     state.targetProbeResults[gid] = res; rerenderTargetsSection(gid);
   }, "探测完成", { reload: false });
 }

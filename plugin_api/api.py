@@ -66,6 +66,7 @@ class NitterWebAPI(
             ("web/groups/create", "handle_group_create", ["POST"]),
             ("web/groups/update", "handle_group_update", ["POST"]),
             ("web/groups/delete", "handle_group_delete", ["POST"]),
+            ("web/targets/sessions", "handle_target_sessions", ["GET"]),
             ("web/targets/probe", "handle_targets_probe", ["POST"]),
             ("web/target-blacklists", "handle_target_blacklists", ["GET"]),
             (
@@ -146,6 +147,9 @@ class NitterWebAPI(
 
     async def handle_group_delete(self):
         return await self._json_body_response(self.delete_group)
+
+    async def handle_target_sessions(self):
+        return await self._json_response(self.list_target_sessions)
 
     async def handle_targets_probe(self):
         return await self._json_body_response(self.probe_targets)

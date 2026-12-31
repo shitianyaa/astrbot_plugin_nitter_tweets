@@ -1066,6 +1066,12 @@ a:hover { text-decoration: underline; }
   font-size: 11px;
   color: var(--text-muted);
 }
+.session-options { margin-top: 0; max-height: min(42vh, 360px); }
+.session-options .replay-target { flex: none; }
+.session-options .replay-target:has(:checked:not(:disabled)) { border-color: var(--accent); }
+.session-label { min-width: 0; overflow-wrap: anywhere; }
+.session-label strong { color: var(--text); margin-right: 8px; }
+.session-label .mono { display: block; margin-top: 3px; font-size: 11px; }
 .replay-groups { min-width: 0; }
 .replay-group { margin-top: 12px; }
 .replay-group-title {

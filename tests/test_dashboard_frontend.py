@@ -256,6 +256,131 @@ pushNotice = () => {};
     )
 
 
+def test_target_picker_adds_to_current_draft_across_searches_without_manual_input():
+    run_node(
+        r"""
+const old = 'bot:GroupMessage:123', group = 'other:GroupMessage:123', dm = 'bot:FriendMessage:a:b';
+const source = {group_id:'g', name:'A', push_targets:[old], invalid_push_targets:['legacy']};
+const pick = () => els.sheetBody.querySelector('.choose-sessions').fire('click');
+let dialog;
+openConfirm = options => { dialog = options; };
+els.confirmActionBtn = new Node('button');
+(async () => {
+  const draft = editGroup(source);
+  assert.equal(document.getElementById('newTargetInput'), null);
+  apiGet = async path => {
+    assert.equal(path, 'web/targets/sessions');
+    return {sessions:[
+      {umo:old, alias:'', name:'旧群'},
+      {umo:group, alias:'Work', name:'航天群'},
+      {umo:dm, alias:'', name:''},
+    ]};
+  };
+  await pick();
+  const search = dialog.desc.querySelector('input[type="search"]');
+  const boxes = () => dialog.desc.querySelectorAll('input[type="checkbox"]');
+  assert.ok(boxes()[0].disabled && boxes()[0].checked);
+  const filter = value => { search.value = value; search.fire('input'); };
+  for (const q of ['work', 'a:b']) {
+    filter(q);
+    assert.equal(boxes().length, 1);
+    boxes()[0].checked = true;
+    boxes()[0].fire('change');
+  }
+  filter('航天');
+  assert.ok(boxes()[0].checked);
+  assert.equal(isGroupDirty('g'), false);
+  dialog.action();
+  assert.deepEqual(draft.push_targets, [old, group, dm]);
+  assert.equal(document.getElementById('newTargetInput'), null);
+  assert.deepEqual(buildGroupPayload(draft, source), {
+    group_id:'g', push_targets:[old, group, dm, 'legacy'],
+  });
+  assert.deepEqual(source.push_targets, [old]);
+  let probe;
+  apiPost = async (path, body) => { probe = {path, body}; return {}; };
+  await probeTargets('g');
+  assert.equal(probe.path, 'web/targets/probe');
+  assert.deepEqual(probe.body.target_umos, [...draft.push_targets, 'legacy']);
+  dialog = null;
+  apiGet = async () => ({sessions:[]});
+  await pick();
+  assert.match(notices.at(-1).message, /暂无已知群聊或私聊/);
+  apiGet = async () => { throw new Error('private error'); };
+  await pick();
+  assert.match(notices.at(-1).message, /无法读取已知会话/);
+  let finish;
+  apiGet = () => new Promise(resolve => { finish = resolve; });
+  const pending = pick();
+  editGroup({group_id:'other', name:'B', group_type:'list'});
+  finish({sessions:[{umo:group, alias:'', name:'航天群'}]});
+  await pending;
+  assert.equal(dialog, null);
+  assert.equal(isGroupDirty('other'), false);
+})()
+""",
+        dom=True,
+    )
+
+
+def test_link_preview_groups_uses_searchable_group_only_picker_without_textarea():
+    schema = asyncio.run(
+        NitterWebAPI(
+            SimpleNamespace(config={"basic": {"link_preview_groups": ["12345"]}})
+        ).build_config_schema()
+    )
+    run_node(
+        "const schema = "
+        + json.dumps(schema)
+        + r""";
+const groupA = 'bot:GroupMessage:100', groupB = 'other:GroupMessage:200', dm = 'bot:FriendMessage:999';
+let dialog;
+openConfirm = options => { dialog = options; };
+els.confirmActionBtn = new Node('button');
+(async () => {
+  state.view = 'config';
+  apiGet = async path => {
+    if (path === 'web/config/schema') return schema;
+    if (path === 'web/config/providers') return {providers:[]};
+    assert.equal(path, 'web/targets/sessions');
+    return {sessions:[
+      {umo:groupA, alias:'研发', name:'开发群'},
+      {umo:groupB, alias:'', name:'测试群'},
+      {umo:dm, alias:'私聊', name:'小明'},
+    ]};
+  };
+  await reloadConfigState();
+  const row = () => els.configView.querySelector('[data-config-key="link_preview_groups"]');
+  assert.equal(row().querySelector('textarea'), null);
+  assert.match(row().textContent, /群聊 12345/);
+  await row().querySelector('.choose-sessions').fire('click');
+  const search = dialog.desc.querySelector('input[type="search"]');
+  const boxes = () => dialog.desc.querySelectorAll('input[type="checkbox"]');
+  assert.deepEqual(boxes().map(b => b.value), [groupA, groupB]);
+  search.value = '研发';
+  search.fire('input');
+  assert.equal(boxes().length, 1);
+  boxes()[0].checked = true;
+  boxes()[0].fire('change');
+  dialog.action();
+  assert.deepEqual(state.configDraft.link_preview_groups, ['12345', groupA]);
+  assert.equal(configDraftDirty(), true);
+  row().querySelectorAll('.chip-remove')[0].fire('click');
+  assert.deepEqual(state.configDraft.link_preview_groups, [groupA]);
+  dialog = null;
+  let finish;
+  apiGet = () => new Promise(resolve => { finish = resolve; });
+  const pending = row().querySelector('.choose-sessions').fire('click');
+  state.view = 'groups';
+  finish({sessions:[{umo:groupB, alias:'', name:'测试群'}]});
+  await pending;
+  assert.equal(dialog, null);
+})()
+""",
+        dom=True,
+    )
+
+
 def test_group_editor_locked_only_while_saving():
     run_node(
         r"""

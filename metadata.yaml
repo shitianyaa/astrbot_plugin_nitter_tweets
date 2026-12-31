@@ -4,7 +4,7 @@ desc: "查询公开 X/Twitter 推文，订阅博主和公开列表，按分组�
 version: 3.1.0
 description: "查询公开 X/Twitter 推文，订阅博主和公开列表，按分组定时推送到 QQ、Telegram、飞书或微信 OC。支持链接预览、媒体下载、AI 翻译和 WebUI 管理。博主查询支持官方或自建 FxTwitter（FxEmbed），公开列表需自建 Nitter / Shitter。"
 author: shitianyaa
-astrbot_version: ">=4.26.0"
+astrbot_version: ">=4.29.4"
 repo: https://github.com/shitianyaa/astrbot_plugin_nitter_tweets
 support_platforms:
   - aiocqhttp
