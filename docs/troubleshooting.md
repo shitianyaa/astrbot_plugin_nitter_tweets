@@ -1,6 +1,6 @@
 # 升级与排障
 
-[返回首页](../README.md) · [配置指南](./configuration.md) · [订阅与推送](./subscriptions.md) · [旧文档对照](#旧文档路径对照)
+[返回首页](../README.md) · [配置指南](./configuration.md) · [订阅与推送](./subscriptions.md)
 
 遇到漏推或重复发送，先保存本轮检查摘要，再查看推送历史和目标会话。
 清理推送进度会改变下次检查的基线。查明原因前请保留现场。
@@ -249,26 +249,3 @@ HTML 路径可适当增加 `html_max_pages`。此设置不会增加 RSS 的页�
 日志会遮盖自建实例、代理、其他私有服务地址和认证凭据，并省略 Base64 媒体正文。
 为便于排查，公开推文链接、账号、群号、UMO、Provider 名称、本地路径和 HTTP 状态码可能保留。
 提交 Issue 前请再检查截图、文件路径和会话信息，只提供复现所需的最少片段。
-
-## 旧文档路径对照
-
-旧书签或 Issue 中出现下列路径时，可从右侧进入对应主题。
-
-| 原路径 | 现在的位置 |
-| --- | --- |
-| `docs/README.md` | [文档导航](../README.md#文档导航) |
-| `docs/advanced.md` | [配置](./configuration.md)、[订阅](./subscriptions.md)、[诊断脚本](./development.md#诊断脚本) |
-| `docs/faq.md` | [分组与故障排查](#分组没有推送) |
-| `docs/instances-guide.md` | [自建实例](./configuration.md#自建实例) |
-| `docs/twitter-lists.md` | [公开 List](./subscriptions.md#公开-list) |
-| `docs/project/README.md` | [运行时架构](./architecture.md) |
-| `docs/project/overview.md` | [项目入口](../README.md) |
-| `docs/project/architecture.md` | [运行时架构](./architecture.md) |
-| `docs/project/configuration.md` | [配置指南](./configuration.md) |
-| `docs/project/platform-delivery.md` | [平台差异](./configuration.md#平台差异)与[投递策略](./architecture.md#投递策略) |
-| `docs/dev/README.md` | [开发与发布](./development.md) |
-| `docs/dev/setup.md` | [开发环境](./development.md#开发环境) |
-| `docs/dev/testing.md` | [测试矩阵](./development.md#测试矩阵) |
-| `docs/dev/maintenance.md` | [发布契约](./development.md#发布契约) |
-| `docs/dev/contributing.md` | [贡献流程](./development.md#贡献流程) |
-| `docs/dev/engineering-principles.md` | [工程原则](./development.md#工程原则) |

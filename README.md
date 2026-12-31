@@ -173,7 +173,7 @@ bash nitter.sh
 | --- | --- |
 | [配置指南](./docs/configuration.md) | 抓取后端、自建实例、代理、链接预览、媒体、翻译和平台差异 |
 | [订阅与推送](./docs/subscriptions.md) | 分组、公开 List、过滤、检查计划、目标黑名单和历史重推 |
-| [升级与排障](./docs/troubleshooting.md) | 备份回退、推送异常、日志、清理和旧文档对照 |
+| [升级与排障](./docs/troubleshooting.md) | 备份回退、推送异常、抓取错误码、日志和清理 |
 | [运行时架构](./docs/architecture.md) | 依赖方向、数据流、投递策略和状态一致性 |
 | [开发与发布](./docs/development.md) | 环境、测试矩阵、诊断脚本、贡献和发布流程 |
 
@@ -188,7 +188,7 @@ bash nitter.sh
 ## 致谢
 
 感谢 [AstrBot](https://github.com/Soulter/AstrBot)、[Nitter](https://github.com/zedeus/nitter)、
-[Shitter](https://codeberg.org/shitter/shitter)、[FxTwitter](https://github.com/FixTweet/FxTwitter)、
+[Shitter](https://codeberg.org/shitter/shitter)、[FxTwitter (FxEmbed)](https://github.com/FxEmbed/FxEmbed)、
 [xdown.app](https://xdown.app/) 和 [astrbot_plugin_parser](https://github.com/Zhalslar/astrbot_plugin_parser)。
 感谢 [tutianyu101](https://github.com/tutianyu101) 参与测试。
 

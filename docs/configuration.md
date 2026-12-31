@@ -49,9 +49,9 @@ Schema 给出的初值是 `0`，当前迁移完成后为 `1`，与插件的发�
 
 | 值 | 博主 | 公开 List |
 | --- | --- | --- |
-| `mix`（默认） | FxTwitter 优先，失败的账号再查 Nitter | 自建 Nitter |
-| `nitter` | Nitter RSS，必要时回退 HTML | 自建 Nitter |
-| `fx` | 仅 FxTwitter | 自建 Nitter |
+| `mix`（默认） | FxTwitter 优先，失败的账号再查 Nitter / Shitter | 自建 Nitter / Shitter |
+| `nitter` | Nitter / Shitter RSS，必要时回退 HTML | 自建 Nitter / Shitter |
+| `fx` | 仅 FxTwitter | 自建 Nitter / Shitter |
 
 `mix` 需要配置可用实例才能在故障时接手请求。成功取得空结果和接口报错可能有不同处理。
 选择 `fx` 后，博主请求失败会直接报告。List 仍须配置 `instances`。
