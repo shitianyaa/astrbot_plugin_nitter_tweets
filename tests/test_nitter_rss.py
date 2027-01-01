@@ -14,6 +14,7 @@ import pytest
 
 from media_support import (
     NitterClient,
+    NitterService,
     SchedulerFetchResult,
     client,
     merged_rss,
@@ -66,7 +67,6 @@ def _client() -> NitterClient:
     config.get = MagicMock(
         side_effect=lambda key, default=None: {
             "instances": ["http://nitter:8080"],
-            "request_timeout": 12.0,
             "filter_reposts_enabled": True,
         }.get(key, default)
     )
@@ -353,10 +353,11 @@ def test_merged_page_budget_only_rechecks_unconfirmed_account(
     runner.nitter = _client()
     runner.config = {
         "fetch_backend": "nitter",
-        "tweet_groups": [{"watch_users": ["alice", "bob"], "send_user_interval": 0}],
+        "tweet_groups": [{"watch_users": ["alice", "bob"]}],
     }
     runner._log_verbose_info = MagicMock()
     group = SchedulerConfigReader(runner.config, context=None).schedule_groups()[0]
+    group.send_user_interval = 0
 
     alice, bob = asyncio.run(
         runner._fetch_group_users(group, 20, False, {"alice": ["1005"], "bob": ["900"]})
@@ -417,10 +418,11 @@ def test_merged_rechecks_only_unrepresented_new_posts(monkeypatch, case):
     runner.nitter = _client()
     runner.config = {
         "fetch_backend": "nitter",
-        "tweet_groups": [{"watch_users": ["alice", "bob"], "send_user_interval": 0}],
+        "tweet_groups": [{"watch_users": ["alice", "bob"]}],
     }
     runner._log_verbose_info = MagicMock()
     group = SchedulerConfigReader(runner.config, context=None).schedule_groups()[0]
+    group.send_user_interval = 0
 
     alice, bob = asyncio.run(
         runner._fetch_group_users(group, 20, False, {"alice": ["980"], "bob": ["1000"]})
@@ -496,7 +498,6 @@ def _client_with_instance(instance: str = "http://nitter:8080") -> NitterClient:
     config.get = MagicMock(
         side_effect=lambda key, default=None: {
             "instances": [instance],
-            "request_timeout": 12.0,
             "filter_reposts_enabled": True,
         }.get(key, default)
     )
@@ -881,7 +882,6 @@ def test_fetch_group_users_merged_rss_error_sanitizes_log():
     group = SimpleNamespace(
         group_id="g1",
         group_type="blogger",
-        is_tag_group=False,
         is_list_group=False,
         is_blogger_group=True,
         send_user_interval=0,
@@ -1069,7 +1069,7 @@ def test_nested_begin_end_restores_skip():
 # 全局重试与限流
 
 
-@pytest.mark.parametrize("operation", ["search", "fetch_user"])
+@pytest.mark.parametrize("operation", ["fetch_list", "fetch_user"])
 @pytest.mark.parametrize("cooldown", [False, True], ids=["failure", "cooldown"])
 def test_global_retry_recovers_with_expected_delay(monkeypatch, operation, cooldown):
     sleep = MagicMock()
@@ -1090,15 +1090,13 @@ def test_global_retry_recovers_with_expected_delay(monkeypatch, operation, coold
             ("https://a.example", []),
         ]
     )
-    monkeypatch.setattr(
-        pool, "_search_once" if operation == "search" else "_fetch_user_once", once
-    )
-    assert getattr(pool, operation)("test", limit=5) == ("https://a.example", [])
+    monkeypatch.setattr(pool, f"_{operation}_once", once)
+    assert getattr(pool, operation)("123", limit=5) == ("https://a.example", [])
     assert once.call_count == 2
     assert sleep.call_args_list == [call(30.0 if cooldown else 5.0)]
 
 
-@pytest.mark.parametrize("operation", ["search", "fetch_user"])
+@pytest.mark.parametrize("operation", ["fetch_list", "fetch_user"])
 def test_global_retry_exhausts_budget_and_propagates_final_error(
     monkeypatch, operation
 ):
@@ -1110,11 +1108,9 @@ def test_global_retry_exhausts_budget_and_propagates_final_error(
         )
     )
     once = MagicMock(side_effect=RuntimeError("persistent failure"))
-    monkeypatch.setattr(
-        pool, "_search_once" if operation == "search" else "_fetch_user_once", once
-    )
+    monkeypatch.setattr(pool, f"_{operation}_once", once)
     with pytest.raises(RuntimeError, match="persistent failure"):
-        getattr(pool, operation)("test", limit=5)
+        getattr(pool, operation)("123", limit=5)
     assert once.call_count == 2
     assert sleep.call_args_list == [call(5.0)]
 
@@ -1122,18 +1118,18 @@ def test_global_retry_exhausts_budget_and_propagates_final_error(
 @pytest.mark.parametrize(
     "probe", [False, True], ids=["validation-error", "explicit-instance"]
 )
-def test_search_does_not_retry_validation_or_explicit_instance(monkeypatch, probe):
+def test_list_does_not_retry_validation_or_explicit_instance(monkeypatch, probe):
     sleep = MagicMock()
     monkeypatch.setattr("media_support.html_backend.pool.time.sleep", sleep)
     pool = HtmlNitterPool(
         PoolConfig(instances=["https://a.example"], max_global_retries=2)
     )
-    error = RuntimeError("instance failed") if probe else ValueError("empty query")
+    error = RuntimeError("instance failed") if probe else ValueError("invalid list ID")
     once = MagicMock(side_effect=error)
-    monkeypatch.setattr(pool, "_search_once", once)
+    monkeypatch.setattr(pool, "_fetch_list_once", once)
     with pytest.raises(type(error), match=str(error)):
-        pool.search(
-            "test", limit=5, **({"instance": "https://probe.example"} if probe else {})
+        pool.fetch_list(
+            "123", limit=5, **({"instance": "https://probe.example"} if probe else {})
         )
     assert once.call_count == 1
     sleep.assert_not_called()
@@ -1154,8 +1150,8 @@ def test_global_retry_delay_increases_progressively(monkeypatch):
             ("https://a.example", []),
         ]
     )
-    monkeypatch.setattr(pool, "_search_once", once)
-    pool.search("test", limit=5)
+    monkeypatch.setattr(pool, "_fetch_list_once", once)
+    pool.fetch_list("123", limit=5)
     assert once.call_count == 3
     assert sleep.call_args_list == [call(5.0), call(10.0)]
 
@@ -1293,72 +1289,6 @@ def test_rss_plain_text_filter_uses_effective_repost_override():
     assert plain_text_count == 1
 
 
-def test_paginate_search_drops_is_retweet():
-    from media_support.html_backend.pool import HtmlNitterPool, PoolConfig
-
-    pool = HtmlNitterPool.__new__(HtmlNitterPool)
-    pool.config = PoolConfig(instances=["https://nitter.example"], max_pages=1)
-
-    page_tweets = [
-        TweetItem(
-            text="rt",
-            link="https://x.com/a/status/1",
-            published="",
-            is_retweet=True,
-        ),
-        TweetItem(
-            text="ok",
-            link="https://x.com/b/status/2",
-            published="",
-            is_retweet=False,
-        ),
-    ]
-
-    class Page:
-        tweets = page_tweets
-        next_cursor = ""
-
-    calls = {"n": 0}
-
-    def fake_get(base, path):
-        calls["n"] += 1
-        return b"<html></html>"
-
-    pool._get_html = fake_get  # type: ignore
-
-    import media_support.html_backend.pool as pool_mod
-
-    original = pool_mod.parse_timeline_html
-
-    def fake_parse(html, instance, **kwargs):
-        return Page()
-
-    pool_mod.parse_timeline_html = fake_parse  # type: ignore
-    try:
-        # bind method
-        out = HtmlNitterPool._paginate_search(
-            pool, "https://nitter.example", "#tag", 10, kind="tag"
-        )
-        unfiltered = HtmlNitterPool._paginate_search(
-            pool,
-            "https://nitter.example",
-            "#tag",
-            10,
-            kind="tag",
-            filter_reposts=False,
-        )
-    finally:
-        pool_mod.parse_timeline_html = original
-
-    assert len(out) == 1
-    assert out[0].status_id == "2"
-    assert out.raw_item_count == 2
-    assert out.retweet_filtered == 1
-
-    assert [tweet.status_id for tweet in unfiltered] == ["1", "2"]
-    assert unfiltered.retweet_filtered == 0
-
-
 def test_retweet_header_inside_tweet_body_not_killed_by_icon():
     # Real Nitter: retweet-header is inside tweet-body, before tweet-content.
     # Footer icon-retweet alone must not mark originals.
@@ -1435,9 +1365,8 @@ def test_nitter_html_keeps_quote_separate_and_marks_reposts():
     assert not tweet.media
 
 
-@pytest.mark.parametrize("kind", ["list", "tag"])
 @pytest.mark.parametrize("across_pages", [False, True])
-def test_html_filtered_repost_does_not_match_watermark(monkeypatch, kind, across_pages):
+def test_html_filtered_repost_does_not_match_watermark(monkeypatch, across_pages):
     base = "https://nitter.example"
     pool = HtmlNitterPool(PoolConfig(instances=[base], max_pages=2))
     repost = _html_row("100", repost=True)
@@ -1454,14 +1383,45 @@ def test_html_filtered_repost_does_not_match_watermark(monkeypatch, kind, across
 
     monkeypatch.setattr(pool, "_get_html", fake_get)
     options = {"filter_reposts": True, "anchor_ids": ["100"]}
-    if kind == "list":
-        result = pool._paginate_list(base, "123", 20, **options)
-    else:
-        result = pool._paginate_search(base, "#test", 20, kind="tag", **options)
+    result = pool._paginate_list(base, "123", 20, **options)
     assert len(paths) == (2 if across_pages else 1)
     assert [tweet.status_id for tweet in result] == ["120", "100"]
     assert result.anchor_status_ids == ["120", "100", "80"]
     assert result.scan_complete and result.retweet_filtered == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reached", [False, True])
+async def test_single_blogger_html_fallback_needs_the_old_boundary(
+    monkeypatch, reached
+):
+    base = "https://nitter.example"
+    host = SchedulerFetchMixin()
+    host.config = {
+        "basic": {"fetch_backend": "nitter", "instances": [base], "html_max_pages": 1}
+    }
+    host.nitter = NitterService(host.config)
+    monkeypatch.setattr(
+        host.nitter,
+        "fetch_tweets_for_scheduler",
+        AsyncMock(side_effect=RuntimeError("offline")),
+    )
+    more = '<div class="show-more"><a href="?cursor=next">More</a></div>'
+    pages = [
+        "".join(_html_row(str(i)) for i in range(121, 101, -1)) + more,
+        _html_row("101") + (_html_row("100") if reached else more),
+    ]
+    fetch = MagicMock(side_effect=[page.encode() for page in pages])
+    monkeypatch.setattr(host.nitter.html_pool, "_get_html", fetch)
+    group = SchedulerConfigReader(
+        {"tweet_groups": [{"group_id": "g", "watch_users": ["alice"]}]}, None
+    ).schedule_groups()[0]
+    result = await host._fetch_group_user(group, 0, "alice", 20, False, ["100"])
+    assert result.scan_complete is reached
+    assert fetch.call_count == 2
+    if reached:
+        assert result.scanned_status_ids == [str(i) for i in range(121, 99, -1)]
+        assert result.anchor_status_ids == result.scanned_status_ids[:20]
 
 
 @pytest.mark.parametrize("enabled", [False, True])
@@ -1503,10 +1463,9 @@ def test_blogger_nitter_filters_self_reposts(monkeypatch, enabled):
     ] == ids
 
 
-@pytest.mark.parametrize("kind", ["list", "tag"])
 @pytest.mark.parametrize("other_empty_first", [False, True])
 def test_html_repost_only_page_with_remaining_cursor_is_incomplete(
-    monkeypatch, kind, other_empty_first
+    monkeypatch, other_empty_first
 ):
     partial = "https://partial.example"
     empty = "https://empty.example"
@@ -1519,9 +1478,6 @@ def test_html_repost_only_page_with_remaining_cursor_is_incomplete(
     monkeypatch.setattr(
         pool, "_get_html", lambda base, _path: repost_page if base == partial else b""
     )
-    if kind == "list":
-        _, result = pool.fetch_list("123", 20, filter_reposts=True)
-    else:
-        _, result = pool.search("#test", 20, kind="tag", filter_reposts=True)
+    _, result = pool.fetch_list("123", 20, filter_reposts=True)
     assert not result and not result.anchor_status_ids
     assert not result.scan_complete and result.retweet_filtered == 1

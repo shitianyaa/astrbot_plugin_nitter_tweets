@@ -108,9 +108,12 @@ openConfirm = options => options.action();
   for (const g of schema.groups) {
     root.querySelector('[data-config-group="' + g.key + '"]').fire('click');
     assert.deepEqual(keys().sort(), g.items.map(i => i.key).sort());
-    if (g.key === 'basic') assert.deepEqual(headings(), ['抓取与搜索','链接预览','网络与代理']);
-    if (g.key === 'push') assert.deepEqual(headings(), ['订阅管理','消息内容与合并','发送节奏']);
+    if (g.key === 'basic') assert.deepEqual(headings(), ['抓取与查询','链接预览','网络与代理']);
+    if (g.key === 'push') assert.deepEqual(headings(), ['订阅管理','消息内容与合并']);
   }
+  search('fxtwitter_base_url');
+  assert.deepEqual(headings(), ['抓取与查询']);
+  assert.deepEqual(keys(), ['fxtwitter_base_url']);
   search('链接预览');
   assert.equal(state.configActive, 'basic');
   assert.deepEqual(headings(), ['链接预览']);
@@ -122,12 +125,13 @@ openConfirm = options => options.action();
   toggle.fire('change');
   assert.equal(configDirtyCount(schema.groups[0]), 1);
   search('代理');
-  assert.deepEqual(headings(), ['网络与代理']);
-  assert.ok(keys().includes('request_timeout'));
+  assert.deepEqual(headings(), ['抓取与查询', '网络与代理']);
+  assert.ok(keys().includes('fxtwitter_base_url'));
+  assert.ok(keys().includes('http_proxy_scope'));
   assert.match(root.querySelector('[data-config-group="basic"]').textContent, /1 改/);
-  search('发送节奏');
+  search('消息内容与合并');
   assert.equal(state.configActive, 'push');
-  assert.deepEqual(headings(), ['发送节奏']);
+  assert.deepEqual(headings(), ['消息内容与合并']);
   assert.equal(configDirtyCount(schema.groups[1]), 0);
   root.querySelector('[data-config-discard]').fire('click');
   assert.equal(configDraftDirty(), false);
@@ -141,9 +145,9 @@ openConfirm = options => options.action();
   const row = root.querySelector('[data-config-key="auto_parse_tweet_links_enabled"]');
   assert.equal(row.querySelector('input').checked, true);
   assert.match(row.querySelector('.config-hit-why').textContent, /区块标题/);
-  search('send_target_interval');
+  search('merge_tweet_threshold');
   assert.equal(state.configActive, 'push');
-  assert.deepEqual(keys(), ['send_target_interval']);
+  assert.deepEqual(keys(), ['merge_tweet_threshold']);
   state.view = 'overview';
   viewEnteredAt.set('config', Date.now());
   jumpAttention({key:'no_instances'});
@@ -218,13 +222,11 @@ assert.match(els.sheetBody.textContent, /只过滤 FxTwitter/);
 assert.match(groupCard(available).textContent, /敏感推文过滤:\s+已开启/);
 draft.name = 'renamed';
 assert.equal(snapshotGroup(buildGroupPayload(draft)).filter_sensitive_enabled, true);
-for (const group_type of ['tag', 'list']) {
-  const other = {...group, group_type};
-  editGroup(other);
-  assert.equal(toggleInput('过滤敏感推文'), undefined);
-  assert.doesNotMatch(els.sheetBody.textContent, /过滤敏感推文/);
-  assert.doesNotMatch(groupCard(other).textContent, /敏感推文过滤/);
-}
+const listGroup = {...group, group_type: 'list'};
+editGroup(listGroup);
+assert.equal(toggleInput('过滤敏感推文'), undefined);
+assert.doesNotMatch(els.sheetBody.textContent, /过滤敏感推文/);
+assert.doesNotMatch(groupCard(listGroup).textContent, /敏感推文过滤/);
 """,
         dom=True,
     )
@@ -248,6 +250,131 @@ pushNotice = () => {};
     await button.fire('click');
   }
   assert.deepEqual(copied, targets);
+})()
+""",
+        dom=True,
+    )
+
+
+def test_target_picker_adds_to_current_draft_across_searches_without_manual_input():
+    run_node(
+        r"""
+const old = 'bot:GroupMessage:123', group = 'other:GroupMessage:123', dm = 'bot:FriendMessage:a:b';
+const source = {group_id:'g', name:'A', push_targets:[old], invalid_push_targets:['legacy']};
+const pick = () => els.sheetBody.querySelector('.choose-sessions').fire('click');
+let dialog;
+openConfirm = options => { dialog = options; };
+els.confirmActionBtn = new Node('button');
+(async () => {
+  const draft = editGroup(source);
+  assert.equal(document.getElementById('newTargetInput'), null);
+  apiGet = async path => {
+    assert.equal(path, 'web/targets/sessions');
+    return {sessions:[
+      {umo:old, alias:'', name:'旧群'},
+      {umo:group, alias:'Work', name:'航天群'},
+      {umo:dm, alias:'', name:''},
+    ]};
+  };
+  await pick();
+  const search = dialog.desc.querySelector('input[type="search"]');
+  const boxes = () => dialog.desc.querySelectorAll('input[type="checkbox"]');
+  assert.ok(boxes()[0].disabled && boxes()[0].checked);
+  const filter = value => { search.value = value; search.fire('input'); };
+  for (const q of ['work', 'a:b']) {
+    filter(q);
+    assert.equal(boxes().length, 1);
+    boxes()[0].checked = true;
+    boxes()[0].fire('change');
+  }
+  filter('航天');
+  assert.ok(boxes()[0].checked);
+  assert.equal(isGroupDirty('g'), false);
+  dialog.action();
+  assert.deepEqual(draft.push_targets, [old, group, dm]);
+  assert.equal(document.getElementById('newTargetInput'), null);
+  assert.deepEqual(buildGroupPayload(draft, source), {
+    group_id:'g', push_targets:[old, group, dm, 'legacy'],
+  });
+  assert.deepEqual(source.push_targets, [old]);
+  let probe;
+  apiPost = async (path, body) => { probe = {path, body}; return {}; };
+  await probeTargets('g');
+  assert.equal(probe.path, 'web/targets/probe');
+  assert.deepEqual(probe.body.target_umos, [...draft.push_targets, 'legacy']);
+  dialog = null;
+  apiGet = async () => ({sessions:[]});
+  await pick();
+  assert.match(notices.at(-1).message, /暂无已知群聊或私聊/);
+  apiGet = async () => { throw new Error('private error'); };
+  await pick();
+  assert.match(notices.at(-1).message, /无法读取已知会话/);
+  let finish;
+  apiGet = () => new Promise(resolve => { finish = resolve; });
+  const pending = pick();
+  editGroup({group_id:'other', name:'B', group_type:'list'});
+  finish({sessions:[{umo:group, alias:'', name:'航天群'}]});
+  await pending;
+  assert.equal(dialog, null);
+  assert.equal(isGroupDirty('other'), false);
+})()
+""",
+        dom=True,
+    )
+
+
+def test_link_preview_groups_uses_searchable_group_only_picker_without_textarea():
+    schema = asyncio.run(
+        NitterWebAPI(
+            SimpleNamespace(config={"basic": {"link_preview_groups": ["12345"]}})
+        ).build_config_schema()
+    )
+    run_node(
+        "const schema = "
+        + json.dumps(schema)
+        + r""";
+const groupA = 'bot:GroupMessage:100', groupB = 'other:GroupMessage:200', dm = 'bot:FriendMessage:999';
+let dialog;
+openConfirm = options => { dialog = options; };
+els.confirmActionBtn = new Node('button');
+(async () => {
+  state.view = 'config';
+  apiGet = async path => {
+    if (path === 'web/config/schema') return schema;
+    if (path === 'web/config/providers') return {providers:[]};
+    assert.equal(path, 'web/targets/sessions');
+    return {sessions:[
+      {umo:groupA, alias:'研发', name:'开发群'},
+      {umo:groupB, alias:'', name:'测试群'},
+      {umo:dm, alias:'私聊', name:'小明'},
+    ]};
+  };
+  await reloadConfigState();
+  const row = () => els.configView.querySelector('[data-config-key="link_preview_groups"]');
+  assert.equal(row().querySelector('textarea'), null);
+  assert.match(row().textContent, /群聊 12345/);
+  await row().querySelector('.choose-sessions').fire('click');
+  const search = dialog.desc.querySelector('input[type="search"]');
+  const boxes = () => dialog.desc.querySelectorAll('input[type="checkbox"]');
+  assert.deepEqual(boxes().map(b => b.value), [groupA, groupB]);
+  search.value = '研发';
+  search.fire('input');
+  assert.equal(boxes().length, 1);
+  boxes()[0].checked = true;
+  boxes()[0].fire('change');
+  dialog.action();
+  assert.deepEqual(state.configDraft.link_preview_groups, ['12345', groupA]);
+  assert.equal(configDraftDirty(), true);
+  row().querySelectorAll('.chip-remove')[0].fire('click');
+  assert.deepEqual(state.configDraft.link_preview_groups, [groupA]);
+  dialog = null;
+  let finish;
+  apiGet = () => new Promise(resolve => { finish = resolve; });
+  const pending = row().querySelector('.choose-sessions').fire('click');
+  state.view = 'groups';
+  finish({sessions:[{umo:groupB, alias:'', name:'测试群'}]});
+  await pending;
+  assert.equal(dialog, null);
 })()
 """,
         dom=True,
@@ -283,7 +410,7 @@ apiGet = async () => ({});
 def test_invalid_subscriptions_and_changed_fields_only():
     run_node(
         r"""
-for (const [group_type, field] of [['tag','watch_queries'], ['list','watch_lists'], ['blogger','watch_users']]) {
+for (const [group_type, field] of [['list','watch_lists'], ['blogger','watch_users']]) {
   const invalid = 'invalid_' + field;
   const group = {group_id:'g', group_type, name:'old', enabled:true, daily_check_times:['stale'],
     [invalid]:['bad source'], invalid_push_targets:['bad target'], attention_items:[{key:invalid}]};
@@ -360,7 +487,7 @@ def test_partial_blacklist_save_commits_each_target_before_retry():
     run_node(
         r"""
 const a = 'bot:GroupMessage:1', b = 'bot:GroupMessage:2';
-const group = {group_id:'g', name:'old', push_targets:[a,b], invalid_watch_queries:['bad'], daily_check_times:['stale']};
+const group = {group_id:'g', name:'old', push_targets:[a,b], invalid_watch_lists:['bad'], daily_check_times:['stale']};
 const calls = [];
 let fail = true;
 apiGet = async () => ({});
@@ -652,8 +779,6 @@ assert.equal(redactInstanceLabel(''), '');
     assert.ok(!rendered.includes('@list:'));
   }
   assert.equal(historyAuthor({ ...record, author_username: '' }), 'List 123');
-  const tagRow = historyRow({ ...record, group_type: 'tag', username: 'q:#space', subscription_source: '搜索「#space」' }, 1);
-  assert.ok(JSON.stringify(tagRow).includes('"text":"#space"'));
   openHistoryDetail(99);
   const allText = JSON.stringify(opened.body);
   assert.ok(allText.includes('@Sky_Lab'));
@@ -770,7 +895,7 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
     )
 
 
-def test_toggle_refreshes_draft_and_phrase_save_reports_sync_warning():
+def test_toggle_refreshes_draft_and_blogger_save_reports_sync_warning():
     run_node(
         r"""
 const calls = [];
@@ -782,7 +907,7 @@ apiPost = async (path, payload) => {
     group.push_targets = ['bot:GroupMessage:999'];
     group.watch_users = ['bob'];
   }
-  return payload.watch_queries ? { group, sync_error: 'database busy' } : { group };
+  return payload.watch_users ? { group, sync_error: 'database busy' } : { group };
 };
 (async () => {
   editGroup({group_id:'g', group_type:'blogger', name:'old', enabled:true,
@@ -797,17 +922,14 @@ apiPost = async (path, payload) => {
     ['web/groups/update', {group_id:'g', name:'new'}],
   ]);
 
-  editGroup({group_id:'t', group_type:'tag', name:'tags',
-    watch_queries:['plain phrase', '#ai'], invalid_watch_queries:['bad query']});
-  document.getElementById('newEntityInput').value = 'space telescope';
+  editGroup({group_id:'t', group_type:'blogger', name:'updates',
+    watch_users:['alice'], invalid_watch_users:['bad user']});
+  document.getElementById('newEntityInput').value = 'carol';
   els.sheetBody.querySelector('.input-action-row').querySelector('button').fire('click');
-  const queries = [
-    {query:'plain phrase', type:'phrase'}, {query:'#ai', type:'tag'},
-    {query:'space telescope', type:'phrase'},
-  ];
-  assert.deepEqual(state.groupDrafts.t.watch_queries, queries);
+  const users = ['alice','carol'];
+  assert.deepEqual(state.groupDrafts.t.watch_users, users);
   await saveGroup('t');
-  assert.deepEqual(calls.slice(2), [['web/groups/update', {group_id:'t', watch_queries:queries}]]);
+  assert.deepEqual(calls.slice(2), [['web/groups/update', {group_id:'t', watch_users:[...users, 'bad user']}]])
   assert.equal(notices.at(-1).level, 'warn');
   assert.match(notices.at(-1).message, /数据库同步失败.*database busy/);
   assert.equal(isGroupDirty('t'), false);

@@ -592,7 +592,7 @@ def test_forward_node_identity_prefers_tweet_author():
     ]
     r = TweetMessageRenderer(send_image_attachments=False, send_video_attachments=False)
     nodes = r.build_nodes_for_uin(
-        uin="10000", username="q:cats", instance="", tweets=tweets
+        uin="10000", username="list:123", instance="", tweets=tweets
     )
     assert [node.name for node in nodes.nodes] == ["@cat_a", "@cat_b"]
     assert [node.uin for node in nodes.nodes] == ["@cat_a", "@cat_b"]
@@ -683,7 +683,7 @@ def test_merged_onebot_nodes_merge_images_and_use_author_identity():
         media=[_img_media(), _img_media("b.jpg")],
     )
     r = TweetMessageRenderer(send_image_attachments=True, send_video_attachments=False)
-    nodes = r.build_merged_onebot_nodes_for_uin(10000, [("q:cats", "", [tweet])])
+    nodes = r.build_merged_onebot_nodes_for_uin(10000, [("list:123", "", [tweet])])
     # Merged builders always lead with a header node.
     assert len(nodes) == 2
     assert nodes[0]["data"]["nickname"] == "Nitter"
@@ -707,7 +707,7 @@ def test_merged_nodes_media_only_single_node_with_author():
     tweet = _tw(text="", media=[_img_media()])
     r = TweetMessageRenderer(send_image_attachments=True, send_video_attachments=False)
     nodes = r.build_merged_nodes_for_uin(
-        10000, [("q:cats", "", [tweet])], media_only=True
+        10000, [("list:123", "", [tweet])], media_only=True
     )
     assert len(nodes.nodes) == 2
     node = nodes.nodes[1]
@@ -950,7 +950,7 @@ def test_quote_translation_visibility_after_history_roundtrip(style, body, quote
 
 def test_rendering_reexports_share_the_original_objects():
     assert rendering.TweetMessageRenderer is tweets.TweetMessageRenderer
-    for name in ("TweetBatch", "format_twitter_trends", "render_source_label"):
+    for name in ("TweetBatch", "render_source_label"):
         assert (
             getattr(rendering, name)
             is getattr(tweets, name)
@@ -958,12 +958,6 @@ def test_rendering_reexports_share_the_original_objects():
         )
     assert TweetMessageRenderer.format_batch_summary is formatting.format_batch_summary
     assert TweetMessageRenderer.raw_media is forward_nodes.raw_media
-    assert (
-        formatting.format_twitter_trends(
-            [{"name": " "}, {"name": "Moon", "context": "science"}]
-        )
-        == "🔥 Twitter/X 实时趋势热搜榜\n\n1. Moon (science)\n\n数据来源：FxTwitter / X"
-    )
 
 
 def test_markdown_keeps_balanced_parentheses_and_breaks_qq_link_syntax():
@@ -991,7 +985,7 @@ def test_partial_translation_quote_and_summary_overrides(style):
         ),
         media=[TweetMedia("image", "photo")],
     )
-    args = (3, "q:moon", tweet)
+    args = (3, "list:123", tweet)
     options = dict(
         link_style=style, omit_status_url=False, hide_original_when_translated=True
     )
@@ -1024,7 +1018,7 @@ def test_partial_translation_quote_and_summary_overrides(style):
 
 @pytest.mark.parametrize(
     ("key", "label"),
-    [("q:#moon", "搜索「#moon」"), ("list:123", "List 123"), ("", "@unknown")],
+    [("list:123", "List 123"), ("", "@unknown")],
 )
 def test_media_only_source_labels_and_hidden_text(key, label):
     tweet = TweetItem("", "", "")
@@ -1062,9 +1056,9 @@ def test_media_only_source_labels_and_hidden_text(key, label):
 
 def test_group_summary_and_notice_without_summary():
     tweet = TweetItem("body", "https://x.com/a/status/1", "")
-    batches = [("q:moon", "", [tweet]), ("q:moon", "", [tweet])]
+    batches = [("list:123", "", [tweet]), ("list:123", "", [tweet])]
     renderer = TweetMessageRenderer(send_batch_summary_enabled=False)
-    summary = "📬 space · 1 个搜索订阅 · 2 条新推文"
+    summary = "📬 space · 1 个 List · 2 条新推文"
     assert (
         formatting.format_merged_header(batches, "space")
         == TweetMessageRenderer.format_merged_header(batches, "space")
@@ -1122,52 +1116,32 @@ def test_forward_media_segments_and_component_order():
     ]
 
 
-# 搜索结果作者名
+# List 作者名
 
 
-def test_display_username_prefers_link_author_for_query_keys():
+def test_display_username_prefers_link_author_for_list_keys():
     tweet = TweetItem(
         text="body text here",
         link="https://x.com/AuthorName/status/42",
         published="",
     )
-    assert TweetMessageRenderer.display_username("#tagquery", tweet) == "AuthorName"
-    assert TweetMessageRenderer.display_username("q:#tagquery", tweet) == "AuthorName"
+    assert TweetMessageRenderer.display_username("list:123", tweet) == "AuthorName"
     assert TweetMessageRenderer.display_username("AuthorName", tweet) == "AuthorName"
-    explicit_author = SimpleNamespace(username="realuser")
-    assert TweetMessageRenderer.display_username("#标签", explicit_author) == "realuser"
-    assert (
-        TweetMessageRenderer.display_username("q:#tag", explicit_author) == "realuser"
-    )
 
 
-def test_format_tweet_search_query_not_as_author():
-    tweet = TweetItem(
-        text="hello body",
-        link="https://x.com/RealUser/status/99",
-        published="",
-    )
-    text = TweetMessageRenderer.format_tweet(
-        1, "#蔚蓝档案", tweet, omit_status_url=True
-    )
-    assert "@RealUser" in text
-    assert "#蔚蓝档案" not in text.split("原文")[0]
-    assert "hello body" in text
-
-
-def test_format_tweet_telegram_header_has_explicit_link_not_query():
+def test_format_tweet_telegram_header_has_explicit_link_for_list():
     tweet = TweetItem(
         text="visible body for link",
         link="https://x.com/RealUser/status/99",
         published="",
     )
     text = TweetMessageRenderer.format_tweet(
-        1, "#tag", tweet, link_style="telegram_md", omit_status_url=False
+        1, "list:123", tweet, link_style="telegram_md", omit_status_url=False
     )
     assert text.startswith("**@RealUser**\n\n")
     assert text.endswith("\n\n[查看原帖](https://x.com/RealUser/status/99)")
     assert "visible body for link" in text
-    assert not text.startswith("[#tag]")
+    assert not text.startswith("[list:123]")
 
 
 def test_parse_timeline_extracts_body_and_username():

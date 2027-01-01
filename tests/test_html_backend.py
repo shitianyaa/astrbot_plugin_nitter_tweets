@@ -1,4 +1,4 @@
-"""HTML 时间线解析、搜索与实例轮换。"""
+"""HTML 时间线解析与实例轮换。"""
 
 from __future__ import annotations
 
@@ -6,7 +6,6 @@ import asyncio
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from types import SimpleNamespace
 from typing import ClassVar
 from unittest.mock import AsyncMock, MagicMock
 from urllib.error import HTTPError
@@ -29,181 +28,10 @@ from media_support.html_backend.logging_util import QuietHtmlLog
 from media_support.html_backend.modes import classify_page
 from media_support.html_backend.parser import parse_timeline_html
 from media_support.html_backend.pool import HtmlNitterPool, PoolConfig
-from media_support.html_backend.query import (
-    MAX_QUERY_LENGTH,
-    decode_watch_query,
-    encode_watch_query,
-    normalize_query,
-    normalize_watch_query,
-    query_kind,
-    seen_account_key_for_query,
-)
 from media_support.html_backend.service import HtmlBackendConfig, HtmlNitterService
 from media_support.network import SafeRedirectHandler, UnsafeUrlError, validate_http_url
 from media_support.nitter import NitterService
 from shared.utils import TweetItem, TweetMedia
-
-# 查询解析
-
-
-def test_query_kind_leading_hash_is_tag():
-    assert query_kind("#圣娅") == "tag"
-    assert query_kind("  #a ") == "tag"
-
-
-def test_query_kind_no_leading_hash_is_phrase():
-    assert query_kind("python programming") == "phrase"
-    assert query_kind("foo #bar") == "phrase"
-    assert query_kind("蔚蓝档案 攻略") == "phrase"
-
-
-def test_normalize_query_never_auto_hash():
-    assert normalize_query("  hello  ") == "hello"
-    assert not normalize_query("hello").startswith("#")
-
-
-def test_normalize_watch_query_tag_fixup_and_phrase_no_hash():
-    q, kind = normalize_watch_query("圣娅", "tag")
-    assert kind == "tag"
-    assert q == "#圣娅"
-    q2, kind2 = normalize_watch_query("python", "phrase")
-    assert kind2 == "phrase"
-    assert q2 == "python"
-    assert not q2.startswith("#")
-
-
-def test_normalize_watch_query_infers_type_when_missing():
-    q, kind = normalize_watch_query("#x", None)
-    assert kind == "tag" and q == "#x"
-    q2, kind2 = normalize_watch_query("x", None)
-    assert kind2 == "phrase" and q2 == "x"
-
-
-def test_seen_account_key_casefold():
-    assert seen_account_key_for_query("#AB") == "q:#ab"
-    assert seen_account_key_for_query("  Hello ") == "q:hello"
-
-
-def test_explicit_query_type_round_trips_through_string_storage():
-    encoded = encode_watch_query("#literal", "phrase")
-    assert encoded.startswith("nitter-query:phrase:")
-    assert normalize_watch_query(encoded) == ("#literal", "phrase")
-    assert decode_watch_query(encoded) == ("#literal", "phrase")
-
-    encoded_tag = encode_watch_query("literal", "tag")
-    assert normalize_watch_query(encoded_tag) == ("#literal", "tag")
-
-
-def test_query_length_is_rejected_without_truncating_seen_keys():
-    too_long = "x" * (MAX_QUERY_LENGTH + 1)
-    assert normalize_query(too_long) == ""
-    assert normalize_watch_query(too_long)[0] == ""
-    assert seen_account_key_for_query(too_long) == ""
-    raw = "x" * MAX_QUERY_LENGTH
-    assert normalize_watch_query(raw, "tag")[0] == ""
-    assert encode_watch_query(raw, "tag") == ""
-    assert normalize_query("ß" * 101) == ""
-
-
-def test_manual_search_reports_query_length_before_network_call():
-    host = ManualCommandMixin()
-    host.default_limit = 5
-    host.search_max_limit = 10
-    query, limit, _sort, error = host._parse_search_args(
-        SimpleNamespace(get_message_str=lambda: ""),
-        "x" * (MAX_QUERY_LENGTH + 1),
-    )
-    assert query == ""
-    assert limit == 0
-    assert str(MAX_QUERY_LENGTH) in error
-
-
-def _parse(text, default_limit=5, max_limit=10):
-    host = ManualCommandMixin()
-    host.default_limit = default_limit
-    host.search_max_limit = max_limit
-    return host._parse_search_args(
-        SimpleNamespace(get_message_str=lambda: ""),
-        text,
-    )
-
-
-@pytest.mark.parametrize(
-    ("raw", "expected_query", "expected_limit", "expected_sort", "error_sub"),
-    [
-        ("纳西妲 top 5", "纳西妲", 5, "top", ""),
-        ("纳西妲 热门", "纳西妲", 5, "top", ""),
-        ("toproad 5", "toproad", 5, "", ""),
-        ("top gear 5", "top gear", 5, "", ""),
-        ("hltv top 10 -n 10 -top", "hltv top 10", 10, "top", ""),
-        ("1984 -n 5", "1984", 5, "", ""),
-        ("-top -n 8 蔚蓝档案", "蔚蓝档案", 8, "top", ""),
-        ("蔚蓝档案 -top -n 8", "蔚蓝档案", 8, "top", ""),
-        ("csgo -valorant -n 5 -top", "csgo -valorant", 5, "top", ""),
-        ("-topgear -n 3", "-topgear", 3, "", ""),
-        ("蔚蓝档案 -n 5G", "蔚蓝档案 -n 5G", 5, "", ""),
-        ("纳西妲 5 热门", "纳西妲", 5, "top", ""),
-        ("deepseek娘 -3", "deepseek娘", 3, "", ""),
-        ("deepseek娘 -3 -top", "deepseek娘", 3, "top", ""),
-        ("deepseek娘 -last", "deepseek娘", 5, "latest", ""),
-        ("deepseek娘 -最新", "deepseek娘", 5, "latest", ""),
-        ("deepseek娘 -top -last", "deepseek娘", 5, "latest", ""),
-        ("deepseek娘 -last -top", "deepseek娘", 5, "top", ""),
-        ("csgo -valorant -3", "csgo -valorant", 3, "", ""),
-        ("deepseek娘 -5G", "deepseek娘 -5G", 5, "", ""),
-        ("deepseek娘 -0", None, None, None, "数量至少为 1"),
-        ("白丝 -min_faves:100 -3", "白丝 -min_faves:100", 3, "", ""),
-        ("deepseek娘 -3 -n 5", "deepseek娘", 5, "", ""),
-        ("deepseek娘 -n 5 -3", "deepseek娘", 3, "", ""),
-    ],
-)
-def test_parse_search_args_and_cli_flags(
-    raw, expected_query, expected_limit, expected_sort, error_sub
-):
-    query, limit, sort, error = _parse(raw)
-    if error_sub:
-        assert error_sub in error
-        return
-    assert not error
-    assert query == expected_query
-    assert limit == expected_limit
-    assert sort == expected_sort
-
-
-def test_search_query_key_latest_gets_suffix():
-    """Explicit -last (sort='latest') must not share key with no-flag (sort='')."""
-    host = ManualCommandMixin()
-    key_none = host._search_query_key("deepseek娘", "")
-    key_latest = host._search_query_key("deepseek娘", "latest")
-    key_top = host._search_query_key("deepseek娘", "top")
-    assert key_none != key_latest
-    assert key_none != key_top
-    assert key_latest != key_top
-
-
-def test_media_search_appended_filter_media_exceeds_max_length():
-    host = ManualCommandMixin()
-    host.default_limit = 5
-    host.search_max_limit = 10
-
-    raw_query = "x" * 195
-    q, _limit, _sort, error = host._parse_search_args(
-        SimpleNamespace(get_message_str=lambda: ""),
-        raw_query,
-    )
-    assert error == ""
-    assert q == raw_query
-
-    event = SimpleNamespace(
-        stop_event=MagicMock(),
-        get_message_str=lambda: "",
-        send=AsyncMock(),
-        plain_result=lambda s: s,
-    )
-    asyncio.run(host._cmd_tweet_search_impl(event, raw_query, is_media_search=True))
-    event.send.assert_awaited_once()
-    sent_msg = event.send.call_args[0][0]
-    assert f"加上搜图过滤后最多 {MAX_QUERY_LENGTH} 字符" in sent_msg
 
 
 def test_parse_timeline_html_minimal_fixture():
@@ -309,7 +137,7 @@ def test_html_fetch_user_always_uses_the_shared_pool():
     service.pool.fetch_user = MagicMock(return_value=("https://a.example", []))
     assert service.fetch_user("testuser", limit=5) == ("https://a.example", [])
     service.pool.fetch_user.assert_called_once_with(
-        "testuser", 5, instance=None, filter_reposts=None
+        "testuser", 5, instance=None, filter_reposts=None, anchor_ids=None
     )
 
 
@@ -449,14 +277,12 @@ def test_process_goes_to_debug_and_session_load_is_suppressed():
     log = QuietHtmlLog(main.append, debug_emit=debug.append)
     log("session load nitter.example keys=['a']")
     processes = [
-        "search try 1/3 query='#x' kind=tag",
         "user try 1/2 user=nasa",
         "list try 1/2 list_id=123",
-        "search empty, rotate next (1/3)",
         "user empty, rotate next (1/3)",
         "defer cooling remain=30s",
         "defer cooling remain=10s",
-        "search global retry 1/2: all cooling",
+        "list global retry 1/2: all cooling",
     ]
     for text in processes:
         log(text)
@@ -468,11 +294,11 @@ def test_attempt_failures_go_to_debug_and_rotation_summaries_stay_visible():
     main, debug = [], []
     log = QuietHtmlLog(main.append, debug_emit=debug.append)
     messages = [
-        "search fail, rotate next (1/2): HTTP 503",
-        "search ok after rotate tried=2/2",
-        "search empty after rotate hosts=2",
+        "list fail, rotate next (1/2): HTTP 503",
+        "list ok after rotate tried=2/2",
+        "list empty after rotate hosts=2",
         "punish host http=429 cooldown=30s",
-        "search fail, rotate next (2/2): invalid page",
+        "list fail, rotate next (2/2): invalid page",
     ]
     for text in messages:
         log(text)
@@ -497,33 +323,10 @@ def test_service_wraps_callbacks_and_keeps_both_routes():
         HtmlBackendConfig(), log=main.append, debug_log=debug.append
     )
     service.log("session load host keys=[]")
-    service.log("search try 1/1 query='q' kind=phrase")
+    service.log("list try 1/1 list_id=123")
     service.log("punish host http=429 cooldown=30s")
     assert main == ["punish host http=429 cooldown=30s"]
-    assert debug == ["search try 1/1 query='q' kind=phrase"]
-
-
-def test_search_process_does_not_include_raw_query(monkeypatch):
-    from unittest.mock import MagicMock
-
-    from media_support.html_backend.pool import (
-        HtmlNitterPool,
-        HtmlSearchResult,
-        PoolConfig,
-    )
-
-    log = MagicMock()
-    pool = HtmlNitterPool(PoolConfig(instances=[]), log=log)
-    monkeypatch.setattr(
-        pool, "_hosts_for_rotation", lambda instance: ["http://test.example"]
-    )
-    monkeypatch.setattr(pool, "_paginate_search", lambda *a, **kw: HtmlSearchResult([]))
-    pool.search("private query token=secret", limit=1)
-    lines = [call.args[0] for call in log.call_args_list]
-    assert any("query_chars=" in line for line in lines)
-    assert all(
-        "private query" not in line and "token=secret" not in line for line in lines
-    )
+    assert debug == ["list try 1/1 list_id=123"]
 
 
 def test_production_service_records_debug_even_with_default_config(monkeypatch):
@@ -535,21 +338,21 @@ def test_production_service_records_debug_even_with_default_config(monkeypatch):
     monkeypatch.setattr("shared.observability.logger", MagicMock())
     log_buffer.clear()
     service = NitterService({})
-    service.html.log("search try 1/1 query='q' kind=phrase")
-    service.html.log("search fail, rotate next: timeout")
+    service.html.log("list try 1/1 list_id=123")
+    service.html.log("list fail, rotate next: timeout")
     assert len(log_buffer.snapshot(ring="debug")) == 2
     assert log_buffer.snapshot() == []
     log_buffer.clear()
 
 
-# 搜索排序与实例轮换
+# List 抓取与实例轮换
 
 
-def _pool(hosts: list[str], *, search_sort: str = "latest") -> HtmlNitterPool:
+def _pool(hosts: list[str]) -> HtmlNitterPool:
     from media_support.host_score import HostScoreBook
 
     pool = HtmlNitterPool.__new__(HtmlNitterPool)
-    pool.config = PoolConfig(instances=hosts, max_pages=1, search_sort=search_sort)
+    pool.config = PoolConfig(instances=hosts, max_pages=1)
     pool.instances = [pool._norm(h) for h in hosts]
     pool.scores = HostScoreBook()
     pool.log = MagicMock()
@@ -561,26 +364,6 @@ def _pool(hosts: list[str], *, search_sort: str = "latest") -> HtmlNitterPool:
     return pool
 
 
-@pytest.mark.parametrize(
-    ("sort", "feed"), [("latest", "tweets"), ("top", "top"), ("bogus", "tweets")]
-)
-def test_search_sort_selects_nitter_feed(sort, feed):
-    """Configured sort chooses the search feed; invalid values use latest."""
-    pool = _pool(["http://nitter:8080"], search_sort=sort)
-    captured_paths = []
-
-    def get_html(base, path):
-        captured_paths.append(path)
-        return b"<html></html>"
-
-    pool._get_html = get_html
-    pool._paginate_search("http://nitter:8080", "test", 5, kind="phrase")
-    assert captured_paths
-    assert all(f"f={feed}" in path for path in captured_paths)
-    other_feed = "tweets" if feed == "top" else "top"
-    assert all(f"f={other_feed}" not in path for path in captured_paths)
-
-
 def _tweet(status_id: str) -> TweetItem:
     return TweetItem(
         text=f"t{status_id}",
@@ -589,7 +372,7 @@ def _tweet(status_id: str) -> TweetItem:
     )
 
 
-def test_search_rotates_to_next_host_on_failure():
+def test_list_rotates_to_next_host_on_failure():
     pool = _pool(
         [
             "https://a.example",
@@ -599,7 +382,7 @@ def test_search_rotates_to_next_host_on_failure():
     )
     tried: list[str] = []
 
-    def paginate(base, query, limit, *, kind, max_pages=None, **kwargs):
+    def paginate(base, list_id, limit, **kwargs):
         tried.append(base)
         if "a.example" in base:
             raise RuntimeError("a down")
@@ -607,9 +390,9 @@ def test_search_rotates_to_next_host_on_failure():
             return [_tweet("2")]
         return [_tweet("3")]
 
-    pool._paginate_search = paginate  # type: ignore[method-assign]
+    pool._paginate_list = paginate  # type: ignore[method-assign]
 
-    base, tweets = pool.search("#foo", 5, kind="tag")
+    base, tweets = pool.fetch_list("123", 5)
     assert "b.example" in base
     assert [t.status_id for t in tweets] == ["2"]
     assert tried == [
@@ -622,23 +405,23 @@ def test_search_rotates_to_next_host_on_failure():
     assert "ok after rotate" in log_text
 
 
-def test_search_prefers_higher_success_score():
+def test_list_prefers_higher_success_score():
     hosts = ["https://a.example", "https://b.example", "https://c.example"]
     pool = _pool(hosts)
     pool.scores.record_success("https://c.example")
     starts: list[str] = []
 
-    def paginate(base, query, limit, *, kind, max_pages=None, **kwargs):
+    def paginate(base, list_id, limit, **kwargs):
         starts.append(base)
         return [_tweet("9")]
 
-    pool._paginate_search = paginate  # type: ignore[method-assign]
+    pool._paginate_list = paginate  # type: ignore[method-assign]
 
-    pool.search("q1", 3, kind="phrase")
+    pool.fetch_list("123", 3)
     assert starts[0].endswith("c.example")
 
 
-def test_search_tries_cooling_host_after_ready_fail():
+def test_list_tries_cooling_host_after_ready_fail():
     pool = _pool(["https://ready.example", "https://cool.example"])
 
     def is_cooling(host: str) -> bool:
@@ -647,31 +430,31 @@ def test_search_tries_cooling_host_after_ready_fail():
     pool.limiter.is_cooling = MagicMock(side_effect=is_cooling)
     tried: list[str] = []
 
-    def paginate(base, query, limit, *, kind, max_pages=None, **kwargs):
+    def paginate(base, list_id, limit, **kwargs):
         tried.append(base)
         if "ready" in base:
             raise RuntimeError("ready failed")
         return [_tweet("7")]
 
-    pool._paginate_search = paginate  # type: ignore[method-assign]
-    base, tweets = pool.search("x", 2, kind="phrase")
+    pool._paginate_list = paginate  # type: ignore[method-assign]
+    base, tweets = pool.fetch_list("123", 2)
     assert "cool.example" in base
     assert tried[0].endswith("ready.example")
     assert tried[1].endswith("cool.example")
     assert tweets[0].status_id == "7"
 
 
-def test_search_explicit_instance_does_not_rotate_pool():
+def test_list_explicit_instance_does_not_rotate_pool():
     pool = _pool(["https://a.example", "https://b.example"])
     tried: list[str] = []
 
-    def paginate(base, query, limit, *, kind, max_pages=None, **kwargs):
+    def paginate(base, list_id, limit, **kwargs):
         tried.append(base)
         raise RuntimeError("only this host")
 
-    pool._paginate_search = paginate  # type: ignore[method-assign]
-    with pytest.raises(RuntimeError, match="HTML search failed"):
-        pool.search("q", 1, kind="phrase", instance="https://a.example")
+    pool._paginate_list = paginate  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="HTML list failed"):
+        pool.fetch_list("123", 1, instance="https://a.example")
     assert tried == ["https://a.example"]
 
 
@@ -683,81 +466,67 @@ def test_hosts_for_probe_alias():
     assert len(rotated) == 2
 
 
-def test_search_all_hosts_empty_returns_empty_not_raise():
-    """Pure-RT-only / empty timelines must not hard-fail tag schedule."""
+def test_list_all_hosts_empty_returns_empty_not_raise():
+    """Pure-RT-only / empty timelines must not hard-fail List schedule."""
     pool = _pool(["https://a.example", "https://b.example"])
     tried: list[str] = []
 
-    def paginate(base, query, limit, *, kind, max_pages=None, **kwargs):
+    def paginate(base, list_id, limit, **kwargs):
         tried.append(base)
         return []
 
-    pool._paginate_search = paginate  # type: ignore[method-assign]
-    base, tweets = pool.search("#foo", 20, kind="tag")
+    pool._paginate_list = paginate  # type: ignore[method-assign]
+    base, tweets = pool.fetch_list("123", 20)
     assert tweets == []
     assert base in {"https://a.example", "https://b.example"}
     assert len(tried) == 2
     assert tweets.host_attempts == ["#1=空结果", "#2=空结果"]
 
 
-def test_search_empty_result_reports_mixed_host_attempts():
+def test_list_empty_result_reports_mixed_host_attempts():
     pool = _pool(["https://a.example", "https://b.example"])
 
-    def paginate(base, query, limit, *, kind, max_pages=None, **kwargs):
-        del query, limit, kind, max_pages
+    def paginate(base, list_id, limit, **kwargs):
+        del list_id, limit
         if "a.example" in base:
             raise RuntimeError("a.example HTTP 403")
         return []
 
-    pool._paginate_search = paginate  # type: ignore[method-assign]
-    _base, tweets = pool.search("#foo", 20, kind="tag")
+    pool._paginate_list = paginate  # type: ignore[method-assign]
+    _base, tweets = pool.fetch_list("123", 20)
 
     assert tweets.host_attempts == ["#1=HTTP 403", "#2=空结果"]
 
 
-def test_search_empty_result_preserves_rt_filter_statistics():
-    from media_support.html_backend.pool import HtmlSearchResult
+def test_list_empty_result_preserves_rt_filter_statistics():
+    from media_support.html_backend.pool import HtmlListResult
 
     pool = _pool(["https://a.example", "https://b.example"])
 
-    def paginate(base, query, limit, *, kind, max_pages=None, **kwargs):
-        del base, query, limit, kind, max_pages
-        return HtmlSearchResult([], raw_item_count=3, retweet_filtered=3)
+    def paginate(base, list_id, limit, **kwargs):
+        del base, list_id, limit
+        return HtmlListResult([], raw_item_count=3, retweet_filtered=3)
 
-    pool._paginate_search = paginate  # type: ignore[method-assign]
-    _base, tweets = pool.search("#foo", 20, kind="tag")
+    pool._paginate_list = paginate  # type: ignore[method-assign]
+    _base, tweets = pool.fetch_list("123", 20)
     assert tweets == []
     assert tweets.raw_item_count == 6
     assert tweets.retweet_filtered == 6
 
 
-def test_search_empty_then_hit_uses_later_host():
-    pool = _pool(["https://empty.example", "https://hit.example"])
-
-    def paginate(base, query, limit, *, kind, max_pages=None, **kwargs):
-        if "empty" in base:
-            return []
-        return [_tweet("42")]
-
-    pool._paginate_search = paginate  # type: ignore[method-assign]
-    base, tweets = pool.search("phrase", 5, kind="phrase")
-    assert "hit.example" in base
-    assert [t.status_id for t in tweets] == ["42"]
-
-
-def test_search_all_hosts_error_still_raises(monkeypatch):
+def test_list_all_hosts_error_still_raises(monkeypatch):
     pool = _pool(["https://a.example", "https://b.example"])
     sleeps = []
     tried = []
     monkeypatch.setattr("media_support.html_backend.pool.time.sleep", sleeps.append)
 
-    def paginate(base, query, limit, *, kind, max_pages=None, **kwargs):
+    def paginate(base, list_id, limit, **kwargs):
         tried.append(base)
         raise RuntimeError(f"down {base}")
 
-    pool._paginate_search = paginate  # type: ignore[method-assign]
-    with pytest.raises(RuntimeError, match="HTML search failed"):
-        pool.search("q", 1, kind="phrase")
+    pool._paginate_list = paginate  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="HTML list failed"):
+        pool.fetch_list("123", 1)
     assert len(tried) == len(pool.instances) * pool.config.max_global_retries
     assert sleeps == [pool.config.retry_delay_base]
 
@@ -765,7 +534,7 @@ def test_search_all_hosts_error_still_raises(monkeypatch):
 def test_fetch_user_all_hosts_empty_returns_empty_not_raise():
     pool = _pool(["https://a.example", "https://b.example"])
 
-    def paginate(base, user, limit):
+    def paginate(base, user, limit, **kwargs):
         return []
 
     pool._paginate_user = paginate  # type: ignore[method-assign]
@@ -822,22 +591,7 @@ def test_pool_rotate_fail_logs_redact_instance_urls_and_sensitive_info():
     assert "supersecret" not in user_fail_logs[0]
     assert "实例地址" in user_fail_logs[0]
 
-    # 2. search
-    logged.clear()
-    pool._paginate_search = MagicMock(
-        side_effect=RuntimeError(
-            "connect failed to https://my-search.internal:8443/search?auth=supersecret"
-        )
-    )
-    with pytest.raises(RuntimeError):
-        pool.search("foo", 5, kind="phrase")
-    search_fail_logs = [m for m in logged if "search fail" in m]
-    assert len(search_fail_logs) == 1
-    assert "https://my-search.internal:8443" not in search_fail_logs[0]
-    assert "supersecret" not in search_fail_logs[0]
-    assert "实例地址" in search_fail_logs[0]
-
-    # 3. fetch_list
+    # 2. fetch_list
     logged.clear()
     pool._paginate_list = MagicMock(
         side_effect=RuntimeError(
@@ -860,7 +614,7 @@ def test_pool_rotate_fail_logs_redact_instance_urls_and_sensitive_info():
     "url",
     [
         "http://127.0.0.1:8080/NASA",
-        "http://nitter:8080/search?q=test",
+        "http://nitter:8080/user?cursor=test",
         "http://host.docker.internal:8080/NASA",
         "http://169.254.169.254/latest/meta-data",
     ],
@@ -1241,7 +995,7 @@ def test_get_html_transport_error_records_failure():
     pool.gates.ensure = MagicMock(return_value=True)
 
     try:
-        pool._get_html("https://down.example", "/search?q=x")
+        pool._get_html("https://down.example", "/user?cursor=x")
         raised = False
     except TimeoutError:
         raised = True
@@ -1279,29 +1033,16 @@ def test_get_html_explicit_failure_not_double_scored():
     assert pool.scores.score("x.example") == DEFAULT_SCORE * FAILURE_FACTOR
 
 
-def test_search_empty_soft_success_and_nonempty_full():
-    from unittest.mock import MagicMock
-
+def test_list_empty_soft_success_and_nonempty_full():
     from media_support.host_score import (
         DEFAULT_SCORE,
         SOFT_SUCCESS_DELTA,
         SUCCESS_DELTA,
-        HostScoreBook,
     )
-    from media_support.html_backend.pool import HtmlNitterPool, PoolConfig
-    from shared.utils import TweetItem
 
-    pool = HtmlNitterPool.__new__(HtmlNitterPool)
-    pool.config = PoolConfig(instances=["https://a.example", "https://b.example"])
-    pool.instances = ["https://a.example", "https://b.example"]
-    pool.scores = HostScoreBook()
-    pool.log = MagicMock()
-    pool.session = MagicMock()
-    pool.session.host_of = lambda base: base.replace("https://", "").split("/")[0]
-    pool.limiter = MagicMock()
-    pool.limiter.is_cooling = MagicMock(return_value=False)
+    pool = _pool(["https://a.example", "https://b.example"])
 
-    def paginate(base, query, limit, *, kind, max_pages=None, **kwargs):
+    def paginate(base, list_id, limit, **kwargs):
         if "a.example" in base:
             return []
         return [
@@ -1312,8 +1053,8 @@ def test_search_empty_soft_success_and_nonempty_full():
             )
         ]
 
-    pool._paginate_search = paginate  # type: ignore[method-assign]
-    base, tweets = pool.search("q", 5, kind="phrase")
+    pool._paginate_list = paginate  # type: ignore[method-assign]
+    base, tweets = pool.fetch_list("123", 5)
     assert "b.example" in base
     assert len(tweets) == 1
     assert pool.scores.score("a.example") == DEFAULT_SCORE + SOFT_SUCCESS_DELTA

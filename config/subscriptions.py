@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 try:
     from ..shared import normalize_username
@@ -13,13 +13,13 @@ try:
         normalize_group_id,
     )
     from ..shared.observability import safe_log, sanitize_diagnostic
-    from ..shared.watch_query import encode_watch_query
     from .compat import (
         TWEET_GROUP_TEMPLATE_KEY,
         TWEET_GROUP_TEMPLATE_KEY_FIELD,
         config_get,
         config_set,
     )
+    from .groups import is_retired_group
 except ImportError:
     from config.compat import (
         TWEET_GROUP_TEMPLATE_KEY,
@@ -27,6 +27,7 @@ except ImportError:
         config_get,
         config_set,
     )
+    from config.groups import is_retired_group
     from shared import normalize_username
     from shared.group_ids import (
         DEFAULT_GROUP_ALIASES,
@@ -35,7 +36,6 @@ except ImportError:
         normalize_group_id,
     )
     from shared.observability import safe_log, sanitize_diagnostic
-    from shared.watch_query import encode_watch_query
 
 if TYPE_CHECKING:
     try:
@@ -70,6 +70,15 @@ def ensure_default_import_group(config, config_reader) -> ScheduleGroup:
         raw_groups = [raw_groups]
     elif not isinstance(raw_groups, list):
         raw_groups = []
+
+    if any(
+        isinstance(raw, dict)
+        and is_retired_group(raw)
+        and raw.get("group_id")
+        and normalize_group_id(raw["group_id"]) == DEFAULT_GROUP_ID
+        for raw in raw_groups
+    ):
+        raise RuntimeError("默认分组 ID 已被旧分组占用，请指定其他博主分组")
 
     default_group = {
         TWEET_GROUP_TEMPLATE_KEY_FIELD: TWEET_GROUP_TEMPLATE_KEY,
@@ -128,26 +137,6 @@ def set_import_group_users(
     raw[TWEET_GROUP_TEMPLATE_KEY_FIELD] = TWEET_GROUP_TEMPLATE_KEY
     # 批量增删只编辑有效项，保留隔离的无效条目供后续修复。
     raw["watch_users"] = [*users, *parsed.users_info.invalid_entries]
-    config_set(config, "tweet_groups", groups)
-
-
-def set_import_group_queries(
-    config,
-    config_reader,
-    group: ScheduleGroup | None,
-    queries: list[Any],
-) -> None:
-    """Persist tag queries using the schema-compatible reversible strings."""
-    if group is None:
-        raise RuntimeError("标签订阅必须指定标签分组")
-    groups, raw, parsed = _find_import_group(config, config_reader, group)
-    if not parsed.is_tag_group:
-        raise RuntimeError("标签订阅必须指定标签分组")
-    valid = config_reader.parse_watch_queries(queries).queries
-    raw["group_type"] = "tag"
-    raw[TWEET_GROUP_TEMPLATE_KEY_FIELD] = "tag"
-    raw["watch_queries"] = [encode_watch_query(item.query, item.type) for item in valid]
-    raw["watch_queries"].extend(parsed.queries_info.raw_invalid_entries)
     config_set(config, "tweet_groups", groups)
 
 
@@ -227,32 +216,15 @@ def apply_subscription_change(
     config, config_reader, group: ScheduleGroup, entries: list[str], *, delete: bool
 ) -> SubscriptionChange:
     """在配置副本上应用订阅增删，仅在有变更时保存。"""
-    if group.is_tag_group:
-        sources = {
-            item.account_key: encode_watch_query(item.query, item.type)
-            for item in group.queries
-        }
-    elif group.is_blogger_group:
-        sources = {user.lower(): user for user in group.users}
-    else:
-        raise ValueError("List 分组不支持博主或标签订阅操作")
+    if not group.is_blogger_group:
+        raise ValueError("仅博主分组支持导入或删除关注账号")
+    sources = {user.lower(): user for user in group.users}
 
     result = SubscriptionChange(total_after=len(sources))
     seen: set[str] = set()
     for raw in entries:
-        if group.is_tag_group:
-            queries = config_reader.parse_watch_queries([raw]).queries
-            if not queries:
-                result.invalid.append(raw)
-                continue
-            item = queries[0]
-            name = item.query
-            key = item.account_key
-            value = encode_watch_query(name, item.type)
-        else:
-            name = normalize_import_username(raw)
-            key = name.lower()
-            value = name
+        name = normalize_import_username(raw)
+        key = name.lower()
         if not name:
             result.invalid.append(raw)
         elif key in seen or (not delete and key in sources):
@@ -260,8 +232,8 @@ def apply_subscription_change(
         else:
             seen.add(key)
             if not delete:
-                sources[key] = value
-                result.affected.append(value)
+                sources[key] = name
+                result.affected.append(name)
             elif key in sources:
                 result.affected.append(sources.pop(key))
             else:
@@ -270,8 +242,7 @@ def apply_subscription_change(
     if not result.affected:
         return result
     edit = PushConfigEdit(config)
-    setter = set_import_group_queries if group.is_tag_group else set_import_group_users
-    setter(edit.draft, config_reader, group, list(sources.values()))
+    set_import_group_users(edit.draft, config_reader, group, list(sources.values()))
     result.save_error = edit.save()
     if result.save_error:
         result.affected.clear()

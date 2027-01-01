@@ -1,6 +1,6 @@
 # 升级与排障
 
-[返回首页](../README.md) · [配置指南](./configuration.md) · [订阅与推送](./subscriptions.md) · [旧文档对照](#旧文档路径对照)
+[返回首页](../README.md) · [配置指南](./configuration.md) · [订阅与推送](./subscriptions.md)
 
 遇到漏推或重复发送，先保存本轮检查摘要，再查看推送历史和目标会话。
 清理推送进度会改变下次检查的基线。查明原因前请保留现场。
@@ -16,10 +16,28 @@
 数据目录由 AstrBot 分配。请在实际运行环境或持久化挂载中查找，避免误备份源码目录。
 `/订阅导出` 适合核对来源，无法恢复检查进度、暂停状态和发送历史。
 
+## v3.1.0 升级说明
+
+升级前请[备份配置](#升级前备份)。博主与公开 List 分组可以继续使用。
+推文搜索、搜图、热搜和标签订阅已移除，[旧标签分组不再参与检查](#旧标签分组不再显示)。
+
+以下五项改为固定值，旧值不再生效。AstrBot 加载配置时可能清理这些字段。
+
+| 旧字段 | 升级后的行为 |
+| --- | --- |
+| `push.send_target_interval` | 切换推送目标时等待 1.5 秒 |
+| `push.send_user_interval` | 串行处理订阅源或批次时等待 2 秒 |
+| `push.manual_send_interval` | 手动查询逐条发送时不额外等待 |
+| `basic.request_timeout` | Nitter RSS 和 HTML 单次请求超时 12 秒 |
+| `media.media_timeout` | 单次媒体解析或下载超时 25 秒 |
+
+此前把间隔设为 0 的大分组可能需要更长时间才能完成一轮推送。此前设置的间隔较长时，推送可能变快。
+分组检查计划、批量翻译开关和每批条数仍可调整。
+
 ## v3.0.0 升级说明
 
-正式支持从 **v2.5.0 起的 2.x 分组配置（含 v2.6.x）无感升级**。
-标准配置可直接升级，无需逐组重建。更早版本请先核对下表。
+**v2.5.0 起的 2.x 配置（含 v2.6.x）可直接升级**，博主与 List 分组无需重建。
+更早版本请先核对下表。
 
 | 原版本或配置 | 启动时的处理 | 升级后重点核对 |
 | --- | --- | --- |
@@ -49,7 +67,7 @@
 | 分组 `daily_check_enabled` | 迁移一次性消费旧关闭状态，关闭过的时间列表会清空，此后由有效时间派生 |
 | `_group_schedule_migrated` 等旧迁移标记 | 统一由根级 `_config_version` 管理 |
 | `user_agent`、`media_user_agent`、`xdown_api_url` | 不再通过这些字段定制请求 |
-| `search_instances`、`blogger_html_instances`、`concurrent_fetch_instances` | 手动整理到 `basic.instances`，勿依赖旧地址列表 |
+| `blogger_html_instances`、`concurrent_fetch_instances` | 手动整理到 `basic.instances`，勿依赖旧地址列表 |
 | `brief_log_enabled`、旧并发及重试参数 | 使用内置策略，通过面板切换日志视图 |
 
 原来按目标保存的字典式黑名单会归一为列表。原有稳定分组 ID 应保留。
@@ -80,7 +98,7 @@
 | --- | --- |
 | 没有自动检查 | 确认组已启用，间隔大于 0 或至少存在一个有效每日时间 |
 | 已暂停 | 检查全局及分组两层暂停，按需要解除，保留原启停设置 |
-| 无有效来源或目标 | 核对模板、无效条目及完整 UMO，在目标会话重新获取 `/sid` |
+| 无有效来源或目标 | 核对模板、无效条目及完整 UMO，在面板重新选择会话 |
 | 已在检查 | 等待当前任务完成，避免连续触发 |
 | `storage_not_ready` | 先排查[SQLite 状态](#sqlite-状态)，本次不会抓取或发送 |
 | 已重载但没有立即检查 | 等待下一时间槽，或由管理员在目标会话手动检查 |
@@ -93,7 +111,7 @@
 4. 看目标过滤。同一作者可能只在其中一个接收会话被屏蔽。
 5. 看投递状态。已经进入历史的失败或待核实记录需要人工核对。
 
-Tag 或 List 首轮真正没有结果时，可能要等第一次有内容才建立基线。
+List 首轮真正没有结果时，可能要等第一次有内容才建立基线。
 已捕获原始内容但全部被过滤时，插件可以记录空水位，后续符合条件的推文仍有机会进入推送。
 
 ### 只在一个群收到
@@ -105,7 +123,7 @@ Tag 或 List 首轮真正没有结果时，可能要等第一次有内容才建�
 ### 扫描未完整
 
 上次检查保存的推文 ID 用于确定增量边界。更新很快或中断很久时，翻页预算可能不足以找到旧边界。
-对已有水位、符合重建条件的 Tag / List，处理方式取决于 `max_tweets_per_check`。
+对已有水位、符合重建条件的 List，处理方式取决于 `max_tweets_per_check`。
 
 | 情况 | 结果 |
 | --- | --- |
@@ -114,18 +132,53 @@ Tag 或 List 首轮真正没有结果时，可能要等第一次有内容才建�
 | 无有效首屏 ID、入选项仍待重试或重建失败 | 保留旧水位，查看失败详情 |
 
 自动重建可能跳过未扫描到的旧帖。若频繁发生，可缩短检查间隔，给高流量来源单独分组。
-HTML 路径可适当增加 `html_max_pages`。此设置不会增加 RSS 的页数。
+List 网页补查可适当增加 `html_max_pages`。此设置不会增加 RSS 的页数。
+博主增量扫描达到[安全上限](./subscriptions.md#检查计划)仍无法确认边界时，会保留上次进度。
+高频账号可缩短检查间隔，减少单轮积压。
 
 ## 抓取失败
 
-### FxTwitter 返回 404、429 或 503
+### 旧标签分组不再显示
 
-先对比已知公开账号与原查询，再检查后端和回退结果。
-404 可能与账号、内容可见性或服务限制有关，单次响应不足以确定原因。
-429 提示限流，503 可能表示搜索等上游接口暂时不可用。
+插件仅调度博主和 List。升级前请备份配置。旧标签分组不再参与检查，也不会由插件转换为博主分组。原生设置页可能按新 Schema 清理旧字段。需要继续跟踪时，请另建博主分组或填写公开 List ID。已有推送历史仍可查看，重推仍需能匹配到有效分组和目标。
 
-减少短时间重复查询，拉长过密的检查间隔。使用 `mix` 时核对自建实例是否已配置且能提供对应能力。
-`fx` 模式下博主和搜索没有 Nitter 后备。List 故障应直接检查自建实例。
+### 自建 FxTwitter 无法访问或推图不完整
+
+- 报基址无效时，对照[基址示例](./configuration.md#自建-fxtwitter)检查协议和路径。非法配置会停用 Fx 请求，其他来源仍按原策略工作。热重载失败时需重新加载插件。
+- 时间线和单帖都返回 404 时，检查是否漏填或重复填写了 `/api`。Docker 里的 localhost 指当前容器。使用 `api` 或 `all` 代理时还需检查代理所在网络。
+- 自建站过滤转推且只取媒体时，若首次请求 `/media` 返回 HTTP 500，插件会在同站改查 `/statuses`，只保留作者媒体。失败的探测不占分页额度。保留转推时直接使用普通时间线。
+- 普通时间线可能连续多页没有媒体。若数量不足且游标停滞或达到页数上限，手动查询有命中时可返回部分结果，零命中或订阅检查则将本次 Fx 抓取视为失败并按后端策略处理。可适度提高 `html_max_pages` 或检查自建站的媒体接口。
+
+### FxTwitter 错误码对照
+
+日志里出现 `FxTwitter HTTP error <码>`、`FxTwitter returned code <码>` 或单帖预览的 `fxtwitter: HTTPError(<码>)` 时，可先按来源分层排查。
+
+#### FxEmbed / FxTwitter 接口返回
+
+| 状态码 | 常见标识 | 可能原因 |
+| --- | --- | --- |
+| `400` | 参数校验失败 | 请求参数或游标格式不合法，被服务端校验拒绝 |
+| `401` | `PRIVATE_TWEET` | 单帖属于锁推或私密账号；若是路由直接返回 `401`，则可能是请求头被网关剥离了 `User-Agent` |
+| `404` | `NOT_FOUND` | 推文已删除或 ID 无效；账号不存在或已被封禁；无凭据自建站查受限/敏感内容或查不到账号 ID；自建基址漏填或重复填写了 `/api` |
+| `500` | `API_FAIL` | 上游 X GraphQL 请求失败或响应校验未通过；常见于无凭据自建站调 `/media`、上游临时波动、游客令牌受限或带凭据账号池异常 |
+| `502` | 上游过载或网关异常 | X 下游报 `ServiceUnavailable` / 过载，或反向代理连不上后端 |
+| `503` | `UPSTREAM_UNAVAILABLE` | 上游短暂不可用或过载，或对应接口在服务端实验开关中未启用 |
+
+#### Cloudflare 或代理层拦截
+
+| 状态码 | 可能原因 |
+| --- | --- |
+| `403` | Cloudflare WAF / Bot 防护拦截、出口 IP 被封，或代理拒绝访问 |
+| `429` | 请求频率触发官方站或 Cloudflare 限流 |
+| `520`–`526` | Cloudflare 回源失败，如源站断连、超时或 TLS 握手异常 |
+| `1042` / `1101` / `1104` | Cloudflare Workers 边缘错误：`1042`/`1104` 常见于刚部署 `workers.dev` 时的短暂边缘抖动，`1101` 表示 Worker 运行时抛出未捕获异常 |
+
+#### 排查与回退行为
+
+- 先对比已知公开账号与原查询，再检查后端和回退结果；单次 `404` 不足以区分删帖、封号、受限内容或路径错误。
+- 时间线请求收到非 `2xx`（或 JSON `code >= 400`）均按失败处理；仅自建站首请求 `/media` 返回 `500` 时会自动在同站改查 `/statuses`。
+- `mix` 模式下博主时间线失败会回退到自建 Nitter；`fx` 模式没有 Nitter 后备；单帖预览失败会自动尝试 VxTwitter；List 故障直接排查自建实例。
+- 频繁遇到 `429` 或 `503` 时，减少短时间重复查询并拉长检查间隔。
 
 ### 定位自建实例问题
 
@@ -135,7 +188,6 @@ HTML 路径可适当增加 `html_max_pages`。此设置不会增加 RSS 的页�
 | 现象 | 优先检查 |
 | --- | --- |
 | 全部超时 | 从 AstrBot 所在网络核对域名、端口、访问路径和代理 |
-| RSS 成功，搜索失败 | 检查实例的 HTML 搜索支持和返回页类型 |
 | 返回登录或维护页 | 检查实例服务状态，HTTP 成功不代表拿到了时间线 |
 | 只有 List 为空 | 检查数字 ID、公开性、成员发帖和[收录延迟](./subscriptions.md#收录延迟和抓取限制) |
 | 代理开启后内网失联 | 从代理所在网络确认实例可达，检查[代理范围](./configuration.md#http-抓取代理) |
@@ -220,23 +272,16 @@ HTML 路径可适当增加 `html_max_pages`。此设置不会增加 RSS 的页�
 
 ## 旧文档路径对照
 
-旧书签或 Issue 中出现下列路径时，可从右侧进入对应主题。
+旧书签或 Issue 中出现 3.0.0 之前的文档路径时，可从右侧进入对应主题。
 
 | 原路径 | 现在的位置 |
 | --- | --- |
-| `docs/README.md` | [文档导航](../README.md#文档导航) |
-| `docs/advanced.md` | [配置](./configuration.md)、[订阅](./subscriptions.md)、[诊断脚本](./development.md#诊断脚本) |
-| `docs/faq.md` | [分组与故障排查](#分组没有推送) |
+| `docs/README.md`、`docs/project/overview.md` | [文档导航](../README.md#文档导航) |
+| `docs/advanced.md` | [配置指南](./configuration.md)、[订阅与推送](./subscriptions.md)、[诊断脚本](./development.md#诊断脚本) |
+| `docs/faq.md` | [分组没有推送](#分组没有推送) |
 | `docs/instances-guide.md` | [自建实例](./configuration.md#自建实例) |
 | `docs/twitter-lists.md` | [公开 List](./subscriptions.md#公开-list) |
-| `docs/project/README.md` | [运行时架构](./architecture.md) |
-| `docs/project/overview.md` | [项目入口](../README.md) |
-| `docs/project/architecture.md` | [运行时架构](./architecture.md) |
+| `docs/project/README.md`、`docs/project/architecture.md` | [运行时架构](./architecture.md) |
 | `docs/project/configuration.md` | [配置指南](./configuration.md) |
 | `docs/project/platform-delivery.md` | [平台差异](./configuration.md#平台差异)与[投递策略](./architecture.md#投递策略) |
-| `docs/dev/README.md` | [开发与发布](./development.md) |
-| `docs/dev/setup.md` | [开发环境](./development.md#开发环境) |
-| `docs/dev/testing.md` | [测试矩阵](./development.md#测试矩阵) |
-| `docs/dev/maintenance.md` | [发布契约](./development.md#发布契约) |
-| `docs/dev/contributing.md` | [贡献流程](./development.md#贡献流程) |
-| `docs/dev/engineering-principles.md` | [工程原则](./development.md#工程原则) |
+| `docs/dev/README.md`、`setup.md`、`testing.md`、`maintenance.md`、`contributing.md`、`engineering-principles.md` | [开发与发布](./development.md)（[开发环境](./development.md#开发环境)、[测试矩阵](./development.md#测试矩阵)、[发布契约](./development.md#发布契约)、[贡献流程](./development.md#贡献流程)、[工程原则](./development.md#工程原则)） |

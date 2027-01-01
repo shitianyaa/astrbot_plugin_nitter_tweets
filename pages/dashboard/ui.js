@@ -132,9 +132,91 @@ function openConfirm({ title, desc, confirmText = "确认", danger = false, acti
 }
 function closeConfirm() {
   els.confirmDialog.hidden = true;
+  els.confirmActionBtn.disabled = false;
+  els.confirmDesc.replaceChildren();
   els.confirmDialog.classList.remove("is-danger");
   state.pendingAction = null;
   if (state.lastFocusedElement?.focus) state.lastFocusedElement.focus();
+}
+
+/* 共享会话选择器：供分组推送目标与链接预览群聊名单复用，支持按名称/别名/平台/ID 搜索。 */
+async function openSessionPicker({
+  button,
+  title = "选择会话",
+  existing = new Set(),
+  filter = null,
+  emptyText = "暂无已知群聊或私聊，请先在目标会话发送一条消息后再刷新选择。",
+  errorText = "无法读取已知会话，请检查 AstrBot 版本或刷新重试。",
+  hintText = "仅列出 AstrBot 已记录的会话，支持按名称、别名、平台或 ID 搜索。",
+  isStillActive = () => true,
+  onAdd,
+}) {
+  if (state.actionBusy || button.disabled) return;
+  const idleText = button.textContent;
+  button.disabled = true;
+  button.textContent = "读取中…";
+  let sessions;
+  try {
+    ({ sessions } = await apiGet("web/targets/sessions"));
+  } catch {
+    if (isStillActive()) showAlert(errorText, "error");
+    return;
+  } finally {
+    button.textContent = idleText;
+    button.disabled = false;
+  }
+  if (!isStillActive() || state.actionBusy || state.pendingAction) return;
+  const candidates = (sessions || []).filter(item => !filter || filter(item));
+  if (!candidates.length) {
+    showAlert(emptyText, "warn");
+    return;
+  }
+  const existingSet = existing instanceof Set ? existing : new Set(existing);
+  const selected = new Set();
+  const search = h("input", {
+    type: "search", value: "", placeholder: "搜索群名、别名、平台或会话 ID", "aria-label": "搜索已知会话",
+    onInput: () => render(),
+  });
+  const list = h("div", { class: "replay-targets session-options" });
+  function render(limit = 50) {
+    const query = search.value.trim().toLowerCase();
+    const matches = candidates.filter(({ umo, alias, name }) =>
+      [umo, alias, name, replayTargetParts(umo).label].some(v => v.toLowerCase().includes(query)));
+    list.replaceChildren(...matches.slice(0, limit).map(({ umo, alias, name }) => {
+      const added = existingSet.has(umo);
+      const { label, id } = replayTargetParts(umo);
+      const labelTitle = [...new Set([alias, name].filter(Boolean))].join(" · ") || id;
+      return h("label", { class: "replay-target" + (added ? " offline" : "") }, [
+        h("input", {
+          type: "checkbox", value: umo, disabled: added, checked: added || selected.has(umo),
+          onChange: e => {
+            if (e.target.checked) selected.add(umo); else selected.delete(umo);
+            els.confirmActionBtn.disabled = !selected.size;
+            els.confirmActionBtn.textContent = selected.size ? `添加 (${selected.size})` : "添加";
+          },
+        }),
+        h("span", { class: "session-label" }, [
+          h("strong", { text: labelTitle }),
+          h("span", { class: "hint-subtle", text: label + (added ? " · 已添加" : "") }),
+          h("span", { class: "mono", text: umo }),
+        ]),
+      ]);
+    }));
+    if (!matches.length) list.append(h("span", { text: "没有匹配的会话" }));
+    if (matches.length > limit) list.append(h("button", {
+      type: "button", class: "btn btn-sm", text: "显示更多", onClick: () => render(limit + 50),
+    }));
+  }
+  render();
+  openConfirm({
+    title, confirmText: "添加",
+    desc: h("div", { class: "vstack" }, [
+      search, list, h("span", { class: "hint-subtle", text: hintText }),
+    ]),
+    action: () => { if (isStillActive()) onAdd([...selected]); },
+  });
+  els.confirmActionBtn.disabled = true;
+  search.focus();
 }
 
 /* ==========================================================================
@@ -219,10 +301,8 @@ function buildCmdkItems() {
     run: () => switchView(view),
   }));
   for (const g of state.groups) {
-    const count = g.group_type === "tag"
-      ? (g.watch_queries || []).length
-      : g.group_type === "list" ? (g.watch_lists || []).length : (g.watch_users || []).length;
-    const unit = g.group_type === "tag" ? "关键词" : g.group_type === "list" ? "列表" : "博主";
+    const count = g.group_type === "list" ? (g.watch_lists || []).length : (g.watch_users || []).length;
+    const unit = g.group_type === "list" ? "列表" : "博主";
     items.push({
       title: `编辑分组：${g.name}`,
       sub: `${count} ${unit}`,

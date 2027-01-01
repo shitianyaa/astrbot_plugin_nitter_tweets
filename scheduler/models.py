@@ -111,7 +111,7 @@ class PendingTweetBatch:
 
 @dataclass(slots=True)
 class PendingBaselineRebuild:
-    """A Tag/List source whose scan never reached the old watermark.
+    """A List source whose scan never reached the old watermark.
 
     `max_tweets_per_check > 0` still delivers up to that many tweets, so the
     rebuild has to wait until sending finishes: `selected_ids` collects what
@@ -426,7 +426,6 @@ class ScheduledCheckResult:
         """Format a complete, sanitized multi-line check summary."""
         type_map = {
             "blogger": "博主推文",
-            "tag": "标签 / 关键词",
             "list": "Twitter List",
         }
         type_cn = type_map.get(self.group_type, self.group_type)
@@ -510,10 +509,18 @@ class ScheduledCheckResult:
         successful_instances: list[str] = []
         routes: dict[str, list[str]] = {}
         failures: dict[str, str] = {}
+        fx_failed = fx_skipped = fx_recovered = 0
         if self.source_attempts:
             for source_name, attempts in self.source_attempts.items():
                 if not attempts:
                     continue
+                if attempts[0].startswith(("FxTwitter=失败", "FxTwitter=跳过")):
+                    if attempts[0].startswith("FxTwitter=跳过"):
+                        fx_skipped += 1
+                    else:
+                        fx_failed += 1
+                    if any(item.endswith("=成功") for item in attempts[1:]):
+                        fx_recovered += 1
                 for item in attempts:
                     inst, separator, status = str(item).partition("=")
                     if separator and status == "成功":
@@ -552,6 +559,11 @@ class ScheduledCheckResult:
                     trace_str = " ➔ ".join(trace_parts)
                     routes.setdefault(trace_str, []).append(label)
 
+        if fx_skipped:
+            lines.append(
+                f"  FxTwitter 熔断: 请求失败 {fx_failed} 个源，跳过 {fx_skipped} 个源，"
+                f"补查成功 {fx_recovered} 个源"
+            )
         if successful_instances:
             lines.append(
                 "  生效实例: "
@@ -838,7 +850,6 @@ class ScheduledCheckResult:
         if self.skipped_reason:
             reason_text = {
                 "no_watch_users": "未配置 watch_users",
-                "no_watch_queries": "未配置 watch_queries",
                 "no_watch_lists": "未配置 watch_lists",
                 "no_push_targets": "未配置有效 push_targets",
                 "check_already_running": "已有一次检查正在运行",
@@ -999,12 +1010,14 @@ class UserFetchResult:
     scan_complete: bool = True
     plain_text_filtered: int = 0
     error: SchedulerTaskError | None = None
-    # HTML search keeps these internal counters so a tag's first RT-only
+    # HTML keeps these internal counters so a List's first RT-only
     # response can be distinguished from a genuinely empty page.
     retweet_filtered: int = 0
     html_raw_item_count: int = 0
     fetch_status: str = ""
     host_attempts: list[str] = field(default_factory=list)
+    # Fx / 博主 HTML 已排除可疑置顶项时，候选裁剪须沿用相同的边界。
+    boundary_id: str = ""
 
 
 @dataclass(slots=True)

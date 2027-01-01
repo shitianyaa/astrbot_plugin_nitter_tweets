@@ -38,9 +38,9 @@ def _import_plugin_modules():
     _install_astrbot_logger_stub()
 
     from media_support import MediaService
-    from shared import TweetItem
+    from shared import TweetItem, clamp_float
 
-    return MediaService, TweetItem
+    return MediaService, TweetItem, clamp_float
 
 
 def _build_config(args: argparse.Namespace) -> dict:
@@ -48,7 +48,6 @@ def _build_config(args: argparse.Namespace) -> dict:
         "send_image_attachments": args.images,
         "send_video_attachments": True,
         "max_media_per_tweet": args.max_media,
-        "media_timeout": args.timeout,
         "media_max_size_mb": args.max_size_mb,
         "max_video_duration_minutes": args.max_duration_minutes,
         "media_quality": args.media_quality,
@@ -123,7 +122,7 @@ def _copy_downloaded_media(tweet, output_dir: Path | None) -> Path:
 
 
 async def _run(args: argparse.Namespace) -> int:
-    MediaService, TweetItem = _import_plugin_modules()
+    MediaService, TweetItem, clamp_float = _import_plugin_modules()
 
     tweet = TweetItem(
         text="video download test",
@@ -131,6 +130,7 @@ async def _run(args: argparse.Namespace) -> int:
         published="",
     )
     service = MediaService(_build_config(args))
+    service.timeout = clamp_float(args.timeout, 5.0, 120.0)
 
     print(f"source_url={tweet.link}")
     print(f"x_url={tweet.x_url}")

@@ -19,19 +19,27 @@ except ImportError:  # pragma: no cover
 try:
     from ..host_score import HostScoreBook
     from ..network import UnsafeUrlError, validate_http_url
+    from ..timeline_scan import (
+        MAX_INCREMENTAL_PAGES,
+        SCHEDULER_SCAN_LIMIT,
+        timeline_boundary,
+    )
     from .http_session import HTML_ACCEPT, HttpSession
     from .modes import classify_page
     from .parser import parse_timeline_html
-    from .query import normalize_query, query_kind
     from .rate_limit import RateLimitConfig, RateLimiter
 except ImportError:  # pragma: no cover
     from media_support.host_score import HostScoreBook
     from media_support.html_backend.http_session import HTML_ACCEPT, HttpSession
     from media_support.html_backend.modes import classify_page
     from media_support.html_backend.parser import parse_timeline_html
-    from media_support.html_backend.query import normalize_query, query_kind
     from media_support.html_backend.rate_limit import RateLimitConfig, RateLimiter
     from media_support.network import UnsafeUrlError, validate_http_url
+    from media_support.timeline_scan import (
+        MAX_INCREMENTAL_PAGES,
+        SCHEDULER_SCAN_LIMIT,
+        timeline_boundary,
+    )
 
 
 @dataclass
@@ -48,7 +56,6 @@ class PoolConfig:
     retry_delay_base: float = 5.0  # Base delay between global retries (seconds)
     retry_delay_on_cooldown: float = 10.0  # Delay when all instances cooling
     media_quality: str = "high"  # pbs.twimg image quality tier (high/medium/low)
-    search_sort: str = "latest"  # Nitter search f= param: latest=tweets, top=top
 
 
 class HtmlFetchError(RuntimeError):
@@ -80,8 +87,8 @@ def _format_host_failure(exc: Exception) -> str:
     return type(exc).__name__
 
 
-class HtmlSearchResult(list[TweetItem]):
-    """List-compatible search result carrying parser/filter statistics."""
+class HtmlListResult(list[TweetItem]):
+    """HTML 时间线列表，保留解析统计与扫描完整性。"""
 
     def __init__(
         self,
@@ -114,7 +121,7 @@ class HtmlSearchResult(list[TweetItem]):
                 normalized_ids.append(value)
         self.anchor_status_ids = normalized_ids[:20]
 
-    def merge_empty_attempt(self, attempt: "HtmlSearchResult") -> None:
+    def merge_empty_attempt(self, attempt: "HtmlListResult") -> None:
         # A genuinely empty mirror cannot complete another mirror's filtered scan.
         had_rows = bool(self.raw_item_count or self.retweet_filtered)
         has_rows = bool(attempt.raw_item_count or attempt.retweet_filtered)
@@ -128,9 +135,9 @@ class HtmlSearchResult(list[TweetItem]):
             dict.fromkeys([*self.anchor_status_ids, *attempt.anchor_status_ids])
         )[:20]
 
-    def limited(self, limit: int) -> HtmlSearchResult:
+    def limited(self, limit: int) -> HtmlListResult:
         """Return a bounded result while retaining parser statistics."""
-        return HtmlSearchResult(
+        return HtmlListResult(
             self[:limit],
             raw_item_count=self.raw_item_count,
             retweet_filtered=self.retweet_filtered,
@@ -290,6 +297,7 @@ class HtmlNitterPool:
         *,
         instance: str | None = None,
         filter_reposts: bool | None = None,
+        anchor_ids: list[str] | None = None,
     ) -> tuple[str, list[TweetItem]]:
         """Fetch user timeline with global retry on total failure."""
         # Skip global retry when targeting a specific instance (probe mode)
@@ -298,6 +306,7 @@ class HtmlNitterPool:
                 username,
                 limit,
                 instance=instance,
+                anchor_ids=anchor_ids,
                 **self._repost_filter_kwargs(filter_reposts),
             )
 
@@ -308,6 +317,7 @@ class HtmlNitterPool:
                     username,
                     limit,
                     instance=instance,
+                    anchor_ids=anchor_ids,
                     **self._repost_filter_kwargs(filter_reposts),
                 )
             except RuntimeError as exc:
@@ -342,6 +352,7 @@ class HtmlNitterPool:
         *,
         instance: str | None = None,
         filter_reposts: bool | None = None,
+        anchor_ids: list[str] | None = None,
     ) -> tuple[str, list[TweetItem]]:
         user = username.strip().lstrip("@")
         errors: list[str] = []
@@ -360,13 +371,14 @@ class HtmlNitterPool:
                     base,
                     user,
                     limit,
+                    anchor_ids=anchor_ids,
                     **self._repost_filter_kwargs(filter_reposts),
                 )
-                if tweets:
+                if tweets or not getattr(tweets, "scan_complete", True):
                     self.scores.record_success(host)
                     if index > 1:
                         self.log(f"user ok after rotate tried={index}/{total}")
-                    return base, tweets[:limit]
+                    return base, tweets if anchor_ids is not None else tweets[:limit]
                 empty_success_base = base
                 # Alive empty timeline: soft success (aligned with RSS empty feed).
                 self.scores.record_success(host, soft=True)
@@ -388,162 +400,6 @@ class HtmlNitterPool:
             return empty_success_base, []
         raise RuntimeError("HTML user failed: " + "; ".join(errors[-4:]))
 
-    def search(
-        self,
-        query: str,
-        limit: int,
-        *,
-        kind: str | None = None,
-        instance: str | None = None,
-        max_pages: int | None = None,
-        filter_reposts: bool | None = None,
-        anchor_ids: list[str] | None = None,
-        sort: str | None = None,
-    ) -> tuple[str, HtmlSearchResult]:
-        """Search with global retry on total failure."""
-        # Skip global retry when targeting a specific instance (probe mode)
-        if instance and str(instance).strip():
-            return self._search_once(
-                query,
-                limit,
-                kind=kind,
-                instance=instance,
-                max_pages=max_pages,
-                anchor_ids=anchor_ids,
-                sort=sort,
-                **self._repost_filter_kwargs(filter_reposts),
-            )
-
-        max_retries = self.config.max_global_retries
-        for attempt in range(max_retries):
-            try:
-                return self._search_once(
-                    query,
-                    limit,
-                    kind=kind,
-                    instance=instance,
-                    max_pages=max_pages,
-                    anchor_ids=anchor_ids,
-                    sort=sort,
-                    **self._repost_filter_kwargs(filter_reposts),
-                )
-            except RuntimeError as exc:
-                msg = str(exc)
-                is_last_attempt = attempt >= max_retries - 1
-
-                if "all instances in cooldown" in msg:
-                    if is_last_attempt:
-                        raise
-                    delay = self.config.retry_delay_on_cooldown
-                    self.log(
-                        f"search global retry {attempt + 1}/{max_retries}: "
-                        f"all cooling, wait {delay:.0f}s"
-                    )
-                    time.sleep(delay)
-                elif is_last_attempt:
-                    raise
-                else:
-                    delay = self.config.retry_delay_base * (attempt + 1)
-                    self.log(
-                        f"search global retry {attempt + 1}/{max_retries}: "
-                        f"{exc}, wait {delay:.0f}s"
-                    )
-                    time.sleep(delay)
-            except ValueError:
-                # "empty query" and similar validation errors should not retry
-                raise
-        # Unreachable (loop always raises on last attempt)
-        raise RuntimeError("search: exhausted retries")
-
-    def _search_once(
-        self,
-        query: str,
-        limit: int,
-        *,
-        kind: str | None = None,
-        instance: str | None = None,
-        max_pages: int | None = None,
-        filter_reposts: bool | None = None,
-        anchor_ids: list[str] | None = None,
-        sort: str | None = None,
-    ) -> tuple[str, HtmlSearchResult]:
-        q = normalize_query(query)
-        if not q:
-            raise ValueError("empty query")
-        resolved = (kind or query_kind(q)).strip().lower()
-        if resolved not in {"tag", "phrase"}:
-            resolved = query_kind(q)
-        errors: list[str] = []
-        # Empty after pure-RT filter is a valid search result. Keep rotating in
-        # case another mirror still has non-RT hits, but if every host only
-        # yields empty, return [] so tag schedule can skip seen init instead of
-        # treating the query as permanently failed.
-        empty_success_base: str | None = None
-        attempts: list[str] = []
-        empty_success_result = HtmlSearchResult(
-            scan_complete=False,
-            anchor_status_ids=[],
-        )
-        hosts = self._hosts_for_rotation(instance)
-        if not hosts:
-            raise RuntimeError("HTML search unavailable: all instances in cooldown")
-        total = len(hosts)
-        for index, base in enumerate(hosts, 1):
-            host = self.session.host_of(base)
-            try:
-                self.log(
-                    f"search try {index}/{total} query_chars={len(q)} kind={resolved}"
-                )
-                tweets = self._as_search_result(
-                    self._paginate_search(
-                        base,
-                        q,
-                        limit,
-                        kind=resolved,
-                        max_pages=max_pages,
-                        sort=sort,
-                        **(
-                            {"anchor_ids": anchor_ids} if anchor_ids is not None else {}
-                        ),
-                        **self._repost_filter_kwargs(filter_reposts),
-                    )
-                )
-                if tweets:
-                    if attempts:
-                        tweets.host_attempts = [*attempts, f"#{index}=成功"]
-                    self.scores.record_success(host)
-                    if index > 1:
-                        self.log(f"search ok after rotate tried={index}/{total}")
-                    return base, tweets.limited(limit) if not anchor_ids else tweets
-                empty_success_base = base
-                attempts.append(f"#{index}=空结果")
-                empty_success_result.merge_empty_attempt(tweets)
-                # Empty after RT filter: soft success, not an outage.
-                self.scores.record_success(host, soft=True)
-                errors.append(redact_instance_urls(f"#{index}: empty"))
-                self.log(
-                    f"search empty ({index}/{total}) query_chars={len(q)} kind={resolved}, "
-                    f"action={'rotate next' if index < total else 'exhausted'}"
-                )
-            except Exception as exc:
-                # Failures scored inside _get_html (including transport errors).
-                safe_err = redact_instance_urls(sanitize_sensitive_text(str(exc)))
-                errors.append(redact_instance_urls(f"#{index}: {exc}"))
-                attempts.append(f"#{index}={_format_host_failure(exc)}")
-                self.log(
-                    f"search fail (#{index}/{total}) query_chars={len(q)} kind={resolved}, "
-                    f"action={'rotate next' if index < total else 'exhausted'}: {safe_err}"
-                )
-        if empty_success_base is not None:
-            empty_success_result.host_attempts = attempts
-            self.log(
-                f"search empty after rotate hosts={total}, "
-                f"query_chars={len(q)} kind={resolved}, "
-                f"attempts={'; '.join(attempts)}"
-            )
-            return empty_success_base, empty_success_result
-        raise RuntimeError("HTML search failed: " + "; ".join(errors[-4:]))
-
     def fetch_list(
         self,
         list_id: str,
@@ -552,7 +408,7 @@ class HtmlNitterPool:
         instance: str | None = None,
         filter_reposts: bool | None = None,
         anchor_ids: list[str] | None = None,
-    ) -> tuple[str, HtmlSearchResult]:
+    ) -> tuple[str, HtmlListResult]:
         """Fetch Twitter List timeline with global retry."""
         # Skip global retry when targeting a specific instance (probe mode)
         if instance and str(instance).strip():
@@ -609,7 +465,7 @@ class HtmlNitterPool:
         instance: str | None = None,
         filter_reposts: bool | None = None,
         anchor_ids: list[str] | None = None,
-    ) -> tuple[str, HtmlSearchResult]:
+    ) -> tuple[str, HtmlListResult]:
         """Fetch Twitter List timeline (HTML only, same structure as user timeline)."""
         list_id_str = str(list_id).strip()
         if not list_id_str:
@@ -618,7 +474,7 @@ class HtmlNitterPool:
         errors: list[str] = []
         empty_success_base: str | None = None
         attempts: list[str] = []
-        empty_success_result = HtmlSearchResult(
+        empty_success_result = HtmlListResult(
             scan_complete=False,
             anchor_status_ids=[],
         )
@@ -634,7 +490,7 @@ class HtmlNitterPool:
                 paginate_kwargs = self._repost_filter_kwargs(filter_reposts)
                 if anchor_ids is not None:
                     paginate_kwargs["anchor_ids"] = anchor_ids
-                tweets = self._as_search_result(
+                tweets = self._as_list_result(
                     self._paginate_list(
                         base,
                         list_id_str,
@@ -689,7 +545,7 @@ class HtmlNitterPool:
         *,
         filter_reposts: bool | None = None,
         anchor_ids: list[str] | None = None,
-    ) -> HtmlSearchResult:
+    ) -> HtmlListResult:
         """Paginate Twitter List timeline (same HTML structure as user timeline)."""
         initial_scan = not anchor_ids
         normalized_anchor_ids = anchor_ids or []
@@ -765,7 +621,7 @@ class HtmlNitterPool:
             if retweet_filtered and not anchor_status_ids:
                 scan_complete = False
 
-        return HtmlSearchResult(
+        return HtmlListResult(
             tweets[:limit] if initial_scan else tweets,
             raw_item_count=raw_count,
             retweet_filtered=retweet_filtered,
@@ -774,11 +630,11 @@ class HtmlNitterPool:
         )
 
     @staticmethod
-    def _as_search_result(value) -> HtmlSearchResult:
+    def _as_list_result(value) -> HtmlListResult:
         """Normalize legacy or mocked list results without changing the API."""
-        if isinstance(value, HtmlSearchResult):
+        if isinstance(value, HtmlListResult):
             return value
-        return HtmlSearchResult(value or ())
+        return HtmlListResult(value or ())
 
     def _hosts_for_probe(self, instance: str | None) -> list[str]:
         """Backward-compatible alias for mirror probe / single-host selection."""
@@ -791,6 +647,7 @@ class HtmlNitterPool:
         limit: int,
         *,
         filter_reposts: bool | None = None,
+        anchor_ids: list[str] | None = None,
     ) -> list[TweetItem]:
         tweets: list[TweetItem] = []
         seen: set[str] = set()
@@ -800,7 +657,14 @@ class HtmlNitterPool:
             if filter_reposts is None
             else bool(filter_reposts)
         )
-        page_count = self._page_count(self.config.max_pages)
+        incremental = anchor_ids is not None
+        page_count = (
+            MAX_INCREMENTAL_PAGES
+            if incremental
+            else self._page_count(self.config.max_pages)
+        )
+        raw_count = 0
+        cursors: set[str] = set()
         for _ in range(page_count):
             path = f"/{quote(user)}"
             if cursor:
@@ -812,6 +676,9 @@ class HtmlNitterPool:
                 quality=self.config.media_quality,
             )
             batch = page.tweets
+            raw_count += max(page.raw_item_count, len(batch))
+            if incremental and raw_count > SCHEDULER_SCAN_LIMIT:
+                return HtmlListResult(tweets, scan_complete=False)
             if use_filter_reposts:
                 batch = [
                     t
@@ -824,122 +691,16 @@ class HtmlNitterPool:
                     continue
                 seen.add(k)
                 tweets.append(t)
-                if len(tweets) >= limit:
+                if not incremental and len(tweets) >= limit:
                     return tweets
-            if not page.next_cursor or page.next_cursor == cursor:
-                break
-            cursor = page.next_cursor
-        return tweets
-
-    def _paginate_search(
-        self,
-        base: str,
-        query: str,
-        limit: int,
-        *,
-        kind: str,
-        max_pages: int | None = None,
-        filter_reposts: bool | None = None,
-        anchor_ids: list[str] | None = None,
-        sort: str | None = None,
-    ) -> HtmlSearchResult:
-        initial_scan = not anchor_ids
-        boundary_ids = {
-            str(status_id).strip()
-            for status_id in (anchor_ids or [])
-            if str(status_id or "").strip()
-        }
-        tweets: list[TweetItem] = []
-        seen: set[str] = set()
-        cursor = ""
-        raw_item_count = 0
-        retweet_filtered = 0
-        scan_complete = initial_scan
-        anchor_status_ids: list[str] = []
-        use_filter_reposts = True if filter_reposts is None else bool(filter_reposts)
-        allow_hashtag = kind == "tag"
-        pages = self.config.max_pages if max_pages is None else max_pages
-        page_count = self._page_count(pages)
-        for page_i in range(page_count):
-            effective_sort = sort if sort is not None else self.config.search_sort
-            params = {
-                "f": "top" if effective_sort == "top" else "tweets",
-                "q": query,
-            }
-            if cursor:
-                params["cursor"] = cursor
-            path = "/search?" + urlencode(params)
-            try:
-                body = self._get_html(base, path)
-            except RuntimeError:
-                if page_i == 0 and allow_hashtag and query.startswith("#"):
-                    path = f"/hashtag/{quote(query.lstrip('#'), safe='')}"
-                    body = self._get_html(base, path)
-                else:
-                    raise
-            page = parse_timeline_html(
-                body.decode("utf-8", "replace"),
-                base,
-                quality=self.config.media_quality,
-            )
-            raw_item_count += int(
-                getattr(page, "raw_item_count", len(page.tweets)) or 0
-            )
-            if (
-                not page.tweets
-                and page_i == 0
-                and allow_hashtag
-                and query.startswith("#")
+            if not page.next_cursor:
+                return tweets
+            if incremental and timeline_boundary(tweets, anchor_ids, has_more=True)[0]:
+                return tweets
+            if page.next_cursor in cursors or (
+                incremental and raw_count >= SCHEDULER_SCAN_LIMIT
             ):
-                path = f"/hashtag/{quote(query.lstrip('#'), safe='')}"
-                body = self._get_html(base, path)
-                page = parse_timeline_html(
-                    body.decode("utf-8", "replace"),
-                    base,
-                    quality=self.config.media_quality,
-                )
-                raw_item_count += int(
-                    getattr(page, "raw_item_count", len(page.tweets)) or 0
-                )
-            page_tweets = page.tweets
-            if use_filter_reposts:
-                page_tweets = [tweet for tweet in page.tweets if not tweet.is_retweet]
-                retweet_filtered += len(page.tweets) - len(page_tweets)
-            if not anchor_status_ids:
-                anchor_status_ids = [
-                    str(tweet.status_id).strip()
-                    for tweet in page_tweets
-                    if str(tweet.status_id or "").strip()
-                ][:20]
-            for t in page_tweets:
-                k = t.status_id or t.link
-                reached_boundary = bool(t.status_id and t.status_id in boundary_ids)
-                if k in seen:
-                    if reached_boundary:
-                        scan_complete = True
-                        break
-                    continue
-                seen.add(k)
-                tweets.append(t)
-                if reached_boundary:
-                    scan_complete = True
-                    break
-            if scan_complete and not initial_scan:
-                break
-            if initial_scan and len(tweets) >= limit:
-                break
-            if not page.next_cursor or page.next_cursor == cursor:
-                scan_complete = True
                 break
             cursor = page.next_cursor
-        else:
-            if retweet_filtered and not anchor_status_ids:
-                scan_complete = False
-
-        return HtmlSearchResult(
-            tweets[:limit] if initial_scan else tweets,
-            raw_item_count=raw_item_count,
-            retweet_filtered=retweet_filtered,
-            scan_complete=scan_complete,
-            anchor_status_ids=anchor_status_ids,
-        )
+            cursors.add(cursor)
+        return HtmlListResult(tweets, scan_complete=False) if incremental else tweets

@@ -135,6 +135,7 @@ def _plugin_data_dir() -> Path:
 class MediaService:
     def __init__(self, config):
         self.api_proxy_url = fetch_proxy_url(config, "api")
+        self.fxtwitter_base_url = config_get(config, "fxtwitter_base_url", "")
         self.media_proxy_url = fetch_proxy_url(config, "media")
         self.send_image_attachments = resolve_send_image_attachments(config)
         self.send_video_attachments = resolve_send_video_attachments(config)
@@ -158,9 +159,7 @@ class MediaService:
             )
             * 60
         )
-        self.timeout = clamp_float(
-            config_get(config, "media_timeout", 25.0), 5.0, 120.0
-        )
+        self.timeout = 25.0
         self.max_bytes = clamp_float(
             config_get(config, "media_max_size_mb", 25.0), 1.0, 200.0
         )
@@ -524,6 +523,7 @@ class MediaService:
                 timeout=min(self.timeout, 8.0),
                 media_quality=self.media_quality,
                 proxy_url=self.api_proxy_url,
+                fxtwitter_base_url=self.fxtwitter_base_url,
             )
             if getattr(status_item, "media_candidates", None):
                 return list(status_item.media_candidates)

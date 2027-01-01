@@ -9,14 +9,13 @@ import media_support.html_backend.pool as pool_module
 from command_handlers.subscriptions import SubscriptionCommandMixin
 from config import config_get
 from media_support.host_score import HostScoreBook
-from media_support.html_backend.pool import HtmlNitterPool, HtmlSearchResult, PoolConfig
+from media_support.html_backend.pool import HtmlNitterPool, HtmlListResult, PoolConfig
 from media_support.html_backend.service import HtmlBackendConfig, HtmlNitterService
 from plugin_api.api import NitterWebAPI
 from plugin_api.groups import WebUIGroupEditor
 from scheduler.config import (
     GROUP_TYPE_BLOGGER,
     GROUP_TYPE_LIST,
-    GROUP_TYPE_TAG,
     SchedulerConfigReader,
 )
 from scheduler.runner_status import SchedulerStatusMixin
@@ -130,9 +129,7 @@ class TestListGroupFiltering:
         assert group.group_type == GROUP_TYPE_LIST
         assert len(group.list_ids) == 1
         assert group.list_ids[0] == "1553232306718257152"
-        # Users and queries should be dropped
         assert len(group.users) == 0
-        assert len(group.queries) == 0
 
     def test_blogger_group_drops_lists(self):
         """A blogger group ignores watch_lists."""
@@ -154,27 +151,6 @@ class TestListGroupFiltering:
         assert group.group_type == GROUP_TYPE_BLOGGER
         assert len(group.users) == 1
         assert group.users[0] == "NASA"
-        assert len(group.list_ids) == 0
-
-    def test_tag_group_drops_lists(self):
-        """A tag group ignores watch_lists."""
-        config = {
-            "tweet_groups": [
-                {
-                    "name": "Tag Group",
-                    "group_type": "tag",
-                    "watch_queries": ["#space"],
-                    "watch_lists": ["1553232306718257152"],
-                    "push_targets": [],
-                }
-            ]
-        }
-        reader = SchedulerConfigReader(config, None)
-        groups = reader.schedule_groups(log_invalid_targets=False)
-        assert len(groups) == 1
-        group = groups[0]
-        assert group.group_type == GROUP_TYPE_TAG
-        assert len(group.queries) == 1
         assert len(group.list_ids) == 0
 
 
@@ -244,10 +220,9 @@ def test_list_pagination_uses_cursor_and_global_repost_filter(monkeypatch):
     assert unfiltered.retweet_filtered == 0
 
 
-@pytest.mark.parametrize("source", ["list", "search"])
 @pytest.mark.parametrize("anchor,max_pages,complete", [("7", 3, True), ("1", 2, False)])
 def test_pagination_scans_until_watermark_or_page_limit(
-    monkeypatch, source, anchor, max_pages, complete
+    monkeypatch, anchor, max_pages, complete
 ):
     pool = _pool(filter_reposts=False, max_pages=max_pages)
     pool._get_html = MagicMock(side_effect=[b"page-1", b"page-2"])
@@ -264,14 +239,7 @@ def test_pagination_scans_until_watermark_or_page_limit(
     monkeypatch.setattr(
         pool_module, "parse_timeline_html", lambda body, _base, **kw: pages[body]
     )
-    if source == "list":
-        tweets = pool._paginate_list(
-            "https://a.example", "12345", 2, anchor_ids=[anchor]
-        )
-    else:
-        tweets = pool._paginate_search(
-            "https://a.example", "#foo", 2, kind="tag", anchor_ids=[anchor]
-        )
+    tweets = pool._paginate_list("https://a.example", "12345", 2, anchor_ids=[anchor])
 
     assert pool._get_html.call_count == 2
     assert [tweet.status_id for tweet in tweets] == ["10", "9", "8", "7"]
@@ -288,8 +256,8 @@ def test_list_empty_host_rotates_to_later_hit():
         del list_id, limit
         tried.append(base)
         if base.endswith("a.example"):
-            return HtmlSearchResult([], raw_item_count=0)
-        return HtmlSearchResult([_tweet("42")], raw_item_count=1)
+            return HtmlListResult([], raw_item_count=0)
+        return HtmlListResult([_tweet("42")], raw_item_count=1)
 
     pool._paginate_list = paginate
     base, tweets = pool.fetch_list("12345", 20)

@@ -1,5 +1,5 @@
 # Development/CI only; never installed as plugin runtime dependencies.
-astrbot==4.27.3
+astrbot==4.30.5
 pytest==8.4.2
 pytest-asyncio==1.3.0
 ruff==0.15.22

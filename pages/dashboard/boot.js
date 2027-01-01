@@ -61,7 +61,7 @@ function confirmClearSeen() {
    ========================================================================== */
 const VIEW_META = {
   overview: { title: "总览", desc: "运行状态、订阅摘要与系统维护" },
-  groups: { title: "分组订阅", desc: "维护博主、搜索与 List 规则" },
+  groups: { title: "分组订阅", desc: "维护博主与 List 规则" },
   history: { title: "推送历史", desc: "查看送达状态并重推" },
   mirror: { title: "实例节点", desc: "测试 Nitter 实例连通性" },
   storage: { title: "存储运维", desc: "媒体缓存、已读去重与数据库整理" },

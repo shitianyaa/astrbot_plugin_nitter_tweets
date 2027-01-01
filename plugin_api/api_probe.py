@@ -1,4 +1,4 @@
-"""推送目标探测与镜像连通性测试。
+"""推送目标选择、探测与镜像连通性测试。
 
 `NitterWebAPI` 的 mixin：只通过 `self` 协作，不 import 宿主类。
 """
@@ -16,13 +16,13 @@ try:
     from ..media_support.network import UnsafeUrlError, validate_http_url
     from ..scheduler import ScheduleGroup
     from ..shared import normalize_username
-    from ..shared.watch_query import MAX_QUERY_LENGTH, normalize_query, query_kind
+    from ..shared.observability import safe_block_log
 except ImportError:
     from delivery import PlatformResolver, parse_umo
     from media_support.network import UnsafeUrlError, validate_http_url
     from scheduler import ScheduleGroup
     from shared import normalize_username
-    from shared.watch_query import MAX_QUERY_LENGTH, normalize_query, query_kind
+    from shared.observability import safe_block_log
 
 
 def _instance_log_label(value: str) -> str:
@@ -40,6 +40,45 @@ def _instance_log_label(value: str) -> str:
 
 class WebAPIProbeMixin:
     """targets / mirror 探测。"""
+
+    async def list_target_sessions(self) -> dict[str, Any]:
+        """只在打开选择器时读取宿主已知会话，不返回发送者或消息内容。"""
+        try:
+            # 旧版宿主可能没有此服务，延迟导入以保留手动填写和其他面板功能。
+            from astrbot.dashboard.services.session_management_service import (
+                SessionManagementService,
+            )
+
+            # list_active_umos 只使用数据库，不启动或接管宿主生命周期。
+            service = SessionManagementService(None, self.plugin.context.get_db())
+            data = await service.list_active_umos()
+        except Exception as exc:
+            safe_block_log(
+                "warning",
+                f"[NitterTweets] 无法读取已知会话: {type(exc).__name__}",
+            )
+            return self._error(
+                "无法读取 AstrBot 已知会话，请确认 AstrBot 版本支持会话列表后重试"
+            )
+
+        sessions = []
+        for item in data.get("umo_infos", []):
+            umo = item.get("umo", "")
+            platform, kind, session = parse_umo(umo)
+            if (
+                not platform
+                or not session
+                or kind not in {"GroupMessage", "FriendMessage"}
+            ):
+                continue
+            sessions.append(
+                {
+                    "umo": umo,
+                    "alias": item.get("user_alias") or "",
+                    "name": item.get("auto_name") or "",
+                }
+            )
+        return self._ok(sessions=sessions)
 
     async def probe_targets(self, data: dict[str, Any]) -> dict[str, Any]:
         group_id = self._data_text(data, "group_id")
@@ -80,7 +119,7 @@ class WebAPIProbeMixin:
             return {
                 "umo": target_umo,
                 "valid": False,
-                "error": "推送目标必须是 /sid 返回的完整 UMO：platform:MessageType:session_id",
+                "error": "推送目标必须是完整 UMO：platform:MessageType:session_id",
                 "platform_id": platform_id,
                 "message_type": message_type,
                 "session_id": session_id,
@@ -144,25 +183,12 @@ class WebAPIProbeMixin:
             if not username:
                 return self._error("关注账号格式无效")
 
-        raw_query = self._data_text(data, "query").strip()
-        query = ""
-        kind = ""
-        if raw_query:
-            if len(raw_query) > MAX_QUERY_LENGTH:
-                return self._error(f"搜索内容过长（最多 {MAX_QUERY_LENGTH} 字符）")
-            query = normalize_query(raw_query)
-            if not query:
-                return self._error("请填写搜索内容（#标签 或短语）")
-            kind = query_kind(query)
-
         list_id = self._data_text(data, "list_id")
         if list_id and not list_id.isdigit():
             return self._error("List ID 必须为纯数字")
 
-        if not username and not query and not list_id:
-            return self._error(
-                "请至少填写一项测试目标（用户名、搜索标签或关键词、List ID）"
-            )
+        if not username and not list_id:
+            return self._error("请至少填写一项测试目标（用户名或 List ID）")
 
         raw_instance = self._data_text(data, "instance")
         if raw_instance:
@@ -184,8 +210,6 @@ class WebAPIProbeMixin:
                 result = await self._probe_instance_capabilities(
                     instance,
                     username=username,
-                    query=query,
-                    kind=kind,
                     list_id=list_id,
                     limit=limit,
                 )
@@ -207,8 +231,6 @@ class WebAPIProbeMixin:
         succeeded = sum(1 for item in results if item["success"])
         return self._ok(
             username=username,
-            query=query,
-            kind=kind,
             list_id=list_id,
             limit=limit,
             results=results,
@@ -224,8 +246,6 @@ class WebAPIProbeMixin:
         instance: str,
         *,
         username: str = "",
-        query: str = "",
-        kind: str = "",
         list_id: str = "",
         limit: int,
     ) -> dict[str, Any]:
@@ -277,19 +297,6 @@ class WebAPIProbeMixin:
 
             await run_check("rss_user", rss_call)
             await run_check("html_user", user_html_call)
-
-        if query:
-
-            async def search_call():
-                return await asyncio.to_thread(
-                    self.plugin.nitter.search,
-                    query,
-                    limit,
-                    kind=kind,
-                    instance=instance,
-                )
-
-            await run_check("search", search_call)
 
         if list_id:
 

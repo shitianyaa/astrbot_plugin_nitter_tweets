@@ -49,14 +49,14 @@
 - 变更全局键时同步 Schema、`CONFIG_GROUP_BY_KEY`、实际读取方、界面、文档与测试。
 - 变更分组字段时同步对应模板、`ScheduleGroup`、编辑快照、序列化和校验。
 
-`push.tweet_groups` 采用选项 B 的三个独立模板契约。
+`push.tweet_groups` 采用博主和 List 两个独立模板。
 
 | `__template_key` 与 `group_type` | 来源字段 | 约束 |
 | --- | --- | --- |
 | `blogger` | `watch_users` | 只有博主模板提供敏感过滤 |
-| `tag` | `watch_queries` | 保留标签与短语语义，存为字符串列表 |
 | `list` | `watch_lists` | 公开列表，数字 ID，固定走自建 Nitter |
 
+旧标签分组只跳过，不转成博主分组，不回写旧条目。
 `group_id` 保持稳定，类型创建后锁定。分组编辑只提交实际变动字段，未编辑的旧条目原样保留。
 检查间隔 0 只关闭间隔，运行时从有效每日时间派生定点启用状态。启动不立即检查。
 
@@ -101,7 +101,10 @@
 - 重试测试局部替换等待并断言次数和退避时长，取消与锁竞争保留真实调度。
 - 合并重复的全仓扫描和前端进程启动，保留各场景的独立断言。
 
-使用真实 AstrBot SDK、Node 和 Ruff `0.15.22`。完整检查运行 `python scripts/check.py`。
+使用真实 AstrBot SDK、Node 和 Ruff `0.15.22`。若仓库内有 `.agents/notes/astrbot-sdk.md`，
+直接使用其中指定的 Python 和 Ruff。其他环境按[开发文档](./docs/development.md#开发环境)准备。
+导入 SDK 前，为测试进程设置独立的 `ASTRBOT_ROOT`，避免自动迁移已有宿主数据。
+完整检查运行 `python scripts/check.py`。
 定位问题时可拆开运行以下命令。
 
 ```powershell
@@ -127,7 +130,7 @@ git diff --check
 
 - 只修改任务相关内容。禁止未经授权的破坏性 Git 操作、覆盖他人改动或强推。
 - 提交仅描述真实变更，无 AI 署名、`Co-Authored-By` 或生成工具尾注。
-- 临时产物放 `Temp/<任务短名>/`。不提交 `Progress/`、个人 `.agents/`、数据、缓存和下载物。
+- 临时文件位置由执行者自行选择。不提交临时产物、`Progress/`、个人 `.agents/`、数据、缓存和下载物。
 - 用户可见变化同步使用说明与 [CHANGELOG.md](./CHANGELOG.md)，只描述相对主分支的行为变化。
 - 使用数字候选版本，禁止 `Unreleased` 和「未发布」标题。版本同步元数据、注册装饰器与 README 徽章。
 - 发布前补实际日期。主分支的 CHANGELOG 变化可能触发自动发版，合并前说明影响并确认授权。

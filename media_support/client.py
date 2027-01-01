@@ -17,7 +17,6 @@ try:
     from ..config import config_get, fetch_proxy_url, parse_config_bool
     from ..shared import (
         TweetItem,
-        clamp_float,
         load_instances,
         redact_instance_urls,
         safe_block_log,
@@ -26,21 +25,20 @@ except ImportError:
     from config import config_get, fetch_proxy_url, parse_config_bool
     from shared import (
         TweetItem,
-        clamp_float,
         load_instances,
         redact_instance_urls,
         safe_block_log,
     )
 
 try:
-    from . import merged_rss, rss_parser
+    from . import merged_rss, rss_parser, timeline_scan
     from .fxtwitter_client import FxTwitterClient
     from .host_score import HostScoreBook
     from .merged_rss import SchedulerFetchResult
     from .network import build_request_headers, compat_urlopen
     from .rss_run_skip import RssRunHostSkip
 except ImportError:
-    from media_support import merged_rss, rss_parser
+    from media_support import merged_rss, rss_parser, timeline_scan
     from media_support.fxtwitter_client import FxTwitterClient
     from media_support.host_score import HostScoreBook
     from media_support.merged_rss import SchedulerFetchResult
@@ -117,7 +115,7 @@ class FetchAttemptBudget:
 
 
 class NitterClient:
-    SCHEDULER_SCAN_LIMIT = 300
+    SCHEDULER_SCAN_LIMIT = timeline_scan.SCHEDULER_SCAN_LIMIT
     MERGED_RSS_MAX_PAGES = merged_rss.MERGED_RSS_MAX_PAGES
     MERGED_RSS_MAX_PATH = merged_rss.MERGED_RSS_MAX_PATH
     RSS_RESPONSE_LIMIT = rss_parser.RSS_RESPONSE_LIMIT
@@ -128,15 +126,12 @@ class NitterClient:
         self.ignored_legacy_instances = {
             key: load_instances(self._legacy_instance_value(config, key))
             for key in (
-                "search_instances",
                 "blogger_html_instances",
                 "concurrent_fetch_instances",
             )
             if self._legacy_instance_value(config, key)
         }
-        self.timeout = clamp_float(
-            config_get(config, "request_timeout", 12.0), 3.0, 60.0
-        )
+        self.timeout = 12.0
         self.retry_attempts = 2
         self.retry_delay_seconds = 5.0
         self.filter_reposts_enabled = parse_config_bool(
@@ -145,9 +140,7 @@ class NitterClient:
         # In-memory instance scores; NitterService shares this book with HTML.
         self.host_scores = HostScoreBook()
         self.proxy_url = fetch_proxy_url(config, "nitter")
-        self.fxtwitter = FxTwitterClient(
-            timeout=self.timeout, proxy_url=fetch_proxy_url(config, "api")
-        )
+        self.fxtwitter = FxTwitterClient.from_config(config, timeout=self.timeout)
         # S2=A: set only for one check/command via begin_run_host_skip().
         # Context-local state prevents overlapping manual and scheduled tasks
         # from marking one another's mirror set.  A property below preserves
@@ -164,7 +157,7 @@ class NitterClient:
         """Read deleted instance fields for diagnostics without migrating them.
 
         Legacy instance keys lived under different groups before deletion
-        (``search_instances``/``blogger_html_instances`` in ``basic``,
+        (``blogger_html_instances`` in ``basic``,
         ``concurrent_fetch_instances`` in ``performance``).  Check each group
         so the startup warning surfaces every ignored value instead of
         silently dropping those stored under ``performance``.

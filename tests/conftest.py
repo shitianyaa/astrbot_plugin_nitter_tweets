@@ -93,6 +93,13 @@ def _make_scheduler_fixture():
 
 
 @pytest.fixture
+def no_scheduler_intervals(monkeypatch):
+    """仅跳过调度固定间隔，保留重试、限流和取消等待。"""
+    monkeypatch.setattr("scheduler.config.SEND_TARGET_INTERVAL", 0.0)
+    monkeypatch.setattr("scheduler.config.SEND_USER_INTERVAL", 0.0)
+
+
+@pytest.fixture
 def command_event():
     return SimpleNamespace(stop_event=Mock(), plain_result=str, send=AsyncMock())
 

@@ -31,12 +31,11 @@ function configSectionTitle(groupKey, key) {
   if (groupKey === "basic") {
     if (key === "auto_parse_tweet_links_enabled" || key.startsWith("link_preview_")
         || key === "filter_manual_and_preview_sensitive_enabled") return "链接预览";
-    if (key === "request_timeout" || key.startsWith("http_proxy_")) return "网络与代理";
-    return "抓取与搜索";
+    if (key.startsWith("http_proxy_")) return "网络与代理";
+    return "抓取与查询";
   }
   if (groupKey === "push") {
     if (key === "tweet_groups") return "订阅管理";
-    if (["send_target_interval", "send_user_interval", "manual_send_interval"].includes(key)) return "发送节奏";
     return "消息内容与合并";
   }
   return "";
@@ -481,6 +480,60 @@ function configControl(item, value) {
     wrap.append(select);
     return wrap;
   }
+  if (item.type === "list" && item.special === "umo") {
+    const entries = Array.isArray(value) ? value.map(v => String(v || "").trim()).filter(Boolean) : [];
+    const groupsOnly = item.key === "link_preview_groups";
+    const button = h("button", {
+      type: "button", class: "btn btn-sm choose-sessions", text: groupsOnly ? "选择群聊" : "选择会话",
+      onClick: () => {
+        const current = state.configDraft[item.key] !== undefined ? state.configDraft[item.key] : item.value;
+        const currentList = Array.isArray(current) ? current.map(v => String(v || "").trim()).filter(Boolean) : [];
+        openSessionPicker({
+          button,
+          title: groupsOnly ? "选择群聊" : "选择会话",
+          existing: new Set(currentList),
+          filter: groupsOnly ? ({ umo }) => /:GroupMessage:/i.test(umo) : null,
+          emptyText: groupsOnly
+            ? "暂无已知群聊，请先在目标群聊发送一条消息后再刷新选择。"
+            : "暂无已知群聊或私聊，请先在目标会话发送一条消息后再刷新选择。",
+          hintText: groupsOnly
+            ? "仅列出 AstrBot 已记录的群聊，支持按群名、别名、平台或 ID 搜索。"
+            : "仅列出 AstrBot 已记录的会话，支持按名称、别名、平台或 ID 搜索。",
+          isStillActive: () => {
+            if (state.view !== "config") return false;
+            const row = els.configView?.querySelector(`[data-config-key="${item.key}"]`);
+            return row?.querySelector(".choose-sessions") === button;
+          },
+          onAdd: values => {
+            const latest = state.configDraft[item.key] !== undefined ? state.configDraft[item.key] : item.value;
+            const base = Array.isArray(latest) ? latest.map(v => String(v || "").trim()).filter(Boolean) : [];
+            const known = new Set(base);
+            const additions = [...new Set(values)].filter(umo => !known.has(umo));
+            if (additions.length) commit([...base, ...additions], false);
+          },
+        });
+      },
+    });
+    const chips = entries.length
+      ? h("div", { class: "chip-list" }, entries.map(entry => {
+          const isUmo = entry.includes(":");
+          const text = isUmo ? replayTargetShortLabel(entry) : `群聊 ${entry}`;
+          return h("span", { class: "chip", title: entry }, [
+            h("span", { text }),
+            h("button", {
+              class: "btn-icon chip-remove", type: "button", title: "移除", "aria-label": `移除 ${entry}`,
+              html: svgIcon("close", 12),
+              onClick: () => commit(entries.filter(x => x !== entry), false),
+            }),
+          ]);
+        }))
+      : h("span", { class: "hint-subtle", text: groupsOnly ? "暂未选择群聊" : "暂未选择会话" });
+    wrap.append(h("div", { class: "vstack-sm" }, [
+      h("div", { class: "row row-wrap" }, [button]),
+      chips,
+    ]));
+    return wrap;
+  }
   if (item.type === "text" || item.type === "list") {
     const area = h("textarea", { rows: item.type === "text" ? 3 : 4 });
     area.value = item.type === "list"
@@ -517,4 +570,3 @@ function configControl(item, value) {
   wrap.append(input);
   return wrap;
 }
-

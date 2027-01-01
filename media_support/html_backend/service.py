@@ -1,4 +1,4 @@
-"""HTML Nitter facade for self-hosted search and list timelines."""
+"""HTML Nitter facade for self-hosted user and list timelines."""
 
 from __future__ import annotations
 
@@ -15,8 +15,7 @@ try:
     from ..host_score import HostScoreBook
     from .http_session import HttpSession
     from .logging_util import QuietHtmlLog
-    from .pool import HtmlNitterPool, HtmlSearchResult, PoolConfig
-    from .query import normalize_query, query_kind
+    from .pool import HtmlNitterPool, HtmlListResult, PoolConfig
     from .rate_limit import RateLimitConfig, RateLimiter
 except ImportError:  # pragma: no cover
     from media_support.host_score import HostScoreBook
@@ -24,10 +23,9 @@ except ImportError:  # pragma: no cover
     from media_support.html_backend.logging_util import QuietHtmlLog
     from media_support.html_backend.pool import (
         HtmlNitterPool,
-        HtmlSearchResult,
+        HtmlListResult,
         PoolConfig,
     )
-    from media_support.html_backend.query import normalize_query, query_kind
     from media_support.html_backend.rate_limit import RateLimitConfig, RateLimiter
 
 
@@ -46,7 +44,6 @@ class HtmlBackendConfig:
     retry_delay_base: float = 5.0
     retry_delay_on_cooldown: float = 10.0
     media_quality: str = "high"
-    search_sort: str = "latest"
 
 
 class HtmlNitterService:
@@ -90,7 +87,6 @@ class HtmlNitterService:
                 retry_delay_base=self.config.retry_delay_base,
                 retry_delay_on_cooldown=self.config.retry_delay_on_cooldown,
                 media_quality=self.config.media_quality,
-                search_sort=self.config.search_sort,
             ),
             log=self.log,
             shared_limiter=self.limiter,
@@ -105,6 +101,7 @@ class HtmlNitterService:
         *,
         instance: str | None = None,
         filter_reposts: bool | None = None,
+        anchor_ids: list[str] | None = None,
     ) -> tuple[str, list[TweetItem]]:
         if not self.pool.instances and not instance:
             return "", []
@@ -113,31 +110,7 @@ class HtmlNitterService:
             limit,
             instance=instance,
             filter_reposts=filter_reposts,
-        )
-
-    def search(
-        self,
-        query: str,
-        limit: int = 5,
-        *,
-        kind: str | None = None,
-        instance: str | None = None,
-        max_pages: int | None = None,
-        filter_reposts: bool | None = None,
-        anchor_ids: list[str] | None = None,
-        sort: str | None = None,
-    ) -> tuple[str, HtmlSearchResult]:
-        q = normalize_query(query)
-        resolved = kind or query_kind(q)
-        return self.pool.search(
-            q,
-            limit,
-            kind=resolved,
-            instance=instance,
-            max_pages=max_pages,
-            filter_reposts=filter_reposts,
             anchor_ids=anchor_ids,
-            sort=sort,
         )
 
     def fetch_list(
@@ -148,7 +121,7 @@ class HtmlNitterService:
         instance: str | None = None,
         filter_reposts: bool | None = None,
         anchor_ids: list[str] | None = None,
-    ) -> tuple[str, HtmlSearchResult]:
+    ) -> tuple[str, HtmlListResult]:
         """Fetch a Twitter List timeline through the shared HTML pool."""
         return self.pool.fetch_list(
             list_id,

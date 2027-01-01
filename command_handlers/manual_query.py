@@ -14,7 +14,6 @@ try:
     from ..config import (
         config_get,
         resolve_hide_original_when_translated,
-        resolve_manual_send_interval,
     )
     from ..delivery import DeliveryResult
     from ..media_support.routing import backend_uses_fx, backend_uses_nitter
@@ -31,7 +30,6 @@ except ImportError:
     from config import (
         config_get,
         resolve_hide_original_when_translated,
-        resolve_manual_send_interval,
     )
     from delivery import DeliveryResult
     from media_support.routing import backend_uses_fx, backend_uses_nitter
@@ -163,6 +161,7 @@ async def _cmd_tweets_impl(
                 "skip_plain_text": is_media_only,
                 "filter_reposts": effective_filter_reposts,
                 "max_pages": effective_max_pages,
+                "allow_partial_fallback": True,
             }
             if media_filter:
                 fetch_kw["media_filter"] = media_filter
@@ -367,14 +366,10 @@ async def _send_tweets_response(
         finally:
             await self._cleanup_manual_media(tweets)
 
-    # Sequential path: interval applies to all platforms before adapter send.
-    send_interval = resolve_manual_send_interval(self.config)
     sent_notices: set[str] = set()
     total = len(tweets)
     sent_count = 0
     for index, tweet in enumerate(tweets, 1):
-        if index > 1 and send_interval > 0:
-            await asyncio.sleep(send_interval)
         try:
             notices = await self._prepare_manual_tweets(
                 [tweet],

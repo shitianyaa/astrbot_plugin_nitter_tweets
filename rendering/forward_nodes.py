@@ -31,7 +31,7 @@ def _author_node_identity(
 ) -> str:
     """uin/nickname for a per-tweet forward node: the tweet's real author.
 
-    Tag/List batches mix authors, so derive the handle from the tweet link
+    List batches mix authors, so derive the handle from the tweet link
     when available and fall back to the group identity otherwise.
     """
     from_link = ""

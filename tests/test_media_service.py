@@ -19,11 +19,10 @@ import pytest
 
 import shared
 from config.compat import media_only_unavailable_reason
-from media_support import MediaCache, candidates, html_backend, xdown
+from media_support import MediaCache, candidates, xdown
 from media_support import cache as cache_module
 from media_support import service as service_module
 from media_support.cache import MediaCacheMixin
-from media_support.html_backend import query
 from media_support.html_backend.parser import prefer_pbs_quality
 from media_support.network import BUILTIN_USER_AGENT
 from media_support.service import MediaService, _safe_text, _safe_url
@@ -31,7 +30,7 @@ from media_support.status_resolve import _apply_image_quality
 from rendering import TweetMessageRenderer
 from scheduler.models import PendingTweetBatch
 from scheduler.runner_prepare import SchedulerPrepareMixin
-from shared import TweetItem, TweetMedia, XdownMediaCandidate, watch_query
+from shared import TweetItem, TweetMedia, XdownMediaCandidate
 from shared.utils import generate_file_name
 
 # 媒体缓存与租约
@@ -940,26 +939,6 @@ def test_shared_config_and_storage_do_not_import_media_support():
                 assert not any("media_support" in name.split(".") for name in names), (
                     f"{path.relative_to(root)}:{node.lineno} imports media_support"
                 )
-
-
-def test_watch_query_exports_preserve_object_identity():
-    backend_exports = {
-        "MAX_QUERY_LENGTH",
-        "decode_watch_query",
-        "encode_watch_query",
-        "normalize_query",
-        "normalize_watch_query",
-        "query_kind",
-        "seen_account_key_for_query",
-    }
-    for name in backend_exports | {"QueryKind", "WATCH_QUERY_STORAGE_PREFIX"}:
-        original = getattr(watch_query, name)
-        assert name in shared.__all__
-        assert getattr(shared, name) is original
-        assert getattr(query, name) is original
-        if name in backend_exports:
-            assert name in html_backend.__all__
-            assert getattr(html_backend, name) is original
 
 
 def test_xdown_reexports_shared_media_candidate():

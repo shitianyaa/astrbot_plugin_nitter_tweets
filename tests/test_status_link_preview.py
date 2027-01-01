@@ -23,6 +23,7 @@ from media_support.status_resolve import (
     StatusResolveError,
     _tweet_from_fx,
     resolve_status_tweet,
+    resolve_status_tweet_async,
 )
 from rendering.tweets import TweetMessageRenderer
 from shared.arbiter import ArbiterContext, EmojiLikeArbiter
@@ -250,6 +251,80 @@ def test_fx_payload_maps_photo_tweet():
     assert "📎 图片 1 张" in rendered
 
 
+_ANON_URL = "https://x.com/i/status/100"
+_ANON_WEB_URL = "https://x.com/i/web/status/100"
+
+
+@pytest.mark.parametrize(
+    ("link_url", "payload_url", "fields", "expected_user"),
+    [
+        (_ANON_URL, _ANON_URL, {"author": {"screen_name": "alice"}}, "alice"),
+        (
+            _ANON_URL,
+            "https://twitter.com/I/status/100?s=20",
+            {"author": {"username": "alice"}},
+            "alice",
+        ),
+        (_ANON_URL, _ANON_WEB_URL, {"author": {"screen_name": "alice"}}, "alice"),
+        (_ANON_URL, _ANON_WEB_URL, {}, "i"),
+        (
+            _ANON_URL,
+            "https://x.com/web/status/100",
+            {"author": {"screen_name": "other"}},
+            "web",
+        ),
+        (
+            _ANON_URL,
+            "http://fx:8787/secret/api/i/status/100",
+            {"author": {"screen_name": "alice"}},
+            "alice",
+        ),
+        (
+            "https://x.com/existing/status/100",
+            "https://x.com/real_author/status/100",
+            {"author": {"screen_name": "other"}},
+            "real_author",
+        ),
+        (_ANON_URL, _ANON_URL, {}, "i"),
+        (_ANON_URL, _ANON_URL, {"author": {"screen_name": "bad user!"}}, "i"),
+        (_ANON_URL, _ANON_URL, {"author": {"screen_name": "I"}}, "i"),
+        (
+            "https://x.com/reader/status/999",
+            _ANON_URL,
+            {
+                "id": "100",
+                "author": {"screen_name": "writer"},
+                "reposted_by": {"screen_name": "reader"},
+            },
+            "writer",
+        ),
+    ],
+    ids=[
+        "anonymous",
+        "uppercase-username",
+        "i-web",
+        "i-web-no-author",
+        "real-web-account",
+        "private-proxy",
+        "explicit-author",
+        "missing-author",
+        "invalid-author",
+        "placeholder-author",
+        "repost-original-id",
+    ],
+)
+def test_fx_status_url_preserves_known_author_and_original_id(
+    link_url, payload_url, fields, expected_user
+):
+    link = parse_status_link(link_url)
+    assert link is not None
+    payload = {"text": "post", "url": payload_url, **fields}
+    tweet = _tweet_from_fx(link, {"tweet": payload})
+    assert tweet is not None
+    assert tweet.username == expected_user
+    assert tweet.link == tweet.x_url == f"https://x.com/{expected_user}/status/100"
+
+
 @pytest.mark.parametrize("vx_succeeds", [True, False])
 def test_resolve_falls_back_across_sources_without_attempt_logs(
     monkeypatch, caplog, vx_succeeds
@@ -294,12 +369,48 @@ def test_resolve_falls_back_across_sources_without_attempt_logs(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("base", "preferred", "hosts"),
+    [
+        ("http://fx:8787/k/api/", "FxTwitter", ["http://fx:8787/k/api"]),
+        (
+            "https://edge.example/api",
+            "VxTwitter",
+            ["https://api.vxtwitter.com", "https://edge.example/api"],
+        ),
+        (None, "FxTwitter", ["https://api.vxtwitter.com"]),
+    ],
+)
+async def test_status_custom_route_and_invalid_fx_skip(
+    monkeypatch, base, preferred, hosts
+):
+    calls = []
+
+    def fetch(url, **kwargs):
+        calls.append(url)
+        if "api.vxtwitter.com" in url:
+            raise TimeoutError()
+        return {"tweet": {"text": "public", "url": "http://fx:8787/k/api/u/status/9"}}
+
+    monkeypatch.setattr("media_support.status_resolve._fetch_json", fetch)
+    link = parse_status_link("https://x.com/u/status/9")
+    request = resolve_status_tweet_async(
+        link, preferred_source=preferred, fxtwitter_base_url=base
+    )
+    if base is None:
+        with pytest.raises(StatusResolveError, match="invalid base URL"):
+            await request
+    else:
+        assert (await request).link == link.canonical_url
+    assert calls == [host + "/u/status/9" for host in hosts]
+
+
+@pytest.mark.asyncio
 async def test_force_media_ignores_global_disable_and_max_zero(tmp_path, monkeypatch):
     config = {
         "send_image_attachments": False,
         "send_video_attachments": False,
         "max_media_per_tweet": 0,
-        "media_timeout": 5,
         "media_max_size_mb": 25,
     }
     service = MediaService(config)
@@ -569,7 +680,11 @@ async def test_handler_forwards_media_quality_and_proxy_to_resolver(monkeypatch)
     plugin = _FakePlugin(enabled=True)
     plugin.config["media_quality"] = "low"
     proxy = "http://proxy.example:8080"
-    plugin.config["basic"] = {"http_proxy_scope": "api", "http_proxy_url": proxy}
+    plugin.config["basic"] = {
+        "http_proxy_scope": "api",
+        "http_proxy_url": proxy,
+        "fxtwitter_base_url": "http://fx:8787/api",
+    }
     resolve = AsyncMock(
         return_value=TweetItem(
             text="ok", link="https://x.com/u/status/77", published=""
@@ -581,6 +696,7 @@ async def test_handler_forwards_media_quality_and_proxy_to_resolver(monkeypatch)
     await plugin._cmd_link_preview_impl(_make_event(text="https://x.com/u/status/77"))
     assert resolve.await_args.kwargs["media_quality"] == "low"
     assert resolve.await_args.kwargs["proxy_url"] == proxy
+    assert resolve.await_args.kwargs["fxtwitter_base_url"] == "http://fx:8787/api"
 
 
 @pytest.mark.asyncio

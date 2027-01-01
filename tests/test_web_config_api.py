@@ -10,7 +10,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from quart import Quart
 
-from media_support.html_backend.query import MAX_QUERY_LENGTH
 from plugin_api.api import NitterWebAPI
 from plugin_api.api_config import WebAPIConfigMixin
 from shared.utils import TweetItem
@@ -62,7 +61,7 @@ def test_schema_renders_groups_only_with_values():
     assert [item["key"] for item in basic["items"][:3]] == [
         "fetch_backend",
         "instances",
-        "filter_reposts_enabled",
+        "fxtwitter_base_url",
     ]
     by_key = {i["key"]: i for i in basic["items"]}
     # 值:分组值优先于 schema default
@@ -71,8 +70,8 @@ def test_schema_renders_groups_only_with_values():
     assert sensitive["type"] == "bool"
     assert sensitive["value"] is True
     # 未配置项回落到 schema default
-    assert by_key["request_timeout"]["value"] == _schema_default(
-        "basic", "request_timeout"
+    assert by_key["cooldown_seconds"]["value"] == _schema_default(
+        "basic", "cooldown_seconds"
     )
     # 分组内不允许出现顶层 legacy 键
     assert "storage_backend" not in by_key
@@ -137,7 +136,7 @@ async def test_writable_policy_matches_schema_even_if_dedicated_fields_become_vi
                 "tweet_groups": {"type": "list"},
                 "target_blocked_users": {"type": "list"},
                 "future": {"type": "file"},
-                "manual_send_interval": {"type": "float"},
+                "merge_tweet_threshold": {"type": "int"},
             },
         },
     }
@@ -151,7 +150,7 @@ async def test_writable_policy_matches_schema_even_if_dedicated_fields_become_vi
             "tweet_groups": False,
             "target_blocked_users": False,
             "future": False,
-            "manual_send_interval": True,
+            "merge_tweet_threshold": True,
         }
         for key in (
             "secret",
@@ -165,7 +164,7 @@ async def test_writable_policy_matches_schema_even_if_dedicated_fields_become_vi
             ]
         assert config.save_calls == 0
         assert (
-            await host.update_config_item({"key": "manual_send_interval", "value": 0})
+            await host.update_config_item({"key": "merge_tweet_threshold", "value": 0})
         )["success"]
 
 
@@ -173,6 +172,13 @@ async def test_writable_policy_matches_schema_even_if_dedicated_fields_become_vi
 @pytest.mark.parametrize(
     "key,value",
     [
+        ("fxtwitter_base_url", None),
+        ("fxtwitter_base_url", False),
+        ("fxtwitter_base_url", "/"),
+        ("fxtwitter_base_url", "https://example.org/api?"),
+        ("fxtwitter_base_url", "https://example.org/#"),
+        ("fxtwitter_base_url", "http://a:b@example.org/api"),
+        ("fxtwitter_base_url", "ftp://example.org"),
         ("instances", ["ok", {"url": "invalid"}]),
         ("instances", [["nested"]]),
         ("link_preview_groups", [True]),
@@ -182,16 +188,16 @@ async def test_writable_policy_matches_schema_even_if_dedicated_fields_become_vi
         ("default_limit", True),
         ("default_limit", 1.2),
         ("default_limit", 0),
-        ("search_max_limit", -1),
         ("cooldown_seconds", False),
         ("cooldown_seconds", -0.1),
-        ("request_timeout", 0),
-        ("media_timeout", -1),
+        ("cooldown_seconds", "nan"),
         ("media_max_size_mb", 0),
         ("html_max_pages", 0),
-        ("send_target_interval", -0.1),
-        ("send_user_interval", 61),
-        ("manual_send_interval", "nan"),
+        ("send_target_interval", 1.5),
+        ("send_user_interval", 2.0),
+        ("manual_send_interval", 0),
+        ("request_timeout", 12),
+        ("media_timeout", 25),
         ("translate_batch_size", 0),
         ("merge_tweet_threshold", 21),
         ("max_media_per_tweet", 13),
@@ -213,17 +219,11 @@ async def test_config_round_trips_numeric_boundaries_and_multiline_list(make_con
     config = make_config()
     changes = {
         "default_limit": 15,
-        "search_max_limit": 1,
         "cooldown_seconds": 0,
-        "request_timeout": 3,
         "html_max_pages": 10,
         "merge_tweet_threshold": 0,
-        "send_target_interval": 0,
-        "send_user_interval": 60,
-        "manual_send_interval": 0,
         "max_video_duration_minutes": 1,
         "max_media_per_tweet": 0,
-        "media_timeout": 120,
         "media_max_size_mb": 200,
         "translate_batch_size": 100,
     }
@@ -232,6 +232,22 @@ async def test_config_round_trips_numeric_boundaries_and_multiline_list(make_con
     )
     assert result["values"] == {**changes, "link_preview_groups": ["12", "34"]}
     assert config.saved == 1
+
+
+@pytest.mark.asyncio
+async def test_fx_api_prefix_can_be_saved_displayed_and_cleared(make_config):
+    config = make_config()
+    host = _Host(config)
+    key = "fxtwitter_base_url"
+    for value, expected in [
+        (" http://fxembed:8787/p/api/ ", "http://fxembed:8787/p/api"),
+        ("", ""),
+    ]:
+        result = await host.update_config_item({"key": key, "value": value})
+        assert result["value"] == config["basic"][key] == expected
+        items = (await host.build_config_schema())["groups"][0]["items"]
+        assert next(i for i in items if i["key"] == key)["value"] == expected
+    assert config.save_calls == 2
 
 
 def test_missing_save_config_never_reports_success_or_leaves_new_groups():
@@ -297,7 +313,7 @@ def test_batch_update_is_atomic_and_saves_once():
     invalid_host = _Host(invalid_config)
     invalid = asyncio.run(
         invalid_host.update_config_items(
-            {"changes": {"default_limit": "15", "request_timeout": "bad"}}
+            {"changes": {"default_limit": "15", "cooldown_seconds": "bad"}}
         )
     )
     assert invalid["success"] is False
@@ -311,7 +327,7 @@ def test_batch_update_restores_config_when_save_fails():
             self.saved += 1
             raise OSError("save failed")
 
-    original_basic = {"default_limit": 7, "request_timeout": 12}
+    original_basic = {"default_limit": 7, "cooldown_seconds": 12}
     config = _FailingConfig({"basic": original_basic})
     host = _Host(config)
 
@@ -377,7 +393,7 @@ def test_save_config_does_not_reload_when_validation_fails():
     host.plugin = plugin
 
     result = asyncio.run(
-        host.save_config_and_reload({"changes": {"request_timeout": "bad"}})
+        host.save_config_and_reload({"changes": {"cooldown_seconds": "bad"}})
     )
 
     assert result["success"] is False
@@ -428,7 +444,7 @@ def test_update_rejects_bad_number_and_option():
     config = _FakeConfig()
     host = _Host(config)
     bad_number = asyncio.run(
-        host.update_config_item({"key": "request_timeout", "value": "abc"})
+        host.update_config_item({"key": "cooldown_seconds", "value": "abc"})
     )
     assert bad_number["success"] is False
     bad_option = asyncio.run(
@@ -457,7 +473,7 @@ def test_update_rejects_non_finite_number():
     config = _FakeConfig()
     host = _Host(config)
     result = asyncio.run(
-        host.update_config_item({"key": "request_timeout", "value": "inf"})
+        host.update_config_item({"key": "cooldown_seconds", "value": "inf"})
     )
     assert result["success"] is False
     assert config.saved == 0
@@ -539,23 +555,6 @@ def _probe_tweet(status_id: str = "1") -> TweetItem:
     )
 
 
-def test_web_probe_reports_query_length_before_backend_call():
-    plugin = MagicMock()
-    plugin.config = {}
-    result = asyncio.run(
-        NitterWebAPI(plugin).probe_mirror(
-            {
-                "instance": "https://mirror.example",
-                "mode": "search",
-                "query": "x" * (MAX_QUERY_LENGTH + 1),
-            }
-        )
-    )
-    assert result["success"] is False
-    assert str(MAX_QUERY_LENGTH) in result["error"]
-    plugin.nitter.search.assert_not_called()
-
-
 def test_web_probe_all_rss_instances_is_serial_and_keeps_partial_failures():
     first = "https://rss-a.example"
     second = "https://rss-b.example"
@@ -573,7 +572,6 @@ def test_web_probe_all_rss_instances_is_serial_and_keeps_partial_failures():
                 (second, [_probe_tweet("2")]),
             ]
         ),
-        search=MagicMock(),
     )
     plugin = SimpleNamespace(config={}, default_limit=5, nitter=nitter)
     api = NitterWebAPI(plugin)
@@ -601,33 +599,26 @@ def test_web_probe_all_rss_instances_is_serial_and_keeps_partial_failures():
         ("start", second),
         ("finish", second),
     ]
-    plugin.nitter.search.assert_not_called()
-    assert "search" not in result["results"][0]["checks"]
 
 
 def test_web_probe_all_instances_returns_all_failed_rows():
     nitter = SimpleNamespace(
-        instances=["https://search-a.example"],
+        instances=["https://mirror-a.example"],
         fetch_tweets_from_instance=AsyncMock(side_effect=RuntimeError("rss")),
         fetch_user_html=MagicMock(side_effect=RuntimeError("html")),
-        search=MagicMock(side_effect=RuntimeError("429")),
     )
     plugin = SimpleNamespace(config={}, default_limit=5, nitter=nitter)
 
     result = asyncio.run(
-        NitterWebAPI(plugin).probe_mirror({"query": "#AI", "instance": ""})
+        NitterWebAPI(plugin).probe_mirror({"username": "nasa", "instance": ""})
     )
 
     assert result["success"] is True
     assert result["summary"] == {"total": 1, "succeeded": 0, "failed": 1}
     assert result["results"][0]["success"] is False
-    assert "rss_user" not in result["results"][0]["checks"]
-    assert "html_user" not in result["results"][0]["checks"]
-    nitter.fetch_tweets_from_instance.assert_not_called()
-    nitter.fetch_user_html.assert_not_called()
-    nitter.search.assert_called_once_with(
-        "#AI", 5, kind="tag", instance="https://search-a.example"
-    )
+    assert set(result["results"][0]["checks"]) == {"rss_user", "html_user"}
+    nitter.fetch_tweets_from_instance.assert_awaited_once()
+    nitter.fetch_user_html.assert_called_once()
 
 
 def test_web_probe_requires_at_least_one_target():
@@ -648,7 +639,6 @@ def test_web_probe_list_only():
         instances=["https://mirror.example"],
         fetch_tweets_from_instance=AsyncMock(),
         fetch_user_html=MagicMock(),
-        search=MagicMock(),
         fetch_list=MagicMock(
             return_value=("https://mirror.example", [_probe_tweet("10")])
         ),
@@ -664,13 +654,11 @@ def test_web_probe_list_only():
     assert "list" in res["results"][0]["checks"]
     assert "rss_user" not in res["results"][0]["checks"]
     assert "html_user" not in res["results"][0]["checks"]
-    assert "search" not in res["results"][0]["checks"]
     nitter.fetch_list.assert_called_once_with(
         "12345678", 5, instance="https://mirror.example"
     )
     nitter.fetch_tweets_from_instance.assert_not_called()
     nitter.fetch_user_html.assert_not_called()
-    nitter.search.assert_not_called()
 
 
 def test_web_probe_invalid_list_id_rejects():
@@ -704,9 +692,6 @@ def test_web_probe_all_requires_configured_instances_but_single_url_stays_compat
         return_value=("https://single.example", [_probe_tweet("2")])
     )
     plugin.nitter.fetch_user_html = MagicMock(
-        return_value=("https://single.example", [_probe_tweet("2")])
-    )
-    plugin.nitter.search = MagicMock(
         return_value=("https://single.example", [_probe_tweet("2")])
     )
     single = asyncio.run(
@@ -770,6 +755,38 @@ def dashboard():
 
 
 PREFIX = "/astrbot_plugin_nitter_tweets/web/"
+
+
+@pytest.mark.asyncio
+async def test_target_sessions_returns_only_selectable_umos_and_names(
+    dashboard, tmp_path
+):
+    from astrbot.core.db.sqlite import SQLiteDatabase
+
+    api, client = dashboard
+    path = PREFIX + "targets/sessions"
+    unavailable = await (await client.get(path)).get_json()
+    assert not unavailable["success"] and "已知会话" in unavailable["error"]
+    db = SQLiteDatabase(str(tmp_path / "sessions.db"))
+    api.plugin.context = SimpleNamespace(get_db=lambda: db)
+    try:
+        await db.initialize()
+        assert (await (await client.get(path)).get_json())["sessions"] == []
+        group = "bot:GroupMessage:123"
+        private = "other:FriendMessage:room:server"
+        await db.upsert_umo_alias(group, "owner", "航天群", "工作群")
+        await db.upsert_umo_sender(group, "sender", "敏感昵称")
+        await db.upsert_umo_sender(private, "sender", "敏感昵称")
+        for invalid in ("bad", "bot:OtherMessage:123", "bot:GroupMessage:"):
+            await db.upsert_umo_alias(invalid, "owner", "无效", None)
+        result = await (await client.get(path)).get_json()
+        assert result["success"]
+        assert sorted(result["sessions"], key=lambda row: row["umo"]) == [
+            {"umo": group, "alias": "工作群", "name": "航天群"},
+            {"umo": private, "alias": "", "name": ""},
+        ]
+    finally:
+        await db.engine.dispose()
 
 
 @pytest.mark.asyncio

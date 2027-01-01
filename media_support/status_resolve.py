@@ -6,9 +6,11 @@ import json
 import re
 from typing import Any
 from urllib.error import HTTPError
+from urllib.parse import urlsplit
 from urllib.request import Request
 
 try:
+    from ..config import DEFAULT_FXTWITTER_BASE_URL, normalize_fxtwitter_base_url
     from ..shared.utils import (
         TweetItem,
         TweetMedia,
@@ -31,6 +33,7 @@ try:
     )
     from .xdown import XdownMediaCandidate
 except ImportError:
+    from config import DEFAULT_FXTWITTER_BASE_URL, normalize_fxtwitter_base_url
     from media_support.html_backend.parser import prefer_pbs_quality
     from media_support.network import (
         API_USER_AGENT,
@@ -134,10 +137,39 @@ def _extract_status_text(payload: dict[str, Any]) -> str:
     return ""
 
 
+_ANON_WEB_STATUS_RE = re.compile(r"/i/web/status(?:es)?/(\d+)(?:/|$)", re.I)
+
+
 def _fx_username(author: Any) -> str:
     if isinstance(author, dict):
         author = author.get("screen_name") or author.get("username")
     return normalize_username(author) if isinstance(author, str) else ""
+
+
+def _fx_real_author(tweet: dict) -> str:
+    author = _fx_username(tweet.get("author"))
+    return author if author and author.lower() != "i" else ""
+
+
+def _fx_status_url(tweet: dict, fallback: StatusLink | None = None) -> str:
+    """只向消息和历史记录提供公开原帖地址，避免带出 API 反代路径。"""
+    author = _fx_real_author(tweet)
+    url = str(tweet.get("url") or "").strip()
+    if re.match(r"https?://(?:(?:www|mobile)\.)?(?:x|twitter)\.com/", url, re.I):
+        if anon_web := _ANON_WEB_STATUS_RE.search(urlsplit(url).path):
+            return f"https://x.com/{author or 'i'}/status/{anon_web.group(1)}"
+        if original := parse_status_link(url):
+            if original.username.lower() == "i" and author:
+                return f"https://x.com/{author}/status/{original.status_id}"
+            return original.canonical_url
+    sid = str(tweet.get("id") or tweet.get("id_str") or "").strip()
+    if sid.isascii() and sid.isdigit():
+        return f"https://x.com/{author or 'i'}/status/{sid}"
+    if fallback and (status := parse_status_link(fallback.canonical_url)):
+        if status.username.lower() == "i" and author:
+            return f"https://x.com/{author}/status/{status.status_id}"
+        return status.canonical_url
+    return ""
 
 
 def _sensitivity(*posts: dict[str, Any]) -> bool | None:
@@ -514,26 +546,15 @@ def _tweet_from_fx(link: StatusLink, data: dict[str, Any]) -> TweetItem | None:
         tw = data
     if not isinstance(tw, dict):
         return None
-    author = tw.get("author") if isinstance(tw.get("author"), dict) else {}
-    username = str(
-        author.get("screen_name") or author.get("username") or link.username or ""
-    ).lstrip("@")
     text = _extract_status_text(tw)
-    status_url = str(tw.get("url") or link.canonical_url).strip()
+    status_url = _fx_status_url(tw, link)
     published = format_tweet_published(str(tw.get("created_at") or "").strip())
     media = _media_from_fxtwitter(tw)
     candidates = _candidates_from_fxtwitter(tw)
     quote = _quote_from_fxtwitter(tw)
     if not text and not media and not candidates and quote is None:
         return None
-    if not status_url:
-        status_url = link.canonical_url
     is_retweet = _is_fxtwitter_repost(tw)
-    if is_retweet and (original := parse_status_link(status_url)):
-        status_url = original.canonical_url
-    elif username and "/status/" in status_url:
-        # Prefer canonical with real author when present.
-        status_url = f"https://x.com/{username}/status/{link.status_id}"
     return TweetItem(
         text=text,
         link=status_url,
@@ -641,32 +662,35 @@ def resolve_status_tweet(
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
     media_quality: str = "high",
     proxy_url: str | None = None,
+    fxtwitter_base_url: str = "",
     preferred_source: str = "FxTwitter",
     source_trace: list[str] | None = None,
 ) -> TweetItem:
     """Resolve one status link; raise StatusResolveError on total failure."""
     user = link.username or "i"
     sid = link.status_id
-    sources = [
-        (
-            "FxTwitter",
-            f"https://api.fxtwitter.com/{user}/status/{sid}",
-            _tweet_from_fx,
-        ),
-        (
-            "VxTwitter",
-            f"https://api.vxtwitter.com/{user}/status/{sid}",
-            _tweet_from_vx,
-        ),
-    ]
+    sources = [("FxTwitter", _tweet_from_fx), ("VxTwitter", _tweet_from_vx)]
     if str(preferred_source).strip().casefold() == "vxtwitter":
-        sources[0], sources[1] = sources[1], sources[0]
+        sources.reverse()
     errors: list[str] = []
-    for name, url, builder in sources:
+    for name, builder in sources:
         if source_trace is not None:
             source_trace.append(name)
+        if name == "FxTwitter":
+            try:
+                base_url = (
+                    normalize_fxtwitter_base_url(fxtwitter_base_url)
+                    or DEFAULT_FXTWITTER_BASE_URL
+                )
+            except ValueError:
+                errors.append("fxtwitter: invalid base URL")
+                continue
+        else:
+            base_url = "https://api.vxtwitter.com"
         try:
-            payload = _fetch_json(url, timeout=timeout, proxy_url=proxy_url)
+            payload = _fetch_json(
+                f"{base_url}/{user}/status/{sid}", timeout=timeout, proxy_url=proxy_url
+            )
             tweet = builder(link, payload)
             if tweet is None:
                 errors.append(f"{name.lower()}: empty")
@@ -688,6 +712,7 @@ async def resolve_status_tweet_async(
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
     media_quality: str = "high",
     proxy_url: str | None = None,
+    fxtwitter_base_url: str = "",
     preferred_source: str = "FxTwitter",
     source_trace: list[str] | None = None,
 ) -> TweetItem:
@@ -699,6 +724,7 @@ async def resolve_status_tweet_async(
         timeout=timeout,
         media_quality=media_quality,
         proxy_url=proxy_url,
+        fxtwitter_base_url=fxtwitter_base_url,
         preferred_source=preferred_source,
         source_trace=source_trace,
     )

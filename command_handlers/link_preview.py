@@ -232,6 +232,9 @@ class LinkPreviewMixin:
                             config_get(self.config, "media_quality", "high") or "high"
                         ),
                         proxy_url=fetch_proxy_url(self.config, "api"),
+                        fxtwitter_base_url=config_get(
+                            self.config, "fxtwitter_base_url", ""
+                        ),
                         preferred_source=preferred_source,
                         source_trace=source_trace,
                     )

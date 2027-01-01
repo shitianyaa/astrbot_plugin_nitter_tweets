@@ -77,7 +77,7 @@
         <div class="section-header">
           <div>
             <h3 id="groupsTitle">订阅分组管理</h3>
-            <div class="section-sub">管理博主账号、搜索关键词与推特列表，独立配置检查周期、过滤条件与接收群聊</div>
+            <div class="section-sub">管理博主账号与推特列表，独立配置检查周期、过滤条件与接收群聊</div>
           </div>
           <button id="createGroupBtn" class="nav-btn btn-primary" type="button">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
@@ -124,7 +124,7 @@
         <div class="section-header">
           <div>
             <h3>Nitter 实例节点诊断</h3>
-            <div class="section-sub">测试自建与可用 Nitter 节点的网络连通性、RSS 多用户合并流、HTML 搜索后备爬虫状态</div>
+            <div class="section-sub">测试自建与可用 Nitter 节点的网络连通性、RSS 多用户合并流、HTML 后备抓取状态</div>
           </div>
           <button id="mirrorProbeBtn" class="nav-btn btn-primary" type="button">运行并发检测探针</button>
         </div>
@@ -132,7 +132,6 @@
         <form id="mirrorForm" class="inst-card-large" autocomplete="off">
           <div class="inst-form-grid">
             <label class="field"><span>测试用户名</span><input id="mirrorUsername" type="text" placeholder="如 nasa，留空跳过" autocomplete="off" /></label>
-            <label class="field"><span>搜索标签或关键词</span><input id="mirrorQuery" type="text" placeholder="如 #AI 或关键词，留空跳过" autocomplete="off" /></label>
             <label class="field"><span>List ID（可选）</span><input id="mirrorListId" type="text" placeholder="仅限数字，留空跳过" autocomplete="off" /></label>
             <label class="field"><span>测试拉取条数</span><input id="mirrorLimit" type="number" min="1" max="50" value="5" autocomplete="off" /></label>
             <label class="field inst-form-full"><span>实例 URL（留空测试全部）</span><input id="mirrorInstance" type="url" placeholder="如 http://nitter:8080，留空测试全部已配置实例" autocomplete="off" /></label>

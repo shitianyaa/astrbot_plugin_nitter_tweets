@@ -19,6 +19,10 @@ from urllib.request import (
     build_opener,
 )
 
+try:
+    from ..shared.http_url import UnsafeUrlError, validate_http_url
+except ImportError:
+    from shared.http_url import UnsafeUrlError, validate_http_url
 
 BUILTIN_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -44,45 +48,6 @@ def build_request_headers(
     if referer:
         headers["Referer"] = referer
     return headers
-
-
-class UnsafeUrlError(ValueError):
-    """Raised when a URL is malformed or uses an unsupported protocol."""
-
-
-_CONTROL_OR_SPACE_RE = re.compile(r"[\x00-\x20\x7f\\]")
-
-
-def validate_http_url(url: str) -> str:
-    """Validate an HTTP(S) URL and return its stripped original value."""
-    text = str(url or "").strip()
-    if not text:
-        raise UnsafeUrlError("empty URL")
-    if _CONTROL_OR_SPACE_RE.search(text):
-        raise UnsafeUrlError("URL contains whitespace or backslash")
-    try:
-        parsed = urlsplit(text)
-        scheme = parsed.scheme.lower()
-        hostname = parsed.hostname
-        port = parsed.port
-    except ValueError as exc:
-        raise UnsafeUrlError("malformed URL") from exc
-    if scheme not in {"http", "https"}:
-        raise UnsafeUrlError("only http/https URLs are allowed")
-    if not hostname:
-        raise UnsafeUrlError("URL has no host")
-    if parsed.username is not None or parsed.password is not None:
-        raise UnsafeUrlError("URL userinfo is not allowed")
-    try:
-        host = hostname.rstrip(".").encode("idna").decode("ascii")
-    except UnicodeError as exc:
-        raise UnsafeUrlError("invalid URL host") from exc
-    if not host or _CONTROL_OR_SPACE_RE.search(host):
-        raise UnsafeUrlError("invalid URL host")
-    effective_port = port if port is not None else (443 if scheme == "https" else 80)
-    if effective_port <= 0 or effective_port > 65535:
-        raise UnsafeUrlError("invalid URL port")
-    return text
 
 
 def is_safe_http_url(url: str) -> bool:

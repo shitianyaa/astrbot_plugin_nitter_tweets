@@ -67,10 +67,8 @@ COPY = "list:67890"
 
 
 @pytest.fixture
-def scheduler(make_scheduler, monkeypatch):
+def scheduler(make_scheduler, monkeypatch, no_scheduler_intervals):
     config = {
-        "send_target_interval": 0,
-        "send_user_interval": 0,
         "merge_tweet_threshold": 1,
         "tweet_groups": [
             {
@@ -266,6 +264,24 @@ async def test_cancel_prepare_releases_buffered_and_current_media(scheduler, gro
     )
     assert await scheduler.storage.get_group_seen_map("test") == {}
     assert await scheduler.storage.get_push_history("test") == []
+
+
+@pytest.mark.asyncio
+async def test_watermark_settlement_outlives_recent_seen_window(scheduler, group):
+    result = _start(scheduler, group)
+    candidates = _candidates()
+    ids = [str(i) for i in range(401, 100, -1)]
+    candidates.watermark_candidates[OWNER] = (ids[:20], set(ids))
+    for batch in (ids[:-1], ids[-1:]):
+        await scheduler._store_incremental_seen_ids(
+            "test", OWNER, batch, candidates.seen_map, handled=True
+        )
+    await DispatchStage(scheduler)._advance_watermarks("test", result, candidates)
+    assert result.source_statuses[OWNER] == SourceStatus.UPDATED
+    assert await scheduler.storage.get_group_scan_watermarks("test") == {
+        OWNER: ids[:20]
+    }
+    assert len(await scheduler.storage.get_seen_ids("test", OWNER)) == 300
 
 
 @pytest.mark.asyncio

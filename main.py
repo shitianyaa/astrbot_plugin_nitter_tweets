@@ -22,7 +22,6 @@ try:
     from .config import (
         config_get,
         config_upgrade_pending,
-        fetch_proxy_url,
         migrate_plugin_config,
         parse_config_bool,
     )
@@ -45,7 +44,6 @@ except ImportError:
     from config import (
         config_get,
         config_upgrade_pending,
-        fetch_proxy_url,
         migrate_plugin_config,
         parse_config_bool,
     )
@@ -61,8 +59,8 @@ except ImportError:
 @register(
     "astrbot_plugin_nitter_tweets",
     "shitianyaa",
-    "Fetch public tweets via FxTwitter or trusted self-hosted Nitter or Shitter and send them to chats.",
-    "3.0.0",
+    "Query public tweets and schedule updates using FxTwitter (official or self-hosted) or self-hosted Nitter/Shitter.",
+    "3.1.0",
     "https://github.com/shitianyaa/astrbot_plugin_nitter_tweets",
 )
 class NitterTweetsPlugin(
@@ -78,7 +76,12 @@ class NitterTweetsPlugin(
         self.config = config
         migrate_plugin_config(self.config)
         self.nitter = NitterService(config, session_dir=self._html_session_dir())
-        self.fxtwitter = FxTwitterClient(proxy_url=fetch_proxy_url(config, "api"))
+        self.fxtwitter = FxTwitterClient.from_config(config)
+        if self.fxtwitter.base_url is None:
+            safe_block_log(
+                "warning",
+                "[NitterTweets] fxtwitter_base_url 配置无效，已停用 FxTwitter 请求，请修正基址或留空后重载插件。",
+            )
         for key, values in self.nitter.ignored_legacy_instances.items():
             labels = ", ".join(self._instance_log_label(value) for value in values)
             safe_block_log(
@@ -89,7 +92,7 @@ class NitterTweetsPlugin(
         if not self.nitter.instances:
             logger.warning(
                 "[NitterTweets] 未配置可用的自建 Nitter 实例；"
-                "RSS、搜索和 List 功能将不可用"
+                "Nitter 抓取、混合模式的 Nitter 回退和 List 订阅将不可用"
             )
         self.media = MediaService(config)
         self.sender = TweetSender(config)
@@ -129,17 +132,11 @@ class NitterTweetsPlugin(
         self.cooldown_seconds = clamp_float(
             config_get(config, "cooldown_seconds", 15.0), 0.0, 3600.0
         )
-        self.search_cooldown_seconds = self.cooldown_seconds
-        self.search_default_limit = self.default_limit
-        self.search_max_limit = self._parse_positive_limit(
-            config_get(config, "search_max_limit", 10), 10
-        )
         self.filter_reposts_enabled = parse_config_bool(
             config_get(config, "filter_reposts_enabled", True), True
         )
         self.html_max_pages = clamp_int(config_get(config, "html_max_pages", 3), 1, 10)
         self._cooldowns: dict[str, float] = {}
-        self._search_session_store = None  # lazy SearchSessionStore
         self.scheduler.start(reason="__init__")
 
     def _html_session_dir(self) -> Path | None:
@@ -237,21 +234,6 @@ class NitterTweetsPlugin(
             )
         return await self._cmd_tweets_impl(event, username, limit, is_media_only=True)
 
-    @filter.command("推文搜索", alias={"tweetsearch"})
-    async def cmd_tweet_search(self, event: AstrMessageEvent, args=GreedyStr):
-        """搜索公开推文。标签请带 #，短语直接写。用法：/推文搜索 <query> [数量] [热门]"""
-        return await self._cmd_tweet_search_impl(event, args)
-
-    @filter.command("推文搜图", alias={"tweetpic", "搜推图"})
-    async def cmd_tweet_search_media(self, event: AstrMessageEvent, args=GreedyStr):
-        """只搜带图片/视频的推文。用法：/推文搜图 <query> [数量] [热门]"""
-        return await self._cmd_tweet_search_impl(event, args, is_media_search=True)
-
-    @filter.command("推特热搜", alias={"twitter热搜", "推文热搜", "推特趋势"})
-    async def cmd_tweet_trends(self, event: AstrMessageEvent):
-        """查看 Twitter/X 实时趋势热搜榜。用法：/推特热搜"""
-        return await self._cmd_tweet_trends_impl(event)
-
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("镜像测试")
     async def cmd_mirror_probe(self, event: AstrMessageEvent, args=GreedyStr):
@@ -340,7 +322,7 @@ class NitterTweetsPlugin(
     async def cmd_tweets_export_subscriptions(
         self, event: AstrMessageEvent, args=GreedyStr
     ):
-        """导出订阅配置（博主/标签）。用法：/订阅导出 [分组名称]"""
+        """导出订阅配置（博主/List）。用法：/订阅导出 [分组名称]"""
         return await self._cmd_tweets_export_subscriptions_impl(event, args)
 
     @filter.permission_type(filter.PermissionType.ADMIN)
@@ -362,15 +344,3 @@ class NitterTweetsPlugin(
     async def cmd_tweets_import(self, event: AstrMessageEvent, args=GreedyStr):
         """批量导入推文订阅账号。用法：/订阅导入 用户名[,用户名] [分组名]"""
         return await self._cmd_tweets_import_impl(event, args)
-
-    @filter.permission_type(filter.PermissionType.ADMIN)
-    @filter.command("标签导入")
-    async def cmd_tag_import(self, event: AstrMessageEvent, args=GreedyStr):
-        """批量导入标签分组搜索订阅。用法：/标签导入 #标签,短语 分组名"""
-        return await self._cmd_tag_import_impl(event, args)
-
-    @filter.permission_type(filter.PermissionType.ADMIN)
-    @filter.command("标签删除")
-    async def cmd_tag_delete(self, event: AstrMessageEvent, args=GreedyStr):
-        """批量删除标签分组搜索订阅。用法：/标签删除 #标签,短语 分组名"""
-        return await self._cmd_tag_delete_impl(event, args)

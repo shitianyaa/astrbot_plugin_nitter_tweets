@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+try:
+    from ..shared.http_url import UnsafeUrlError, validate_http_url
+except ImportError:
+    from shared.http_url import UnsafeUrlError, validate_http_url
+
+DEFAULT_FXTWITTER_BASE_URL = "https://api.fxtwitter.com"
 DEFAULT_MAX_VIDEO_DURATION_MINUTES = 8.0
 
 CONFIG_GROUP_BY_KEY = {
     "instances": "basic",
+    "fxtwitter_base_url": "basic",
     "default_limit": "basic",
-    "request_timeout": "basic",
     "cooldown_seconds": "basic",
     "filter_reposts_enabled": "basic",
     "filter_manual_and_preview_sensitive_enabled": "basic",
@@ -16,8 +22,6 @@ CONFIG_GROUP_BY_KEY = {
     "link_preview_groups": "basic",
     "link_preview_preferred_source": "basic",
     "link_preview_arbiter_enabled": "basic",
-    "search_max_limit": "basic",
-    "search_sort": "basic",
     "html_max_pages": "basic",
     "fetch_backend": "basic",
     "http_proxy_scope": "basic",
@@ -27,7 +31,6 @@ CONFIG_GROUP_BY_KEY = {
     "media_quality": "media",
     "max_video_duration_minutes": "media",
     "max_media_per_tweet": "media",
-    "media_timeout": "media",
     "media_max_size_mb": "media",
     "translate_enabled": "ai_translation",
     "translation_provider_id": "ai_translation",
@@ -39,9 +42,6 @@ CONFIG_GROUP_BY_KEY = {
     "send_batch_summary_enabled": "push",
     "merge_tweet_threshold": "push",
     "forward_reject_plain_fallback_enabled": "push",
-    "send_target_interval": "push",
-    "send_user_interval": "push",
-    "manual_send_interval": "push",
     "target_blocked_users": "push",
     "tweet_groups": "push",
     "platform_id": "basic",
@@ -67,6 +67,21 @@ def config_set(config, key: str, value) -> None:
         group = {}
     group[key] = value
     config[group_name] = group
+
+
+def normalize_fxtwitter_base_url(value: object) -> str:
+    """空字符串表示默认站。仅在校验通过后移除尾斜杠，保留反代路径。"""
+    if not isinstance(value, str):
+        raise ValueError("FxTwitter API 基址需要字符串")
+    text = value.strip()
+    if not text:
+        return ""
+    if "?" in text or "#" in text:
+        raise ValueError("FxTwitter API 基址不能包含查询参数或片段")
+    try:
+        return validate_http_url(text).rstrip("/")
+    except UnsafeUrlError:
+        raise ValueError("请填写有效的 HTTP(S) API 基址，不能带账号密码") from None
 
 
 def fetch_proxy_url(config, source: str) -> str | None:
@@ -140,15 +155,6 @@ def resolve_show_original_when_translated(config) -> bool:
 def resolve_hide_original_when_translated(config) -> bool:
     """Original-body policy for manual queries and link previews."""
     return not resolve_show_original_when_translated(config)
-
-
-def resolve_manual_send_interval(config) -> float:
-    """Seconds between sequential manual tweet messages (0 = no delay)."""
-    try:
-        value = float(config_get(config, "manual_send_interval", 0.0) or 0.0)
-    except (TypeError, ValueError):
-        value = 0.0
-    return max(0.0, min(60.0, value))
 
 
 MEDIA_ONLY_MODES = ("完整推文", "仅媒体（保留作者）", "仅媒体（不含文字）")

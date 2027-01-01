@@ -12,17 +12,15 @@ except ImportError:
     from config.reader import config_get, config_set, resolve_media_only_mode
 
 TWEET_GROUP_TEMPLATE_KEY_FIELD = "__template_key"
-# Legacy single template name used by pre-tag-group configs.
+# Legacy single template used before separate subscription templates.
 TWEET_GROUP_TEMPLATE_KEY_LEGACY = "group"
 TWEET_GROUP_TEMPLATE_KEY_BLOGGER = "blogger"
-TWEET_GROUP_TEMPLATE_KEY_TAG = "tag"
 TWEET_GROUP_TEMPLATE_KEY_LIST = "list"
 # Default template for pure blogger / unspecified groups (incl. old "用户分组").
 TWEET_GROUP_TEMPLATE_KEY = TWEET_GROUP_TEMPLATE_KEY_BLOGGER
 TWEET_GROUP_TEMPLATE_KEYS = frozenset(
     {
         TWEET_GROUP_TEMPLATE_KEY_BLOGGER,
-        TWEET_GROUP_TEMPLATE_KEY_TAG,
         TWEET_GROUP_TEMPLATE_KEY_LIST,
         TWEET_GROUP_TEMPLATE_KEY_LEGACY,
     }
@@ -86,25 +84,31 @@ def sanitize_removed_feature_config(config) -> bool:
 
 def sanitize_removed_feature_group(group: dict) -> bool:
     """Remove deleted and ignored fields before a tweet group is persisted."""
+    if is_retired_group(group):
+        return False
     changed = _sanitize_removed_feature_value(group)
     if _sanitize_ignored_tweet_group_config(group):
         changed = True
     return changed
 
 
-def _sanitize_removed_feature_value(value) -> bool:
+def _sanitize_removed_feature_value(value, *, in_groups: bool = False) -> bool:
     changed = False
     if isinstance(value, dict):
+        if in_groups and is_retired_group(value):
+            return False
         for key in list(value):
             if key in REMOVED_FEATURE_CONFIG_NAMES:
                 del value[key]
                 changed = True
                 continue
-            if _sanitize_removed_feature_value(value[key]):
+            if _sanitize_removed_feature_value(
+                value[key], in_groups=key == "tweet_groups"
+            ):
                 changed = True
     elif isinstance(value, list):
         for item in value:
-            if _sanitize_removed_feature_value(item):
+            if _sanitize_removed_feature_value(item, in_groups=in_groups):
                 changed = True
     return changed
 
@@ -121,6 +125,8 @@ def _sanitize_ignored_tweet_group_config(group: dict) -> bool:
 def ensure_tweet_group_template_keys(config, *, save: bool = True) -> bool:
     raw_groups = config_get(config, "tweet_groups", []) or []
     if isinstance(raw_groups, dict):
+        if is_retired_group(raw_groups):
+            return False
         groups = [raw_groups]
         changed = True
     elif isinstance(raw_groups, list):
@@ -157,7 +163,7 @@ def _is_empty_value(value) -> bool:
 def _ensure_tweet_group_template_keys(groups: list) -> bool:
     changed = False
     for group in groups:
-        if not isinstance(group, dict):
+        if not isinstance(group, dict) or is_retired_group(group):
             continue
         if _sanitize_ignored_tweet_group_config(group):
             changed = True
@@ -173,11 +179,15 @@ def _ensure_tweet_group_template_keys(groups: list) -> bool:
 
 def _ensure_tweet_group_stable_ids(groups: list) -> bool:
     # 先预留所有显式 ID，避免前面的缺失项抢占后面分组的历史记录。
-    existing: set[str] = set()
+    existing = {
+        normalize_group_id(group["group_id"])
+        for group in groups
+        if isinstance(group, dict) and is_retired_group(group) and group.get("group_id")
+    }
     missing_id: list[dict] = []
     duplicate_id: list[tuple[dict, str]] = []
     for group in groups:
-        if not isinstance(group, dict):
+        if not isinstance(group, dict) or is_retired_group(group):
             continue
         raw_id = str(group.get("group_id") or "").strip()
         group_id = normalize_group_id(raw_id)
@@ -227,44 +237,44 @@ def _has_subscription_data(value: object) -> bool:
     return not _is_empty_value(value)
 
 
-def _resolve_tweet_group_type(group: dict) -> tuple[str, bool]:
-    """Return the effective type and whether migration must keep mixed lists."""
-    populated = [
-        kind
-        for field, kind in (
-            ("watch_users", TWEET_GROUP_TEMPLATE_KEY_BLOGGER),
-            ("watch_queries", TWEET_GROUP_TEMPLATE_KEY_TAG),
-            ("watch_lists", TWEET_GROUP_TEMPLATE_KEY_LIST),
-        )
-        if _has_subscription_data(group.get(field))
-    ]
-    preserve_mixed = len(populated) > 1
-
-    # Explicit group_type locks the group kind so deleting the last active
-    # subscription on a legacy mixed group cannot silently switch types.
-    raw_type = str(group.get("group_type") or "").strip().lower()
-    if raw_type in {TWEET_GROUP_TEMPLATE_KEY_BLOGGER, "user", "users"}:
-        return TWEET_GROUP_TEMPLATE_KEY_BLOGGER, preserve_mixed
-    if raw_type in {TWEET_GROUP_TEMPLATE_KEY_TAG, "search", "query", "keyword"}:
-        return TWEET_GROUP_TEMPLATE_KEY_TAG, preserve_mixed
-    if raw_type in {TWEET_GROUP_TEMPLATE_KEY_LIST, "lists"}:
-        return TWEET_GROUP_TEMPLATE_KEY_LIST, preserve_mixed
-
-    if len(populated) == 1:
-        return populated[0], False
-
+def is_retired_group(group: dict) -> bool:
+    """Keep retired subscriptions out of scheduling and configuration writes."""
+    kind = str(group.get("group_type") or "").strip().lower()
     template = str(group.get(TWEET_GROUP_TEMPLATE_KEY_FIELD) or "").strip().lower()
-    if template in {TWEET_GROUP_TEMPLATE_KEY_TAG, TWEET_GROUP_TEMPLATE_KEY_LIST}:
-        return template, preserve_mixed
-    return TWEET_GROUP_TEMPLATE_KEY_BLOGGER, preserve_mixed
+    if kind in {"tag", "search", "query", "keyword"} or template == "tag":
+        return True
+    return (
+        "watch_queries" in group
+        and kind not in {"blogger", "user", "users", "list", "lists"}
+        and not _has_subscription_data(group.get("watch_users"))
+        and not _has_subscription_data(group.get("watch_lists"))
+    )
 
 
-def resolve_tweet_group_type(group: dict) -> str:
-    """Resolve an unmodified stored group without requiring startup migration."""
-    return _resolve_tweet_group_type(group)[0]
+def resolve_tweet_group_type(group: dict) -> str | None:
+    """Resolve a stored group without modifying it or reviving retired sources."""
+    if is_retired_group(group):
+        return None
+    kind = str(group.get("group_type") or "").strip().lower()
+    if kind in {"blogger", "user", "users"}:
+        return TWEET_GROUP_TEMPLATE_KEY_BLOGGER
+    if kind in {"list", "lists"}:
+        return TWEET_GROUP_TEMPLATE_KEY_LIST
+    users = _has_subscription_data(group.get("watch_users"))
+    lists = _has_subscription_data(group.get("watch_lists"))
+    if users != lists:
+        return (
+            TWEET_GROUP_TEMPLATE_KEY_LIST if lists else TWEET_GROUP_TEMPLATE_KEY_BLOGGER
+        )
+    template = str(group.get(TWEET_GROUP_TEMPLATE_KEY_FIELD) or "").strip().lower()
+    return (
+        TWEET_GROUP_TEMPLATE_KEY_LIST
+        if template == "list"
+        else TWEET_GROUP_TEMPLATE_KEY_BLOGGER
+    )
 
 
-def resolve_tweet_group_template_key(group: dict) -> str:
+def resolve_tweet_group_template_key(group: dict) -> str | None:
     """Map a stored group to its AstrBot template_list key."""
     return resolve_tweet_group_type(group)
 
@@ -272,7 +282,12 @@ def resolve_tweet_group_template_key(group: dict) -> str:
 def _ensure_tweet_group_template_key(group: dict) -> bool:
     """Align both type hints without deleting inactive subscription lists."""
     desired = resolve_tweet_group_type(group)
-    if group.get(TWEET_GROUP_TEMPLATE_KEY_FIELD) == group.get("group_type") == desired:
+    if (
+        desired is None
+        or group.get(TWEET_GROUP_TEMPLATE_KEY_FIELD)
+        == group.get("group_type")
+        == desired
+    ):
         return False
     group[TWEET_GROUP_TEMPLATE_KEY_FIELD] = desired
     group["group_type"] = desired

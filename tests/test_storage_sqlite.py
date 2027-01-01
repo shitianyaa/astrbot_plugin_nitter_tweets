@@ -19,7 +19,6 @@ import pytest
 from scheduler.config import SchedulerConfigReader
 from shared.utils import TweetItem
 from storage import SQLiteStorage, StorageAdapter
-from storage.seen import SeenStore
 from storage.sqlite import SCHEMA_VERSION
 
 # SQLite 表结构迁移
@@ -235,17 +234,6 @@ class SQLiteMigrationTest(unittest.IsolatedAsyncioTestCase):
             finally:
                 storage.close()
 
-    async def test_legacy_tag_seen_key_survives_kv_normalization(self):
-        class Owner:
-            async def get_kv_data(self, key, default):
-                if key == "nitter_seen_status_ids":
-                    return {"groups": {"tags": {"q:#Foo": ["101"]}}}
-                return default
-
-        grouped = await SeenStore(Owner()).get_grouped_seen_map()
-
-        self.assertEqual(grouped.groups, {"tags": {"q:#foo": ["101"]}})
-
     async def test_global_group_migration_keeps_push_history_visible(self):
         with TemporaryDirectory() as temp_dir:
             storage = SQLiteStorage(Path(temp_dir) / "nitter_tweets.db")
@@ -377,7 +365,6 @@ class SQLiteMigrationTest(unittest.IsolatedAsyncioTestCase):
 
         for kind, field, value, key in (
             ("blogger", "watch_users", "nasa", "nasa"),
-            ("tag", "watch_queries", "#foo", "q:#foo"),
             ("list", "watch_lists", "12345", "list:12345"),
         ):
             with self.subTest(kind=kind), TemporaryDirectory() as temp_dir:
@@ -490,45 +477,6 @@ class SQLiteMigrationTest(unittest.IsolatedAsyncioTestCase):
             )
             self.assertIsNotNone(watermark_table)
             self.assertEqual(version, "12")
-
-    async def test_tag_seen_key_is_active_subscription_for_orphan_cleanup(self):
-        with TemporaryDirectory() as temp_dir:
-            storage = SQLiteStorage(Path(temp_dir) / "nitter_tweets.db")
-            await storage.connect()
-            try:
-                storage.conn.execute(
-                    """
-                    INSERT INTO seen_tweets(group_id, username, status_id, seen_at)
-                    VALUES ('tags', 'q:#foo', '101', 1)
-                    """
-                )
-                storage.conn.commit()
-                group = types.SimpleNamespace(
-                    group_id="tags",
-                    name="标签",
-                    enabled=True,
-                    check_on_startup=False,
-                    interval_check_enabled=True,
-                    check_interval_minutes=30,
-                    daily_check_enabled=False,
-                    daily_check_times=[],
-                    scheduled_fetch_limit=20,
-                    send_target_interval=0.0,
-                    send_user_interval=0.0,
-                    notify_no_updates=False,
-                    aliases=[],
-                    account_keys=["q:#foo"],
-                    users=[],
-                    targets=[],
-                )
-                await asyncio.to_thread(storage.sync_config_groups, [group])
-                active = await asyncio.to_thread(storage.get_group_users, "tags")
-                seen = await asyncio.to_thread(storage.get_seen_ids, "tags", "q:#foo")
-            finally:
-                storage.close()
-
-            self.assertEqual(active, ["q:#foo"])
-            self.assertEqual(seen, ["101"])
 
     async def test_failed_schema_initialization_can_retry_with_fresh_connection(self):
         with TemporaryDirectory() as temp_dir:

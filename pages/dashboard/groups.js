@@ -9,13 +9,9 @@ const EDITABLE_FIELDS = [
   "name","enabled","check_interval_minutes","daily_check_times","notify_no_updates","translate_enabled",
   "filter_reposts_enabled","filter_sensitive_enabled","filter_plain_text_enabled","media_only_enabled",
   "omit_status_url","hide_original_when_translated","max_tweets_per_check",
-  "push_targets","watch_users","watch_queries","watch_lists",
+  "push_targets","watch_users","watch_lists",
 ];
-const INVALID_GROUP_FIELDS = ["invalid_push_targets", "invalid_watch_users", "invalid_watch_queries", "invalid_watch_lists"];
-
-function inferQueryType(value) {
-  return String(value || "").trim().startsWith("#") ? "tag" : "phrase";
-}
+const INVALID_GROUP_FIELDS = ["invalid_push_targets", "invalid_watch_users", "invalid_watch_lists"];
 
 function partialSyncWarning(res, fallbackPrefix) {
   if (!res) return "";
@@ -54,12 +50,6 @@ function snapshotGroup(group) {
       snap.filter_reposts_enabled = group.filter_reposts_enabled !== false;
     } else if (f === "daily_check_times" || f === "push_targets" || f === "watch_users") {
       snap[f] = Array.isArray(group[f]) ? [...group[f]] : [];
-    } else if (f === "watch_queries") {
-      snap[f] = Array.isArray(group[f])
-        ? group[f].map(q => typeof q === "string"
-          ? { query: q, type: inferQueryType(q) }
-          : { query: q.query, type: q.type || inferQueryType(q.query) })
-        : [];
     } else if (f === "check_interval_minutes") {
       snap[f] = group[f] ?? 30;
     } else if (f === "max_tweets_per_check") {
@@ -91,7 +81,7 @@ function flashInputError(input, errNode, message) {
   }
 }
 
-// 只有目标和博主列表接受原样写回的无效项。搜索词和 List 由后端严格校验。
+// 只有目标和博主列表接受原样写回的无效项。List ID 由后端严格校验。
 function buildGroupPayload(d, serverGroup) {
   const base = snapshotGroup(serverGroup);
   const payload = base ? { group_id: d.group_id } : { ...d };
@@ -162,6 +152,7 @@ function scheduleGroupListRender() {
 function updateDraft(groupId, field, val) {
   const d = state.groupDrafts[groupId]; if (!d) return;
   d[field] = val;
+  if (field === "push_targets" || field === "invalid_push_targets") delete state.targetProbeResults[groupId];
   draftRevCache.set(d, (draftRevCache.get(d) || 0) + 1);
   scheduleGroupListRender();
   // 抽屉里的控件只改草稿：页脚保存按钮要立刻从「已保存」变成可点的「保存」
@@ -213,12 +204,9 @@ function groupCard(g, expandedChecks) {
   else if (!scheduler.running) pushStatus = "调度器未启动";
 
   const dirtyLabel = hasGroupDraftChanges(g.group_id) ? "未保存" : hasPendingBlacklist(g.group_id) ? "黑名单未保存" : "";
-  const isTag = g.group_type === "tag";
   const isList = g.group_type === "list";
-  const typeLabel = isTag ? "关键词搜索" : isList ? "List 列表" : "博主订阅";
-  // 后端 watch_queries 是 {query,type} 对象数组，chips 需要纯文本
-  const sources = (isTag ? (d.watch_queries || []) : isList ? (d.watch_lists || []) : (d.watch_users || []))
-    .map(v => (v && typeof v === "object" ? (v.query ?? v.value ?? "") : v))
+  const typeLabel = isList ? "List 列表" : "博主订阅";
+  const sources = (isList ? (d.watch_lists || []) : (d.watch_users || []))
     .filter(v => v !== "" && v != null);
   const targets = d.push_targets || [];
   const invalidTargets = d.invalid_push_targets || [];
@@ -231,11 +219,7 @@ function groupCard(g, expandedChecks) {
     : (d.filter_sensitive_enabled ? "已开启" : "已关闭");
   const health = groupHealthInfo(g, d);
   const preview = sources.slice(0, 8);
-  // 无效条目隔离区：tag/list 分组的无效项由后端放在 invalid_watch_queries/lists，
-  // 旧代码只处理了 invalid_watch_users，这里按分组类型补齐。
-  const invalidSources = isTag
-    ? (d.invalid_watch_queries || [])
-    : isList
+  const invalidSources = isList
       ? (d.invalid_watch_lists || [])
       : (d.invalid_watch_users || []);
 
@@ -258,7 +242,7 @@ function groupCard(g, expandedChecks) {
       h("div", {}, [h("span", { text: "纯文本过滤: " }), h("span", { text: plainFilter })]),
       h("div", {}, [h("span", { text: "订阅翻译: " }), h("span", { text: d.translate_enabled ? "已开启" : "已关闭" })]),
       h("div", {}, [h("span", { text: "无更新提示: " }), h("span", { text: d.notify_no_updates ? "已开启" : "已关闭" })]),
-      !isTag && !isList ? h("div", {}, [
+      !isList ? h("div", {}, [
         h("span", { text: "敏感推文过滤: " }),
         h("span", { text: sensitiveFilter }),
       ]) : null,
@@ -268,9 +252,7 @@ function groupCard(g, expandedChecks) {
         h("span", { class: "row" }, [
           h("span", { class: `health-dot ${health.count ? "warn" : "ok"}`, title: health.title }),
           h("span", {
-            text: isTag
-              ? `搜索词（${sources.length} 个）`
-              : isList ? `List（${sources.length} 个）` : `关注博主（${sources.length} 位）`,
+            text: isList ? `List（${sources.length} 个）` : `关注博主（${sources.length} 位）`,
           }),
         ]),
       ]),
@@ -278,7 +260,7 @@ function groupCard(g, expandedChecks) {
         preview.length || invalidSources.length
           ? [
               ...preview.map(v => h("span", { class: "chip-entity", title: v }, [
-                h("span", { text: isTag ? v : (isList ? `List:${v}` : `@${v}`) }),
+                h("span", { text: isList ? `List:${v}` : `@${v}` }),
               ])),
               sources.length > preview.length
                 ? h("span", { class: "chip-entity more", text: `+${sources.length - preview.length} 更多` })
@@ -289,7 +271,7 @@ function groupCard(g, expandedChecks) {
       ),
     ]),
     h("div", { class: "gc-targets-box" }, [
-      h("div", { class: "gc-targets-title", text: "接收目标群聊:" }),
+      h("div", { class: "gc-targets-title", text: "接收会话:" }),
       ...(targets.length || invalidTargets.length
         ? [
             ...targets.map(t => {
@@ -422,7 +404,7 @@ function groupPushControls(groupId, control, expandedChecks) {
 
 /* 卡片上的启用开关：只翻 enabled 一个字段，落盘走部分更新。
    不读 state.groups 拼全量 payload——那会把别处刚改过的 push_targets /
-   watch_users 用本页的旧值写回，也会把 tag/list 分组里通不过校验的无效
+   watch_users 用本页的旧值写回，也会把 List 分组里通不过校验的无效
    订阅条目整段抹掉（update_group 对缺省字段保留原值）。 */
 async function toggleGroupEnabled(gid, enabled, input) {
   if (!state.groups.some(g => g.group_id === gid)) return;
@@ -655,7 +637,12 @@ function rerenderTargetsSection(gid) {
   const d = g ? (state.groupDrafts[g.group_id] || snapshotGroup(g)) : null;
   const section = els.sheetBody?.querySelector('[data-editor-section="targets"]');
   if (!g || !d || !section) { if (sheetOpen) openGroupSheet(gid); return; }
+  const previous = section.querySelector(".target-blacklist");
+  const username = previous?.querySelector('input[type="text"]')?.value;
   section.replaceChildren(renderTargets(g, d));
+  if (username && previous.dataset.umo === state.targetBlacklistTarget) {
+    section.querySelector(".target-blacklist").querySelector('input[type="text"]').value = username;
+  }
 }
 
 /* 抽屉原位刷新：chips 的移除按钮闭包捕获的是渲染时的下标，抽屉不跟着 draft
@@ -683,14 +670,6 @@ function rerenderEntityChips(gid) {
   if (container) renderEntityChips(container, g, d);
 }
 
-function rerenderTargetChips(gid) {
-  const g = state.groups.find(x => x.group_id === gid);
-  const d = g ? (state.groupDrafts[gid] || snapshotGroup(g)) : null;
-  if (!g || !d) return;
-  const container = els.sheetBody?.querySelector('[data-target-chips="true"]');
-  if (container) container.replaceWith(renderTargetChips(g, d, state.targetProbeResults[gid]));
-}
-
 function toggleRow(checked, label, onChange) {
   return h("label", { class: "toggle" }, [
     h("input", { type: "checkbox", checked, onChange: e => onChange(e.target.checked) }),
@@ -700,15 +679,12 @@ function toggleRow(checked, label, onChange) {
 }
 
 function renderEntityChips(container, group, draft) {
-  const isTag = group.group_type === "tag";
   const isList = group.group_type === "list";
-  const icon = isTag ? "hash" : isList ? "rss" : "user";
-  const field = isTag ? "watch_queries" : isList ? "watch_lists" : "watch_users";
+  const icon = isList ? "rss" : "user";
+  const field = isList ? "watch_lists" : "watch_users";
   // 按值删除而不是按渲染时下标：确认弹窗挂着时 draft 可能已被别的动作改过，
   // 下标会指向另一条订阅源，静默删错。
-  const entityValue = item => (item && typeof item === "object" ? item.query : item);
-  const nodes = (draft[field] || []).map(item => {
-    const val = entityValue(item);
+  const nodes = (draft[field] || []).map(val => {
     return h("span", { class: "chip" }, [
       iconEl(icon, 12), h("span", { text: val }),
       h("button", { class: "btn-icon chip-remove", title: "移除", "aria-label": `移除 ${val}`, html: svgIcon("close", 12), onClick: () => {
@@ -721,14 +697,14 @@ function renderEntityChips(container, group, draft) {
           successText: false,
           mutate: () => {
             const current = state.groupDrafts[group.group_id]?.[field] || [];
-            updateDraft(group.group_id, field, current.filter(x => entityValue(x) !== val));
+            updateDraft(group.group_id, field, current.filter(x => x !== val));
           },
         });
       }}),
     ]);
   });
   // 无效订阅源（仅博主分组的 watch_users 有隔离区）：可见、可显式移除
-  if (!isTag && !isList) {
+  if (!isList) {
     (draft.invalid_watch_users || []).forEach(val => {
       nodes.push(h("span", { class: "chip chip-invalid", title: val }, [
         iconEl(icon, 12), h("span", { text: val }),
@@ -755,12 +731,11 @@ function renderEntityChips(container, group, draft) {
 }
 
 function renderEntities(group, draft) {
-  const isTag = group.group_type === "tag";
   const isList = group.group_type === "list";
-  const icon = isTag ? "hash" : isList ? "rss" : "user";
-  const label = isTag ? "标签或关键词" : isList ? "Twitter List ID" : "博主用户名";
+  const icon = isList ? "rss" : "user";
+  const label = isList ? "Twitter List ID" : "博主用户名";
 
-  const field = isTag ? "watch_queries" : isList ? "watch_lists" : "watch_users";
+  const field = isList ? "watch_lists" : "watch_users";
   const chipList = h("div", { class: "chip-list", "data-entity-chips": "true" });
   renderEntityChips(chipList, group, draft);
 
@@ -768,7 +743,7 @@ function renderEntities(group, draft) {
     h("div", { class: "section-head" }, [iconEl(icon, 16), `订阅源 — ${label}`]),
     chipList,
     h("div", { class: "input-action-row" }, [
-      h("input", { id: isList ? "newWatchListInput" : "newEntityInput", type: "text", placeholder: isTag ? "#tag 或关键词" : isList ? "纯数字 List ID" : "推特用户名", onInput: () => {
+      h("input", { id: isList ? "newWatchListInput" : "newEntityInput", type: "text", placeholder: isList ? "纯数字 List ID" : "推特用户名", onInput: () => {
         const err = document.getElementById("entityError");
         if (err) err.style.display = "none";
       } }),
@@ -778,7 +753,7 @@ function renderEntities(group, draft) {
         else {
           const inp = document.getElementById("newEntityInput");
           const v = inp?.value.trim(); if (!v) return;
-          const existing = (draft[field] || []).some(item => (typeof item === "object" ? item.query : item) === v)
+          const existing = (draft[field] || []).includes(v)
             || (draft.invalid_watch_users || []).includes(v);
           if (existing) {
             flashInputError(inp, document.getElementById("entityError"), "订阅源已存在");
@@ -786,14 +761,14 @@ function renderEntities(group, draft) {
           }
           // 添加是纯增量操作：只写草稿，用户点「保存」时统一提交
           const current = state.groupDrafts[group.group_id]?.[field] || [];
-          updateDraft(group.group_id, field, [...current, isTag ? { query: v, type: inferQueryType(v) } : v]);
+          updateDraft(group.group_id, field, [...current, v]);
           if (inp) inp.value = "";
           rerenderEntityChips(group.group_id);
         }
       }}),
     ]),
     h("span", { id: "entityError", class: "field-error", style: { display: "none" } }),
-    (!isTag && !isList) ? renderBulkSubscriptions(group) : null,
+    !isList ? renderBulkSubscriptions(group) : null,
   ]);
 }
 
@@ -842,11 +817,12 @@ function renderBulkSubscriptions(group) {
   ]);
 }
 
-/* 推送目标 chips 独立成节点并带 data-target-chips 标记：添加类操作后
-   rerenderTargetChips 用 replaceWith 原位替换这一块，其余控件不动。 */
 function renderTargetChips(group, draft, probe) {
   const targets = draft.push_targets || [];
-  return h("div", { class: "chip-list", "data-target-chips": "true" },
+  if (!targets.length) {
+    return h("span", { class: "hint-subtle", text: "暂未选择推送目标，点击「选择会话」添加。" });
+  }
+  return h("div", { class: "chip-list" },
     targets.map(t => {
       const info = probe?.targets?.find(x => x.umo === t);
       const split = t.indexOf(":", t.indexOf(":") + 1);
@@ -883,48 +859,55 @@ function renderTargetChips(group, draft, probe) {
   );
 }
 
+function appendTargets(gid, values) {
+  const live = state.groupDrafts[gid];
+  if (!live || state.actionBusy || gid !== state.selectedGroupId) return false;
+  const known = new Set([...live.push_targets, ...live.invalid_push_targets]);
+  const additions = [...new Set(values)].filter(umo => !known.has(umo));
+  if (!additions.length) return false;
+  updateDraft(gid, "push_targets", [...live.push_targets, ...additions]);
+  rerenderTargetsSection(gid);
+  return true;
+}
+
+async function chooseTargetSessions(gid, button) {
+  const draft = state.groupDrafts[gid];
+  if (!draft) return;
+  await openSessionPicker({
+    button,
+    title: "选择推送会话",
+    existing: new Set([...draft.push_targets, ...draft.invalid_push_targets]),
+    emptyText: "暂无已知群聊或私聊，请先在目标会话发送一条消息后再刷新选择。",
+    hintText: "仅列出 AstrBot 已记录的会话，支持按名称、别名、平台或 ID 搜索。",
+    isStillActive: () => sheetOpen && gid === state.selectedGroupId &&
+      els.sheetBody.querySelector(".choose-sessions") === button,
+    onAdd: values => appendTargets(gid, values),
+  });
+}
+
 function renderTargets(group, draft) {
   const targets = draft.push_targets || [];
   const invalidTargets = draft.invalid_push_targets || [];
   const probe = state.targetProbeResults[group.group_id];
 
   return h("div", { class: "subsection" }, [
-    h("div", { class: "row row-between" }, [
-      h("span", { class: "section-head" }, [iconEl("send", 16), "推送目标 (UMO)"]),
-      h("span", { class: "row" }, [
+    h("div", { class: "row row-between row-wrap" }, [
+      h("span", { class: "section-head" }, [iconEl("send", 16), "推送目标"]),
+      h("span", { class: "row row-wrap" }, [
         probe?.summary ? h("span", {
           class: `badge ${probe.summary.invalid ? "badge-warn" : "badge-ok"}`,
           title: `平台在线 ${probe.summary.platform_found}/${probe.summary.total}，支持合并转发 ${probe.summary.supports_merged_forward}/${probe.summary.total}`,
           text: `连通性 ${probe.summary.valid}/${probe.summary.total}`,
         }) : null,
         h("button", { class: "btn btn-sm btn-ghost", html: svgIcon("probe", 14), text: "测试连通性", disabled: !targets.length && !invalidTargets.length, onClick: () => probeTargets(group.group_id) }),
+        h("button", {
+          type: "button", class: "btn btn-sm choose-sessions", text: "选择会话",
+          onClick: e => chooseTargetSessions(group.group_id, e.target),
+        }),
       ]),
     ]),
     renderTargetChips(group, draft, probe),
     renderInvalidTargets(group, draft, probe),
-    h("div", { class: "input-action-row" }, [
-      h("input", {
-        id: "newTargetInput", type: "text", placeholder: "aiocqhttp:GroupMessage:123456",
-        onInput: () => { const err = document.getElementById("targetError"); if (err) err.style.display = "none"; },
-      }),
-      h("button", { class: "btn btn-sm", html: svgIcon("plus", 14), text: "添加", onClick: () => {
-        const inp = document.getElementById("newTargetInput");
-        const v = inp?.value.trim(); if (!v) return;
-        if (state.actionBusy) return;
-        // 免确认路径用实时 draft 查重，避免保存失败重试时重复追加
-        const live = state.groupDrafts[group.group_id] || draft;
-        const known = new Set([...(live.push_targets || []), ...(live.invalid_push_targets || [])]);
-        if (known.has(v)) {
-          flashInputError(inp, document.getElementById("targetError"), "推送目标已存在");
-          return;
-        }
-        // 纯增量可逆操作：只写草稿，点页脚「保存」时统一提交
-        updateDraft(group.group_id, "push_targets", [...(live.push_targets || []), v]);
-        if (inp) inp.value = "";
-        rerenderTargetChips(group.group_id);
-      }}),
-    ]),
-    h("span", { id: "targetError", class: "field-error", style: { display: "none" } }),
     renderTargetBlacklist(group, draft),
   ]);
 }
@@ -1035,7 +1018,7 @@ function renderTargetBlacklist(group, draft) {
   if (!targets.includes(state.targetBlacklistTarget)) state.targetBlacklistTarget = targets[0] || "";
   const selected = state.targetBlacklistTarget;
   const serverUsers = [...((rows.find(r => r.target_umo === selected) || {}).blocked_users || [])];
-  const box = h("div", { class: "subsection" }, [
+  const box = h("div", { class: "subsection target-blacklist", dataset: { umo: selected } }, [
     h("div", { class: "section-head" }, [
       iconEl("ban", 16), "目标作者黑名单",
       h("span", { class: "hint", text: "同一目标在所有分组中共用，仅影响后台推送。保存后生效。" }),
@@ -1155,7 +1138,6 @@ function createGroup() {
   // 类型选项每次重建：弹窗关闭后旧节点已不可见，重建可确保默认选中项正确
   const options = [
     { value: "blogger", label: "博主分组" },
-    { value: "tag", label: "搜索订阅分组" },
     { value: "list", label: "List 分组" },
   ];
   const radioBox = h("div", { class: "group-type-options" },
@@ -1282,8 +1264,10 @@ function confirmDeleteGroup(gid) {
 
 async function probeTargets(gid) {
   await withAction(async () => {
-    const res = await apiPost("web/targets/probe", { group_id: gid });
+    const draft = state.groupDrafts[gid];
+    const res = await apiPost("web/targets/probe", {
+      group_id: gid, target_umos: [...draft.push_targets, ...draft.invalid_push_targets],
+    });
     state.targetProbeResults[gid] = res; rerenderTargetsSection(gid);
   }, "探测完成", { reload: false });
 }
-

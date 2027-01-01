@@ -15,7 +15,7 @@ import pytest
 from astrbot.core.config.astrbot_config import AstrBotConfig
 
 import tests.scheduler_test_helpers as base
-from config import config_get, migrate_plugin_config
+from config import migrate_plugin_config
 from plugin_api.api import NitterWebAPI
 from plugin_api.target_blacklist import WebAPITargetBlacklistMixin
 from rendering.tweets import TweetMessageRenderer
@@ -39,8 +39,6 @@ from storage import PushHistoryRecord, SQLiteStorage, StorageAdapter
     [
         ("_cmd_tweets_import_impl", "newuser"),
         ("_cmd_tweets_delete_subscriptions_impl", "nasa"),
-        ("_cmd_tag_import_impl", "#moon tags"),
-        ("_cmd_tag_delete_impl", "#space tags"),
     ],
 )
 async def test_command_subscription_save_failure_never_claims_or_syncs_changes(
@@ -49,11 +47,6 @@ async def test_command_subscription_save_failure_never_claims_or_syncs_changes(
     data = {
         "tweet_groups": [
             {"group_id": "default", "watch_users": ["NASA", "bad user"]},
-            {
-                "group_id": "tags",
-                "group_type": "tag",
-                "watch_queries": [{"query": "space", "type": "tag"}, {"bad": 1}],
-            },
         ],
     }
     config = make_config(data, save_error=OSError("disk full")) if writable else data
@@ -73,51 +66,6 @@ async def test_command_subscription_save_failure_never_claims_or_syncs_changes(
     plugin.scheduler.storage.migrate_and_sync.assert_not_awaited()
 
 
-@pytest.mark.asyncio
-async def test_tag_commands_keep_invalid_queries_and_report_sync_failure(
-    make_config, make_subscription_plugin, command_event
-):
-    invalid = {"missing_query": True}
-    config = make_config(
-        push={
-            "tweet_groups": [
-                {
-                    "group_id": "tags",
-                    "group_type": "tag",
-                    "watch_queries": [{"query": "#literal", "type": "phrase"}, invalid],
-                },
-            ]
-        }
-    )
-    plugin = make_subscription_plugin(config)
-    sync = plugin.scheduler.storage.migrate_and_sync
-    sync.side_effect = [RuntimeError("offline"), None]
-    await plugin._cmd_tag_import_impl(command_event, "[object Object] tags")
-    assert "无效: 1 个" in command_event.send.await_args.args[0]
-    assert config.save_calls == 0
-    sync.assert_not_awaited()
-    await asyncio.wait_for(
-        plugin._cmd_tag_import_impl(command_event, "#Moon,#moon tags"), timeout=1
-    )
-    message = command_event.send.await_args.args[0]
-    assert "新增查询: #Moon (tag)" in message and "数据库同步失败" in message
-    assert "已写入" in message and "保存失败" not in message
-    assert config_get(config, "tweet_groups")[0]["watch_queries"] == [
-        "nitter-query:phrase:#literal",
-        "#Moon",
-        invalid,
-    ]
-    await asyncio.wait_for(
-        plugin._cmd_tag_delete_impl(command_event, "#moon tags"), timeout=1
-    )
-    assert "已删除查询: #Moon (tag)" in command_event.send.await_args.args[0]
-    assert config_get(config, "tweet_groups")[0]["watch_queries"] == [
-        "nitter-query:phrase:#literal",
-        invalid,
-    ]
-    assert config.saved == sync.await_count == 2
-
-
 def _tweet(status_id: str = "1") -> TweetItem:
     return TweetItem(
         text=f"tweet {status_id}",
@@ -130,7 +78,6 @@ def _tweet(status_id: str = "1") -> TweetItem:
     ("group_type", "source", "count_label", "source_label"),
     [
         ("blogger", "nasa", "1 位博主", "@nasa"),
-        ("tag", "q:#AI", "1 个搜索订阅", "搜索「#AI」"),
         ("list", "list:2081623084780671084", "1 个 List", "List 2081623084780671084"),
     ],
 )
@@ -150,23 +97,13 @@ def test_type_aware_subscription_labels(
     assert count_label in summary
 
 
-@pytest.mark.parametrize(
-    ("group_type", "source", "source_label"),
-    [
-        ("tag", "q:#AI", "搜索「#AI」"),
-        ("list", "list:2081623084780671084", "List 2081623084780671084"),
-    ],
-)
-def test_check_messages_and_failure_summaries_hide_internal_prefixes(
-    group_type: str,
-    source: str,
-    source_label: str,
-):
+def test_check_messages_and_failure_summaries_hide_list_prefix():
+    source = "list:2081623084780671084"
     result = ScheduledCheckResult(
         reason="manual_command",
         group_id="g1",
         group_name="测试组",
-        group_type=group_type,
+        group_type="list",
         users=[source],
         targets=["telegram:FriendMessage:1"],
         initialized_users={source: 1},
@@ -180,25 +117,24 @@ def test_check_messages_and_failure_summaries_hide_internal_prefixes(
     failure_summary = SchedulerSendMixin._append_fetch_failure_summary(
         "",
         {source: "boom"},
-        group_type=group_type,
+        group_type="list",
     )
     combined = f"{message}\n{brief}\n{failure_summary}"
 
-    assert source_label in combined
+    assert "List 2081623084780671084" in combined
     assert "订阅源返回空结果" in message
     assert "RSS 无有效推文 ID" not in combined
     assert "已记录索引" not in combined
-    assert "@q:" not in combined
     assert "@list:" not in combined
 
 
 def test_empty_html_result_is_not_reported_as_no_new_tweets():
-    source = "q:#AI"
+    source = "list:123"
     result = ScheduledCheckResult(
         reason="interval:20m",
         group_id="g1",
         group_name="测试组",
-        group_type="tag",
+        group_type="list",
         users=[source],
         targets=["telegram:FriendMessage:1"],
         empty_users=[source],
@@ -370,18 +306,6 @@ def test_plain_list_fetch_failure_keeps_the_list_id_as_the_source():
     assert "推文 2081623084780671084" not in message
 
 
-def test_tag_query_ending_in_numeric_segment_is_not_treated_as_tweet_suffix():
-    source = "q:release:2026"
-    result = ScheduledCheckResult(
-        reason="manual_command",
-        group_type="tag",
-        users=[source],
-        failed_users={source: "boom"},
-    )
-
-    assert "搜索「release:2026」: boom" in result.format_message()
-
-
 def test_history_serialization_uses_list_subscription_source():
     record = PushHistoryRecord(
         id=1,
@@ -538,7 +462,7 @@ async def test_blacklist_command_preserves_unrelated_raw_entries_and_rolls_back(
         {"target_umo": target, "blocked_users": ["nasa"]},
     ]
     config = make_config(
-        push={"target_blocked_users": entries, "send_target_interval": 2},
+        push={"target_blocked_users": entries, "merge_tweet_threshold": 2},
         save_error=OSError("disk full") if fail else None,
     )
     plugin = make_subscription_plugin(config)
@@ -580,6 +504,7 @@ class _WebAPITargetBlacklist(WebAPITargetBlacklistMixin):
         return {"success": False, "error": str(error or "操作失败")}
 
 
+@pytest.mark.usefixtures("no_scheduler_intervals")
 class TargetBlacklistTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.temp_dir = TemporaryDirectory()
@@ -599,8 +524,6 @@ class TargetBlacklistTest(unittest.IsolatedAsyncioTestCase):
         self.temp_dir.cleanup()
 
     def _create_scheduler(self, config, nitter, sender):
-        config.setdefault("send_target_interval", 0)
-        config.setdefault("send_user_interval", 0)
         scheduler = NitterTweetScheduler(
             base._Owner(),
             context=None,
@@ -1041,8 +964,6 @@ class TargetBlacklistTest(unittest.IsolatedAsyncioTestCase):
                     "enabled": True,
                 }
             ],
-            "send_target_interval": 0,
-            "send_user_interval": 0,
         }
         scans = base._SchedulerNitter(
             {

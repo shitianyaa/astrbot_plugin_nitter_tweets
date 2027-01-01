@@ -1,7 +1,7 @@
 # 推文订阅
 
 <p align="center">
-  <a href="https://github.com/shitianyaa/astrbot_plugin_nitter_tweets/releases"><img alt="Version" src="https://img.shields.io/badge/version-3.0.0-blue?style=for-the-badge" /></a>
+  <a href="https://github.com/shitianyaa/astrbot_plugin_nitter_tweets/releases"><img alt="Version" src="https://img.shields.io/badge/version-3.1.0-blue?style=for-the-badge" /></a>
   <a href="https://github.com/shitianyaa/astrbot_plugin_nitter_tweets/blob/main/LICENSE"><img alt="License" src="https://img.shields.io/badge/license-AGPL--3.0-blue?style=for-the-badge" /></a>
   <a href="https://github.com/Soulter/AstrBot"><img alt="AstrBot" src="https://img.shields.io/badge/AstrBot-plugin-00A86B?style=for-the-badge" /></a>
   <img alt="Python" src="https://img.shields.io/badge/Python-3.12+-3776AB?style=for-the-badge&logo=python&logoColor=white" />
@@ -15,7 +15,7 @@
   <img src="https://count.getloli.com/@astrbot-plugin-nitter-tweets?name=astrbot-plugin-nitter-tweets&theme=booru-jaypee&padding=6&offset=0&align=top&scale=1&pixelated=1&darkmode=auto" alt="README 浏览量计数" />
 </p>
 
-在 AstrBot 中查找公开的 X / Twitter 推文，或把关注的博主、关键词和公开列表定时推到聊天里。
+在 AstrBot 中查找公开的 X / Twitter 推文，或把关注的博主和公开列表定时推到聊天里。
 可以只用查询命令，也可以开启聊天链接预览、图片、视频和 AI 翻译。
 
 支持私人号 QQ（OneBot）、QQ 官方机器人、Telegram、飞书和微信 OC。
@@ -25,7 +25,7 @@
 
 ## 安装
 
-需要 AstrBot `>=4.26.0` 和 Python `3.12+`。
+需要 AstrBot `>=4.29.4` 和 Python `3.12+`。
 已有安装请先看[升级、备份与回退](./docs/troubleshooting.md#升级前备份)。
 
 1. 在 AstrBot 管理面板的插件市场搜索「推文订阅」。
@@ -49,7 +49,6 @@
 | 想做的事 | 还需要什么 |
 | --- | --- |
 | 按账号查最近几条推文 | 公开账号的用户名，例如 `nasa` |
-| 搜索关键词或话题 | 能正常搜索的后端，建议先用命令验证 |
 | 自动展开聊天中的推文链接 | 在「链接预览」开启自动解析，按需限制群聊 |
 | 定时推送 | 一个启用的分组、订阅源、目标会话和检查计划 |
 | 订阅公开 List | 可用的自建 Nitter 或 Shitter，以及数字 List ID |
@@ -57,11 +56,10 @@
 
 ### 配置第一组推送
 
-在需要接收推送的群聊或私聊里发送 `/sid`，复制返回的完整会话标识（UMO）。
-到 AstrBot 插件页打开「Nitter 推文面板」，进入「分组订阅管理」。
+到 AstrBot 插件页打开「Nitter 推文面板」，进入「分组订阅」。
 
 1. 打开一个博主分组，或新建博主分组并命名为「航天」。
-2. 在订阅源中添加 `nasa`，在推送目标中粘贴刚复制的 UMO。
+2. 在订阅源中添加 `nasa`。点击推送目标旁的「选择会话」，搜索并勾选群聊或私聊后点击「添加」。
 3. 将检查间隔设为 30 分钟，启用分组并保存。
 4. 管理员在该目标会话发送 `/推文检查 航天`，然后查看 `/推文状态`。
 
@@ -115,32 +113,26 @@ bash nitter.sh
 部署完成后，在「插件配置 → 抓取与查询」的 `instances` 中填入可信实例的基础地址并保存。
 如有访问路径，请保留完整路径。账号凭据只放在 Nitter 服务端。
 
-在「实例节点」测试博主 RSS、HTML、搜索和可选的 List。
+在「实例节点」测试博主 RSS、HTML 和可选的 List。
 只开放需要的服务端口，按[网络隔离说明](./docs/configuration.md#网络隔离)保护内网管理面。
 
 ## 常用命令
 
 `<参数>` 表示必填，`[参数]` 表示可选，发送时去掉尖括号和方括号。
 
-### 查询与搜索
+### 博主查询
 
 | 命令 | 用途 |
 | --- | --- |
 | `/推文帮助` | 查看指令帮助图 |
 | `/推文 <用户名> [数量]` | 查询公开账号的最近推文 |
 | `/推图 <用户名> [数量] [图片/视频]` | 筛选带媒体的推文，保留正文 |
-| `/推文搜索 <查询> [-数量] [-top/-last]` | 搜关键词或带 `#` 的话题 |
-| `/推文搜图 <查询> [-数量] [-top/-last]` | 搜索带媒体的推文 |
-| `/推特热搜` | 查看趋势，别名有 `/推文热搜`、`/推特趋势` 和 `/twitter热搜` |
 
 ```text
 /推图 nasa 2 视频
-/推文搜索 #Python -3 -last
-/推文搜索 space telescope -n 3 -top
-/推文搜图 月食 -2
 ```
 
-搜索可用 `-top` 看热门，`-last` 看最新。数量、冷却和排序见[抓取与搜索](./docs/configuration.md#抓取与搜索)。
+默认条数、冷却和翻页限制见[抓取与查询](./docs/configuration.md#抓取与查询)。
 
 ### 订阅管理与维护
 
@@ -153,8 +145,6 @@ bash nitter.sh
 | `/订阅删除 BBCWorld 航天` | 从指定组移除账号 |
 | `/订阅导出 [分组名]` | 导出指定组或全部分组 |
 | `/订阅去重` | 整理默认分组的博主订阅 |
-| `/标签导入 #Python,天文 话题` | 向已有标签组添加查询 |
-| `/标签删除 天文 话题` | 移除标签组中的查询 |
 | `/推文黑名单 查看 [目标会话]` | 查看该目标的作者名单，另有 `添加` 和 `删除` |
 | `/推文状态` | 查看调度和分组状态 |
 | `/推文检查 [分组名]` | 仅在该组的目标会话触发，匹配多个组时指定名称 |
@@ -180,9 +170,9 @@ bash nitter.sh
 
 | 文档 | 适合查找的内容 |
 | --- | --- |
-| [配置指南](./docs/configuration.md) | 抓取后端、自建实例、代理、链接预览、媒体、翻译和平台差异 |
+| [配置指南](./docs/configuration.md) | 抓取后端、自建 FxTwitter / Nitter、代理、链接预览、媒体、翻译和平台差异 |
 | [订阅与推送](./docs/subscriptions.md) | 分组、公开 List、过滤、检查计划、目标黑名单和历史重推 |
-| [升级与排障](./docs/troubleshooting.md) | 备份回退、推送异常、日志、清理和旧文档对照 |
+| [升级与排障](./docs/troubleshooting.md) | 备份回退、推送异常、抓取错误码、日志和清理 |
 | [运行时架构](./docs/architecture.md) | 依赖方向、数据流、投递策略和状态一致性 |
 | [开发与发布](./docs/development.md) | 环境、测试矩阵、诊断脚本、贡献和发布流程 |
 
@@ -192,12 +182,12 @@ bash nitter.sh
 
 - [nitter-cli](https://github.com/shitianyaa/nitter-cli) 提供独立的命令行客户端与 Go SDK。
 - [astrbot_plugin_forward_helper](https://github.com/shitianyaa/astrbot_plugin_forward_helper) 演示 QQ 合并转发。
-- [Bot 测试群](https://qm.qq.com/q/cPQnFNtdN6) 可用于交流使用体验。请先移除截图中的配置和凭据。
+- [Bot 测试群](https://qm.qq.com/q/cPQnFNtdN6) 可用于交流使用体验。发截图或日志前，请先遮盖自建地址、代理和凭据。
 
 ## 致谢
 
 感谢 [AstrBot](https://github.com/Soulter/AstrBot)、[Nitter](https://github.com/zedeus/nitter)、
-[Shitter](https://codeberg.org/shitter/shitter)、[FxTwitter](https://github.com/FixTweet/FxTwitter)、
+[Shitter](https://codeberg.org/shitter/shitter)、[FxTwitter (FxEmbed)](https://github.com/FxEmbed/FxEmbed)、
 [xdown.app](https://xdown.app/) 和 [astrbot_plugin_parser](https://github.com/Zhalslar/astrbot_plugin_parser)。
 感谢 [tutianyu101](https://github.com/tutianyu101) 参与测试。
 

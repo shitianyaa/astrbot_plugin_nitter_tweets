@@ -35,9 +35,8 @@ MERGED = "aiocqhttp:GroupMessage:2"
 
 
 @pytest.fixture
-def scheduler(make_scheduler, monkeypatch):
+def scheduler(make_scheduler, monkeypatch, no_scheduler_intervals):
     config = {
-        "send_target_interval": 0,
         "merge_tweet_threshold": 2,
         "tweet_groups": [
             {
@@ -430,7 +429,6 @@ class SchedulerReplayTest(SQLiteSchedulerCase):
                     "translate_enabled": True,
                 }
             ],
-            "send_target_interval": 0,
         }
         scheduler = self._create_scheduler(config, nitter=nitter, sender=sender)
         scheduler.translator.attach_translations = AsyncMock(
@@ -677,9 +675,9 @@ class SchedulerReplayTest(SQLiteSchedulerCase):
                     },
                     {
                         "group_id": "g2",
-                        "name": "标签组",
-                        "group_type": "tag",
-                        "watch_queries": ["#photo"],
+                        "name": "List 组",
+                        "group_type": "list",
+                        "watch_lists": ["123"],
                         "push_targets": [tg2],
                     },
                 ],
@@ -726,8 +724,8 @@ class SchedulerReplayTest(SQLiteSchedulerCase):
         rid_904 = await asyncio.to_thread(
             sqlite_storage.record_push_history,
             "g2",
-            "q:photo",
-            make_tweet("q:photo", "904"),
+            "list:123",
+            make_tweet("photo", "904"),
             tg2,
             "scheduled",
             "https://nitter.test",
@@ -759,7 +757,7 @@ class SchedulerReplayTest(SQLiteSchedulerCase):
                         ("spacex", "https://nitter.test", ["903"]),
                     ],
                 ),
-                (tg2, [("q:photo", "https://nitter.test", ["904"])]),
+                (tg2, [("list:123", "https://nitter.test", ["904"])]),
             ],
         )
         self.assertEqual(
@@ -775,12 +773,12 @@ class SchedulerReplayTest(SQLiteSchedulerCase):
             ],
         )
         replay_rows = []
-        for group_id, user in (("g1", "NASA"), ("g1", "spacex"), ("g2", "q:photo")):
+        for group_id, user in (("g1", "NASA"), ("g1", "spacex"), ("g2", "list:123")):
             replay_rows.extend(await scheduler.storage.get_push_history(group_id, user))
         replay_rows = [row for row in replay_rows if row.source == "replay"]
         self.assertEqual(
             sorted((row.username, row.status_id) for row in replay_rows),
-            [("NASA", "901"), ("NASA", "902"), ("q:photo", "904"), ("spacex", "903")],
+            [("NASA", "901"), ("NASA", "902"), ("list:123", "904"), ("spacex", "903")],
         )
         self.assertTrue(all(row.delivery_status == "success" for row in replay_rows))
 

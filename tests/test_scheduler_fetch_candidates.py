@@ -15,6 +15,7 @@ import pytest
 
 from media_support import merged_rss
 from media_support.client import SchedulerFetchResult
+from media_support.fxtwitter_client import FxTwitterClient, FxTwitterError
 from scheduler.candidates import CandidateStage
 from scheduler.config import SchedulerConfigReader
 from scheduler.fetch import SchedulerFetcher
@@ -47,7 +48,6 @@ from tests.scheduler_test_helpers import (
 def _group(kind="blogger", **options):
     sources = {
         "blogger": {"watch_users": ["alice"]},
-        "tag": {"watch_queries": ["#news"]},
         "list": {"watch_lists": ["12345"]},
     }
     raw = {"group_id": "test", "group_type": kind, **sources[kind], **options}
@@ -63,6 +63,16 @@ def _page(key, *ids, **options):
         anchor_status_ids=list(ids[:20]),
         **options,
     )
+
+
+def _fx_page(*ids, cursor=None, reposts=()):
+    return {
+        "results": [
+            {"id": str(sid), "text": "post", "is_retweet": sid in reposts}
+            for sid in ids
+        ],
+        "cursor": cursor,
+    }
 
 
 @pytest.fixture
@@ -91,9 +101,6 @@ def test_fetch_mixin_preserves_signatures_and_constants():
         "fetch_group_users_merged",
         "fetch_group_user",
         "fetch_user_html_after_rss",
-        "fetch_group_tag",
-        "fetch_group_query",
-        "fetch_group_tag_html",
         "fetch_group_list",
         "filter_html_tweets_plain_text",
     ):
@@ -195,7 +202,7 @@ async def test_failed_fetch_preserves_watermark_and_records_sanitized_attempts(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["blogger", "tag", "list"])
+@pytest.mark.parametrize("kind", ["blogger", "list"])
 async def test_first_scan_seeds_only_the_anchor_window(scheduler, kind):
     group = _group(kind)
     key = group.account_keys[0]
@@ -219,11 +226,8 @@ async def test_first_scan_seeds_only_the_anchor_window(scheduler, kind):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["tag", "list"])
-async def test_empty_first_scan_waits_but_fully_filtered_page_initializes(
-    scheduler, kind
-):
-    group = _group(kind, filter_plain_text_enabled=True)
+async def test_empty_first_scan_waits_but_fully_filtered_page_initializes(scheduler):
+    group = _group("list", filter_plain_text_enabled=True)
     key = group.account_keys[0]
     empty, result = await _collect(
         scheduler, group, _page(key, fetch_status=SourceStatus.EMPTY)
@@ -282,7 +286,7 @@ async def test_incomplete_without_limit_rebuilds_atomically(
 
 @pytest.mark.asyncio
 async def test_incomplete_with_limit_defers_rebuild_until_delivery(scheduler):
-    group = _group("tag", max_tweets_per_check=1)
+    group = _group("list", max_tweets_per_check=1)
     key = group.account_keys[0]
     storage = scheduler.storage
     await storage.put_scan_baseline("test", key, ["100"])
@@ -420,7 +424,182 @@ async def test_cancel_between_sources_leaves_discovered_tweets_pending(scheduler
     assert await storage.get_schedule_tweet_states("test", ["101"]) == {}
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "quota,seed,tail", [(0, (100, 99), 102), (20, (100, 99), 50), (0, (), 102)]
+)
+async def test_fx_backlog_crosses_first_page_before_group_quota(
+    scheduler, no_scheduler_intervals, quota, seed, tail
+):
+    scheduler.config.update(
+        basic={"fetch_backend": "fx", "html_max_pages": 1},
+        tweet_groups=[
+            dict(
+                group_id="test",
+                watch_users=["alice"],
+                push_targets=["telegram:FriendMessage:1"],
+                max_tweets_per_check=quota,
+            )
+        ],
+    )
+    scheduler.fxtwitter = FxTwitterClient()
+    # 50 为被过滤的转推，102 在相邻两页重复时只能计算一次。
+    first = _fx_page(*range(121, 102, -1), tail, cursor="older", reposts=(50,))
+    second = _fx_page(102, 101, *seed)
+    with patch.object(
+        scheduler.fxtwitter,
+        "_fetch_json",
+        side_effect=[_fx_page(*seed), first, second, first],
+    ):
+        await scheduler.run_check(group_name="test", reason="seed")
+        result = await scheduler.run_check(group_name="test", reason="backlog")
+        assert result.source_statuses == {"alice": SourceStatus.UPDATED}
+        assert result.limit_skipped_count == (1 if quota else 0)
+        assert (await scheduler.storage.get_group_scan_watermarks("test"))["alice"] == [
+            str(i) for i in range(121, 101, -1)
+        ]
+        repeat = await scheduler.run_check(group_name="test", reason="repeat")
+        assert repeat.source_statuses == {"alice": SourceStatus.NO_NEW}
+    sent = [sid for item in scheduler.sender.sent for sid in item[3]]
+    assert sorted(map(int, sent)) == list(range(102 if quota else 101, 122))
+    if quota:
+        assert await scheduler.storage.get_schedule_tweet_states("test", ["101"]) == {
+            "101": "limit_skipped"
+        }
+
+
 class SchedulerCandidatesTest(SQLiteSchedulerCase):
+    def _fx_scheduler(self, *, filter_reposts=True):
+        scheduler = self._create_scheduler(
+            {
+                "basic": {"fetch_backend": "fx", "html_max_pages": 3},
+                "tweet_groups": [
+                    {
+                        "group_id": "default",
+                        "watch_users": ["alice"],
+                        "filter_reposts_enabled": filter_reposts,
+                        "push_targets": ["telegram:FriendMessage:1"],
+                    }
+                ],
+            }
+        )
+        scheduler.fxtwitter = FxTwitterClient()
+        return scheduler
+
+    async def test_fx_pin_with_intervening_reposts_preserves_new_originals(self):
+        scheduler = self._fx_scheduler(filter_reposts=False)
+
+        pages = [
+            _fx_page(100, 99),
+            _fx_page(100, 90, reposts=(90,)),
+            _fx_page(100, 90, 150, 99, reposts=(90,)),
+            _fx_page(100, 90, 155, 150, 99, reposts=(90,)),
+            _fx_page(100, 160, 150, 99),
+        ]
+        with patch.object(scheduler.fxtwitter, "_fetch_json", side_effect=pages):
+            await scheduler.run_check(reason="baseline")
+            ambiguous = await scheduler.run_check(reason="only-reposts")
+            self.assertEqual(
+                ambiguous.source_statuses["alice"], SourceStatus.INCOMPLETE
+            )
+            self.assertEqual(
+                await scheduler.storage.get_group_scan_watermarks("default"),
+                {"alice": ["100", "99"]},
+            )
+            self.assertFalse(scheduler.sender.sent)
+            await scheduler.run_check(reason="new-original")
+            self.assertCountEqual(
+                [item[3] for item in scheduler.sender.sent], [["90"], ["150"]]
+            )
+            await scheduler.run_check(reason="known-repost")
+            await scheduler.run_check(reason="following")
+            self.assertCountEqual(
+                [item[3] for item in scheduler.sender.sent],
+                [["90"], ["150"], ["155"], ["160"]],
+            )
+
+    async def test_fx_old_pin_does_not_hide_new_tweets_or_replay_history(self):
+        scheduler = self._fx_scheduler()
+
+        updated = _fx_page(12, 130, 129, 120, 119, 118, cursor="older")
+        pages = [
+            _fx_page(121, reposts=(121,), cursor="next"),
+            _fx_page(12, 120, 119),
+            _fx_page(12, cursor="stalled"),
+            _fx_page(12, cursor="stalled"),
+            _fx_page(12, cursor="next"),
+            updated,
+            updated,
+            _fx_page(131, 129, 117),
+        ]
+        with patch.object(
+            scheduler.fxtwitter, "_fetch_json", side_effect=pages
+        ) as fetch:
+            baseline = await scheduler.run_check(reason="baseline")
+            self.assertEqual(baseline.retweet_filtered, 1)
+            self.assertEqual(fetch.call_count, 2)
+            incomplete = await scheduler.run_check(reason="stalled")
+            self.assertEqual(
+                incomplete.source_statuses["alice"], SourceStatus.INCOMPLETE
+            )
+            self.assertFalse(incomplete.has_visible_no_update())
+            self.assertEqual(
+                await scheduler.storage.get_group_scan_watermarks("default"),
+                {"alice": ["12", "120", "119"]},
+            )
+            self.assertFalse(scheduler.sender.sent)
+            change = await scheduler.run_check(reason="new")
+            self.assertEqual(change.new_tweet_count, 2)
+            self.assertEqual(fetch.call_count, 6)
+            repeat = await scheduler.run_check(reason="repeat")
+            self.assertEqual(repeat.new_tweet_count, 0)
+            await scheduler.run_check(reason="surviving-anchor")
+        self.assertEqual(
+            [item[3] for item in scheduler.sender.sent], [["130"], ["129"], ["131"]]
+        )
+
+    async def test_truncated_fx_media_fallback_keeps_first_baseline_pending(self):
+        config = {
+            "basic": {
+                "fetch_backend": "fx",
+                "fxtwitter_base_url": "http://fx:8787/api",
+                "html_max_pages": 1,
+            },
+            "tweet_groups": [
+                {
+                    "group_id": "default",
+                    "watch_users": ["alice"],
+                    "filter_plain_text_enabled": True,
+                    "filter_reposts_enabled": True,
+                    "push_targets": ["telegram:FriendMessage:1"],
+                }
+            ],
+        }
+        scheduler = self._create_scheduler(config)
+        scheduler.fxtwitter = FxTwitterClient.from_config(config)
+        photo = {"type": "photo", "url": "https://pbs.twimg.com/old.jpg"}
+        pages = [
+            FxTwitterError("HTTP 500", http_status=500),
+            {"results": [{"id": "101", "text": "plain"}], "cursor": "older"},
+            {"results": [{"id": "100", "media": {"all": [photo]}}]},
+        ]
+        with patch.object(
+            scheduler.fxtwitter, "_fetch_json", side_effect=pages
+        ) as fetch:
+            first = await scheduler.run_check(reason="first")
+            self.assertIn("alice", first.failed_users)
+            self.assertNotIn(
+                "alice", await scheduler.storage.get_group_scan_watermarks("default")
+            )
+            second = await scheduler.run_check(reason="recovered")
+        self.assertEqual(fetch.call_count, 3)
+        self.assertEqual(second.new_tweet_count, 0)
+        self.assertEqual(
+            await scheduler.storage.get_group_scan_watermarks("default"),
+            {"alice": ["100"]},
+        )
+        self.assertFalse(scheduler.sender.sent)
+
     async def test_blogger_sensitive_filter_is_group_scoped_before_preparation_and_quota(
         self,
     ):
@@ -923,6 +1102,7 @@ class SchedulerCandidatesTest(SQLiteSchedulerCase):
                 limit,
                 *,
                 filter_reposts=None,
+                anchor_ids=None,
             ):
                 self.filter_reposts_calls.append(filter_reposts)
                 return (
@@ -1695,7 +1875,6 @@ class SchedulerCandidatesTest(SQLiteSchedulerCase):
         group = SimpleNamespace(
             group_id="test",
             group_type="blogger",
-            is_tag_group=False,
             is_list_group=False,
         )
         with patch.object(

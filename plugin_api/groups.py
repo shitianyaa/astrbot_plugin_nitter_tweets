@@ -7,7 +7,9 @@ from typing import Any
 try:
     from ..config import (
         MEDIA_ONLY_MODES,
+        is_retired_group,
         resolve_media_only_mode,
+        resolve_tweet_group_type,
         TWEET_GROUP_TEMPLATE_KEY,
         TWEET_GROUP_TEMPLATE_KEY_FIELD,
         config_get,
@@ -22,11 +24,12 @@ try:
         normalize_stable_group_id,
     )
     from ..shared.observability import safe_block_log, sanitize_diagnostic
-    from ..shared.watch_query import encode_watch_query
 except ImportError:
     from config import (
         MEDIA_ONLY_MODES,
+        is_retired_group,
         resolve_media_only_mode,
+        resolve_tweet_group_type,
         TWEET_GROUP_TEMPLATE_KEY,
         TWEET_GROUP_TEMPLATE_KEY_FIELD,
         config_get,
@@ -41,7 +44,6 @@ except ImportError:
         normalize_stable_group_id,
     )
     from shared.observability import safe_block_log, sanitize_diagnostic
-    from shared.watch_query import encode_watch_query
 
 
 class WebUIGroupEditor:
@@ -63,21 +65,21 @@ class WebUIGroupEditor:
             )
         except ValueError as exc:
             return {"success": False, "error": str(exc)}
-        group_type = self.scheduler.config_reader.parse_group_type(
-            data.get("group_type")
-        )
-        template_key = (
-            group_type if group_type in {"tag", "list"} else TWEET_GROUP_TEMPLATE_KEY
-        )
+        group_type = self._text(data, "group_type").lower() or TWEET_GROUP_TEMPLATE_KEY
+        if (
+            group_type not in {"blogger", "list"}
+            or is_retired_group(data)
+            or "watch_queries" in data
+        ):
+            return {"success": False, "error": "仅支持博主和 List 分组"}
         groups.append(
             {
-                TWEET_GROUP_TEMPLATE_KEY_FIELD: template_key,
+                TWEET_GROUP_TEMPLATE_KEY_FIELD: group_type,
                 "name": group_name,
                 "group_id": group_id,
                 "enabled": False,
                 "group_type": group_type,
                 "watch_users": [],
-                "watch_queries": [],
                 "watch_lists": [],
                 "push_targets": [],
                 "check_interval_minutes": 30,
@@ -136,27 +138,17 @@ class WebUIGroupEditor:
         except ValueError as exc:
             return {"success": False, "error": str(exc)}
 
-        parse_group_type = self.scheduler.config_reader.parse_group_type
-        existing_type = parse_group_type(
-            raw_group.get("group_type"),
-            raw_group.get("watch_users"),
-            raw_group.get("watch_queries"),
-            raw_group.get("watch_lists"),
-            raw_group.get(TWEET_GROUP_TEMPLATE_KEY_FIELD),
-        )
+        existing_type = resolve_tweet_group_type(raw_group)
+        if is_retired_group(data) or "watch_queries" in data:
+            return {"success": False, "error": "不支持此订阅字段"}
         if "group_type" in data:
-            requested_type = parse_group_type(data["group_type"])
-            if requested_type != existing_type:
+            if self._text(data, "group_type").lower() != existing_type:
                 return {
                     "success": False,
                     "error": "分组类型创建后不可修改，请新建对应类型的分组",
                 }
 
-        raw_group[TWEET_GROUP_TEMPLATE_KEY_FIELD] = (
-            existing_type
-            if existing_type in {"tag", "list"}
-            else TWEET_GROUP_TEMPLATE_KEY
-        )
+        raw_group[TWEET_GROUP_TEMPLATE_KEY_FIELD] = existing_type
         raw_group["name"] = name
         raw_group["group_id"] = stable_group_id
         was_enabled = parse_config_bool(raw_group.get("enabled"), True)
@@ -200,17 +192,7 @@ class WebUIGroupEditor:
             )
         )
         # 未提交的订阅列表保留旧条目，仅将空值转为空列表。
-        if existing_type == "tag":
-            if "watch_queries" in data:
-                try:
-                    raw_group["watch_queries"] = self._normalized_watch_queries(
-                        data["watch_queries"]
-                    )
-                except ValueError as exc:
-                    return {"success": False, "error": str(exc)}
-            elif raw_group.get("watch_queries") is None:
-                raw_group["watch_queries"] = []
-        elif existing_type == "list":
+        if existing_type == "list":
             if "watch_lists" in data:
                 try:
                     raw_group["watch_lists"] = self._normalized_watch_lists(
@@ -327,11 +309,16 @@ class WebUIGroupEditor:
         self, groups: list[dict[str, Any]], group_id: str
     ) -> tuple[int, dict[str, Any]]:
         stable_target = normalize_stable_group_id(group_id)
-        for index, raw_group in enumerate(groups):
+        active = [
+            (index, group)
+            for index, group in enumerate(groups)
+            if isinstance(group, dict) and not is_retired_group(group)
+        ]
+        for index, raw_group in active:
             if self._group_identifier(raw_group, index + 1) == stable_target:
                 return index, raw_group
         alias_target = normalize_group_id(group_id)
-        for index, raw_group in enumerate(groups):
+        for index, raw_group in active:
             identifiers = {
                 normalize_group_id(identifier)
                 for identifier in self._group_identifiers(raw_group, index + 1)
@@ -351,6 +338,8 @@ class WebUIGroupEditor:
             raise ValueError("分组名称不能为空")
         normalized = normalize_group_id(name)
         for index, raw_group in enumerate(groups):
+            if not isinstance(raw_group, dict) or is_retired_group(raw_group):
+                continue
             if exclude_index is not None and index == exclude_index:
                 continue
             if normalized in self._group_identifiers(raw_group, index + 1):
@@ -380,14 +369,6 @@ class WebUIGroupEditor:
             seen.add(value)
             values.append(value)
         return values
-
-    def _normalized_watch_queries(self, raw_values: Any) -> list[str]:
-        info = self.scheduler.config_reader.parse_watch_queries(raw_values)
-        if info.invalid_entries:
-            raise ValueError("搜索订阅无效：" + ", ".join(info.invalid_entries[:5]))
-        # AstrBot list fields require strings. Keep explicit type reversible
-        # when it cannot be inferred from the leading '#'.
-        return [encode_watch_query(item.query, item.type) for item in info.queries]
 
     def _normalized_watch_lists(self, raw_values: Any) -> list[str]:
         info = self.scheduler.config_reader.parse_watch_lists(raw_values)

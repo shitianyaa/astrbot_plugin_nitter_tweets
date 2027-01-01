@@ -1,10 +1,10 @@
 name: astrbot_plugin_nitter_tweets
 display_name: 推文订阅
-desc: "通过 FxTwitter 或自建 Nitter（含 Shitter）获取公开 X/Twitter 推文，支持博主、关键词和公开列表订阅，提供手动查询、搜索、分组定时推送及聊天链接解析；支持 QQ、Telegram、飞书、微信 OC 等多个平台，并提供 WebUI 管理。"
-version: 3.0.0
-description: "通过 FxTwitter 或自建 Nitter（含 Shitter）获取公开 X/Twitter 推文，支持博主、关键词和公开列表订阅，提供手动查询、搜索、分组定时推送及聊天链接解析；支持 QQ、Telegram、飞书、微信 OC 等多个平台，并提供 WebUI 管理。"
+desc: "查询公开 X/Twitter 推文，订阅博主和公开列表，按分组定时推送到 QQ、Telegram、飞书或微信 OC。支持链接预览、媒体下载、AI 翻译和 WebUI 管理。博主查询支持官方或自建 FxTwitter（FxEmbed），公开列表需自建 Nitter / Shitter。"
+version: 3.1.0
+description: "查询公开 X/Twitter 推文，订阅博主和公开列表，按分组定时推送到 QQ、Telegram、飞书或微信 OC。支持链接预览、媒体下载、AI 翻译和 WebUI 管理。博主查询支持官方或自建 FxTwitter（FxEmbed），公开列表需自建 Nitter / Shitter。"
 author: shitianyaa
-astrbot_version: ">=4.26.0"
+astrbot_version: ">=4.29.4"
 repo: https://github.com/shitianyaa/astrbot_plugin_nitter_tweets
 support_platforms:
   - aiocqhttp
@@ -15,7 +15,10 @@ support_platforms:
 keywords:
   - twitter
   - x
+  - fxtwitter
+  - fxembed
   - nitter
+  - shitter
   - tweet
   - list
   - 推文
@@ -26,5 +29,5 @@ keywords:
   - 翻译
   - 大模型
   - 定时推送
-  - 即时推送
+  - 分组订阅
   - SQLite

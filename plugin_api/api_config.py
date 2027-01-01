@@ -13,9 +13,9 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from ..config.compat import config_get
+    from ..config.compat import config_get, normalize_fxtwitter_base_url
 except ImportError:
-    from config.compat import config_get
+    from config.compat import config_get, normalize_fxtwitter_base_url
 
 try:
     from ..shared.observability import (
@@ -31,17 +31,11 @@ _WRITABLE_TYPES = frozenset({"bool", "int", "float", "list", "string", "text"})
 _DEDICATED_KEYS = frozenset({"tweet_groups", "target_blocked_users"})
 _NUMERIC_BOUNDS = {
     "default_limit": (1, None),
-    "search_max_limit": (1, None),
     "cooldown_seconds": (0, 3600),
-    "request_timeout": (3, 60),
     "html_max_pages": (1, 10),
     "merge_tweet_threshold": (0, 20),
-    "send_target_interval": (0, 60),
-    "send_user_interval": (0, 60),
-    "manual_send_interval": (0, 60),
     "max_video_duration_minutes": (1, 8),
     "max_media_per_tweet": (0, 12),
-    "media_timeout": (5, 120),
     "media_max_size_mb": (1, 200),
     "translate_batch_size": (1, 100),
 }
@@ -104,6 +98,7 @@ class WebAPIConfigMixin:
                     {
                         "key": item_key,
                         "type": item_type,
+                        "special": str(item_schema.get("_special") or ""),
                         "description": str(item_schema.get("description", item_key)),
                         "hint": str(item_schema.get("hint", "")),
                         "default": item_schema.get("default"),
@@ -292,6 +287,8 @@ def _provider_entry(provider: Any) -> dict[str, Any] | None:
 def _coerce_config_value(
     item_type: str, raw: Any, item_schema: dict[str, Any], *, key: str = ""
 ) -> Any:
+    if key == "fxtwitter_base_url":
+        return normalize_fxtwitter_base_url(raw)
     if item_type == "bool":
         if isinstance(raw, bool):
             return raw

@@ -94,7 +94,7 @@ function initEls() {
     "historyGroupSelect","historyUsername","historyLimitSelect","historyStatusSelect","historyRefreshBtn",
     "historyOrphanBtn","historyPrevBtn","historyNextBtn","historyPageLabel",
     "historyOrphanResult","historyContent","historySelectAllBtn","historyBatchBar",
-    "mirrorForm","mirrorUsername","mirrorQuery","mirrorListId","mirrorLimit",
+    "mirrorForm","mirrorUsername","mirrorListId","mirrorLimit",
     "mirrorInstance","mirrorProbeBtn","instanceList","mirrorResult",
     "confirmDialog","confirmTitle","confirmDesc","cancelConfirmBtn","confirmActionBtn",
     "sheetScrim","detailSheet","sheetTitle","sheetCloseBtn","sheetBody","sheetFooter",
@@ -140,7 +140,6 @@ const ICONS = {
   clock: '<circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 7v5l3.5 2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>',
   probe: '<circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="2"/><path d="m20 20-3.5-3.5" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round"/>',
   user: '<circle cx="12" cy="8" r="4" fill="none" stroke="currentColor" stroke-width="2"/><path d="M4 21c0-4 4-7 8-7s8 3 8 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>',
-  hash: '<path d="M6 3v6H3v2h3v6h2v-6h4v6h2v-6h3v-2h-3V3h-2v6H8V3z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>',
   send: '<path d="M22 2L11 13M22 2l-7 20-4-9-9-4z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>',
   refresh: '<path d="M21 12a9 9 0 11-3-6.7M21 4v5h-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>',
   play: '<path d="m9 6 9 6-9 6z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>',
@@ -358,4 +357,3 @@ function formatBytes(n) {
   if (n < 1024 * 1024) return `${Math.max(1, Math.round(n / 1024))} KB`;
   return `${(n / 1048576).toFixed(1)} MB`;
 }
-

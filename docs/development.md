@@ -12,7 +12,7 @@
 | 工具 | 基线 | 用途 |
 | --- | --- | --- |
 | Python | 3.12 及以上，CI 用 3.13 | 运行插件、测试与构建工具 |
-| AstrBot | 开发依赖固定 4.27.3 | 导入真实 SDK，运行契约测试 |
+| AstrBot | 开发依赖固定 4.30.5 | 导入真实 SDK，运行契约测试 |
 | Node.js | CI 用 24 | Dashboard 语法检查和行为测试 |
 | Ruff | 0.15.22 | 静态检查和格式检查 |
 | Git | 本机可用 | 枚举跟踪文件、检查差异和复现发布内容 |
@@ -39,10 +39,11 @@ ruff --version
 ### 目录与本地数据
 
 - 长期测试放在 `tests/`，[pytest.ini](../pytest.ini)限定默认收集范围。
-- 一次性探测、临时脚本和门禁产物放在 `Temp/<任务短名>/`。默认门禁目录是 `Temp/quality-gate/`。
+- 门禁脚本默认将产物写入 `Temp/quality-gate/`，可用 `--temp-root` 指定其他目录。
 - 本地排除规则可通过 `git rev-parse --git-path info/exclude` 定位。个人目录不写进共享忽略规则。
 - `Progress/`、个人 `.agents/`、虚拟环境、缓存、数据库及 WAL / SHM 文件均不提交。
 - 不把宿主数据目录当成测试夹具。SQLite 测试使用临时库，文件测试使用隔离目录。
+- 导入 AstrBot SDK 时可能自动迁移当前目录下的 `data/`。运行测试前，将测试进程的 `ASTRBOT_ROOT` 指向独立目录，避免改写已有配置。
 
 ## 贡献流程
 
@@ -78,7 +79,7 @@ ruff --version
 ### 配置演进
 
 1. 在 [Schema](../_conf_schema.json) 定义字段、类型、默认值和提示，确认所在物理分区。
-2. 全局字段在 `config/reader.py` 更新映射及解析。分组字段检查三个模板、`ScheduleGroup` 和实际读取方。
+2. 全局字段在 `config/reader.py` 更新映射及解析。分组字段检查两个模板、`ScheduleGroup` 和实际读取方。
 3. 有一次性转换时在 `config/migrations.py` 维护结构版本。纯读路径不得调用保存或补写持久字段。
 4. 检查面板的字段分区、编辑快照、变更请求、后端校验和序列化。步骤失败要能区分已保存内容与剩余草稿。
 5. 除新安装外，验证旧数据经过宿主加载、插件迁移、保存和再次加载的结果。重点检查未修改字段。
@@ -100,7 +101,7 @@ ruff --version
 
 | 文件 | 重点回归 |
 | --- | --- |
-| `test_config_contracts.py` | 配置读取、三模板、来源类型、默认值和只读约束 |
+| `test_config_contracts.py` | 配置读取、博主与 List 模板、来源类型、默认值和只读约束 |
 | `test_config_migrations.py` | 宿主清洗、受支持版本、旧格式保护、幂等和失败回滚 |
 | `test_storage_sqlite.py` | 表结构、原子同步、去重、水位、逐目标状态与历史 |
 
@@ -108,15 +109,15 @@ ruff --version
 
 | 文件 | 重点回归 |
 | --- | --- |
-| `test_manual_commands.py` | 查询、搜索、趋势、镜像探测和参数解析 |
+| `test_manual_commands.py` | 查询、镜像探测和参数解析 |
 | `test_maintenance_commands.py` | 暂停恢复、缓存与记录清理 |
 | `test_subscription_commands.py` | 订阅保存失败、订阅显示、检查结果和目标黑名单 |
 | `test_status_link_preview.py` | 链接校验、双源解析、群聊范围、仲裁与防抖 |
-| `test_fetch_routing.py` | 后端选择、FxTwitter 和回退路径 |
+| `test_fetch_routing.py` | 后端选择、Fx 基址前缀、媒体专线 HTTP 500 降级与游标边界 |
 | `test_nitter_rss.py` | RSS 解析、合并抓取、按账号补查、List RSS 和回退 |
-| `test_html_backend.py` | 页面分类、时间线解析、搜索、限流与轮换 |
+| `test_html_backend.py` | 页面分类、时间线解析、限流与轮换 |
 | `test_list_support.py` | List 标识与模板、HTML 游标、水位、面板编辑和导出 |
-| `test_network_http.py` | URL、HTTP 代理、请求头和重定向 |
+| `test_network_http.py` | URL、HTTP 代理、Fx 媒体补查基址、请求头和重定向 |
 | `test_media_service.py` | 候选、xdown、画质、下载限制、缓存租约和清理 |
 
 ### 翻译、渲染与投递
@@ -135,10 +136,10 @@ ruff --version
 | 文件 | 重点回归 |
 | --- | --- |
 | `test_scheduler_timing.py` | 时间槽、启停、恢复与检查控制 |
-| `test_scheduler_fetch_candidates.py` | 来源抓取、基线、候选归属、去重与组内额度 |
+| `test_scheduler_fetch_candidates.py` | Fx 降级截断后恢复、来源抓取、基线、候选归属、去重与组内额度 |
 | `test_scheduler_prepare_dispatch.py` | 准备失败、重试耗尽、分块结算、水位和清理 |
 | `test_scheduler_replay.py` | 单条与批量重推、并发防重和目标选择 |
-| `test_scheduler_tag_and_list_delivery.py` | 标签与列表的增量扫描、重建和投递 |
+| `test_scheduler_list_delivery.py` | 列表的增量扫描、重建和投递 |
 
 ### 面板与工具
 

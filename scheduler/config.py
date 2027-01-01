@@ -8,13 +8,12 @@ from astrbot.api import logger
 try:
     from ..config import (
         MEDIA_ONLY_MODES,
-        TWEET_GROUP_TEMPLATE_KEY_FIELD,
         config_get,
         parse_config_bool,
         resolve_media_only_mode,
         resolve_tweet_group_type,
     )
-    from ..shared import clamp_float, clamp_int, load_instances, normalize_username
+    from ..shared import clamp_int, load_instances, normalize_username
     from ..shared.group_ids import (
         DEFAULT_GROUP_ALIASES,
         DEFAULT_GROUP_ID,
@@ -26,21 +25,15 @@ try:
         normalize_stable_group_id,
     )
     from ..shared.observability import safe_block_log
-    from ..shared.watch_query import (
-        encode_watch_query,
-        normalize_watch_query,
-        seen_account_key_for_query,
-    )
 except ImportError:
     from config import (
         MEDIA_ONLY_MODES,
-        TWEET_GROUP_TEMPLATE_KEY_FIELD,
         config_get,
         parse_config_bool,
         resolve_media_only_mode,
         resolve_tweet_group_type,
     )
-    from shared import clamp_float, clamp_int, load_instances, normalize_username
+    from shared import clamp_int, load_instances, normalize_username
     from shared.group_ids import (
         DEFAULT_GROUP_ALIASES,
         DEFAULT_GROUP_ID,
@@ -52,11 +45,6 @@ except ImportError:
         normalize_stable_group_id,
     )
     from shared.observability import safe_block_log
-    from shared.watch_query import (
-        encode_watch_query,
-        normalize_watch_query,
-        seen_account_key_for_query,
-    )
 
 
 @dataclass(slots=True)
@@ -90,24 +78,6 @@ class WatchUsersInfo:
 
 
 @dataclass(slots=True)
-class WatchQueryItem:
-    query: str
-    type: str  # tag | phrase
-    account_key: str  # q:<casefold query> for seen isolation
-
-
-@dataclass(slots=True)
-class WatchQueriesInfo:
-    raw_count: int
-    queries: list[WatchQueryItem] = field(default_factory=list)
-    duplicates: list[str] = field(default_factory=list)
-    invalid_entries: list[str] = field(default_factory=list)
-    changed: bool = False
-    # Keep the original values separate from human-readable diagnostics.
-    raw_invalid_entries: list[object] = field(default_factory=list, repr=False)
-
-
-@dataclass(slots=True)
 class WatchListsInfo:
     raw_count: int
     list_ids: list[str] = field(default_factory=list)
@@ -117,8 +87,10 @@ class WatchListsInfo:
 
 
 GROUP_TYPE_BLOGGER = "blogger"
-GROUP_TYPE_TAG = "tag"
 GROUP_TYPE_LIST = "list"
+
+SEND_TARGET_INTERVAL = 1.5
+SEND_USER_INTERVAL = 2.0
 
 
 @dataclass(slots=True)
@@ -141,7 +113,6 @@ class ScheduleGroup:
     hide_original_when_translated: bool
     max_tweets_per_check: int
     users_info: WatchUsersInfo
-    queries_info: WatchQueriesInfo
     lists_info: WatchListsInfo
     target_info: PushTargetParseResult
     aliases: list[str] = field(default_factory=list)
@@ -159,10 +130,6 @@ class ScheduleGroup:
         return self.media_only_mode == MEDIA_ONLY_MODES[2]
 
     @property
-    def is_tag_group(self) -> bool:
-        return self.group_type == GROUP_TYPE_TAG
-
-    @property
     def is_list_group(self) -> bool:
         return self.group_type == GROUP_TYPE_LIST
 
@@ -175,18 +142,12 @@ class ScheduleGroup:
         return self.users_info.users
 
     @property
-    def queries(self) -> list[WatchQueryItem]:
-        return self.queries_info.queries
-
-    @property
     def list_ids(self) -> list[str]:
         return self.lists_info.list_ids
 
     @property
     def account_keys(self) -> list[str]:
         """Seen/account iteration keys for this group."""
-        if self.is_tag_group:
-            return [item.account_key for item in self.queries]
         if self.is_list_group:
             return [f"list:{lid}" for lid in self.list_ids]
         return list(self.users)
@@ -216,8 +177,8 @@ class SchedulerConfigReader:
             daily_check_enabled=False,
             daily_check_times=[],
             scheduled_fetch_limit=20,
-            send_target_interval=1.5,
-            send_user_interval=2.0,
+            send_target_interval=SEND_TARGET_INTERVAL,
+            send_user_interval=SEND_USER_INTERVAL,
             notify_no_updates=False,
             filter_plain_text_enabled=False,
             media_only_enabled=False,
@@ -225,7 +186,6 @@ class SchedulerConfigReader:
             hide_original_when_translated=False,
             max_tweets_per_check=0,
             users_info=self.parse_watch_users([]),
-            queries_info=self.parse_watch_queries([]),
             lists_info=WatchListsInfo(raw_count=0),
             target_info=self.parse_push_targets(
                 [], log_invalid=log_invalid_targets, group_id=DEFAULT_GROUP_ID
@@ -238,7 +198,7 @@ class SchedulerConfigReader:
         raw_groups = config_get(self.config, "tweet_groups", []) or []
         return [
             group
-            for _, group in self._iter_schedule_groups(raw_groups, log_invalid_targets)
+            for group in self._iter_schedule_groups(raw_groups, log_invalid_targets)
         ]
 
     def _iter_schedule_groups(self, raw_groups, log_invalid_targets: bool):
@@ -270,38 +230,7 @@ class SchedulerConfigReader:
                 continue
 
             seen_group_ids.add(normalized_group_id)
-            yield raw_group, group
-
-    def heal_watch_queries_config(self) -> bool:
-        """Explicitly normalize valid tag queries, retaining unparseable input."""
-        try:
-            from ..config.compat import config_set
-            from ..config.subscriptions import PushConfigEdit
-        except ImportError:
-            from config.compat import config_set
-            from config.subscriptions import PushConfigEdit
-
-        edit = PushConfigEdit(self.config)
-        raw_groups = config_get(edit.draft, "tweet_groups", []) or []
-        changed = False
-        for raw, group in self._iter_schedule_groups(raw_groups, False):
-            if not group.is_tag_group or not group.queries_info.changed:
-                continue
-            healed = [
-                encode_watch_query(item.query, item.type) for item in group.queries
-            ]
-            healed.extend(group.queries_info.raw_invalid_entries)
-            if raw.get("watch_queries") != healed:
-                raw["watch_queries"] = healed
-                changed = True
-
-        if not changed:
-            return False
-        config_set(edit.draft, "tweet_groups", raw_groups)
-        if edit.save():
-            return False
-        logger.info("[NitterTweets] 已回写规范化后的标签订阅 watch_queries")
-        return True
+            yield group
 
     def parse_schedule_group(
         self,
@@ -317,6 +246,9 @@ class SchedulerConfigReader:
             )
             return None
 
+        group_type = resolve_tweet_group_type(raw_group)
+        if group_type is None:
+            return None
         name = str(raw_group.get("name") or "").strip()
         raw_group_id = str(raw_group.get("group_id") or "").strip()
         group_id = (
@@ -339,20 +271,11 @@ class SchedulerConfigReader:
             group_id, "filter_plain_text_enabled", False
         )
 
-        group_type = resolve_tweet_group_type(raw_group)
-        users_info = self.parse_watch_users(raw_group.get("watch_users", []))
-        queries_info = self.parse_watch_queries(raw_group.get("watch_queries", []))
-        lists_info = self.parse_watch_lists(raw_group.get("watch_lists", []))
-
-        # Type-specific filtering: each group type only follows its own accounts
-        if group_type == GROUP_TYPE_TAG:
+        if group_type == GROUP_TYPE_LIST:
             users_info = WatchUsersInfo(raw_count=0)
-            lists_info = WatchListsInfo(raw_count=0)
-        elif group_type == GROUP_TYPE_LIST:
-            users_info = WatchUsersInfo(raw_count=0)
-            queries_info = WatchQueriesInfo(raw_count=0)
-        else:  # blogger
-            queries_info = WatchQueriesInfo(raw_count=0)
+            lists_info = self.parse_watch_lists(raw_group.get("watch_lists", []))
+        else:
+            users_info = self.parse_watch_users(raw_group.get("watch_users", []))
             lists_info = WatchListsInfo(raw_count=0)
 
         return ScheduleGroup(
@@ -369,16 +292,8 @@ class SchedulerConfigReader:
             daily_check_enabled=bool(daily_check_times),
             daily_check_times=daily_check_times,
             scheduled_fetch_limit=20,
-            send_target_interval=clamp_float(
-                config_get(self.config, "send_target_interval", 1.5),
-                0.0,
-                60.0,
-            ),
-            send_user_interval=clamp_float(
-                config_get(self.config, "send_user_interval", 2.0),
-                0.0,
-                60.0,
-            ),
+            send_target_interval=SEND_TARGET_INTERVAL,
+            send_user_interval=SEND_USER_INTERVAL,
             notify_no_updates=self.parse_bool(
                 raw_group.get("notify_no_updates", False), False
             ),
@@ -407,7 +322,6 @@ class SchedulerConfigReader:
                 200,
             ),
             users_info=users_info,
-            queries_info=queries_info,
             lists_info=lists_info,
             target_info=self.parse_push_targets(
                 raw_group.get("push_targets", []),
@@ -483,85 +397,6 @@ class SchedulerConfigReader:
             duplicates=duplicates,
             invalid_entries=invalid_entries,
             changed=raw_entries != users,
-        )
-
-    @staticmethod
-    def parse_group_type(
-        raw_type,
-        raw_users=None,
-        raw_queries=None,
-        raw_lists=None,
-        raw_template_key=None,
-    ) -> str:
-        return resolve_tweet_group_type(
-            {
-                "group_type": raw_type,
-                "watch_users": raw_users,
-                "watch_queries": raw_queries,
-                "watch_lists": raw_lists,
-                TWEET_GROUP_TEMPLATE_KEY_FIELD: raw_template_key,
-            }
-        )
-
-    def parse_watch_queries(self, raw_queries) -> WatchQueriesInfo:
-        if isinstance(raw_queries, str):
-            raw_queries = re.split(r"[\n]+", raw_queries)
-        elif not isinstance(raw_queries, list):
-            raw_queries = [raw_queries] if raw_queries else []
-
-        raw_count = 0
-        queries: list[WatchQueryItem] = []
-        seen_keys: set[str] = set()
-        duplicates: list[str] = []
-        invalid_entries: list[str] = []
-        raw_invalid_entries: list[object] = []
-        changed = False
-
-        for raw in raw_queries:
-            if raw is None or (isinstance(raw, str) and not raw.strip()):
-                raw_invalid_entries.append(raw)
-                continue
-            if isinstance(raw, dict):
-                value = raw.get("query") or raw.get("q")
-                type_hint = str(raw.get("type") or raw.get("kind") or "").strip()
-                changed = True
-            else:
-                value = raw
-                type_hint = ""
-            query_raw = value.strip() if isinstance(value, str) else ""
-            display = query_raw or "(object)"
-            raw_count += 1
-            if query_raw.casefold() in {"[object object]", "object object"}:
-                display = "[object Object]（请重新填写 #标签 或短语）"
-                query_raw = ""
-            query, kind = normalize_watch_query(query_raw, type_hint or None)
-            if not query:
-                invalid_entries.append(display)
-                raw_invalid_entries.append(raw)
-                changed = True
-                continue
-            canonical = encode_watch_query(query, kind)
-            # Prefer schema-compatible strings while retaining an explicit type
-            # through the reversible prefix when inference is insufficient.
-            if not isinstance(raw, str) or raw.strip() != canonical:
-                changed = True
-            account_key = seen_account_key_for_query(query)
-            if account_key in seen_keys:
-                duplicates.append(display)
-                changed = True
-                continue
-            seen_keys.add(account_key)
-            queries.append(
-                WatchQueryItem(query=query, type=kind, account_key=account_key)
-            )
-
-        return WatchQueriesInfo(
-            raw_count=raw_count,
-            queries=queries,
-            duplicates=duplicates,
-            invalid_entries=invalid_entries,
-            raw_invalid_entries=raw_invalid_entries,
-            changed=changed,
         )
 
     def parse_watch_lists(self, raw_lists) -> WatchListsInfo:

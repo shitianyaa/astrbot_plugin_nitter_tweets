@@ -371,9 +371,6 @@ class SQLiteGroupsMixin:
                     "send_user_interval": group.send_user_interval,
                     "notify_no_updates": group.notify_no_updates,
                     "aliases": sorted(group.aliases),
-                    # Tag groups use q:<casefold query> as their runtime account
-                    # key.  Include the effective keys so query edits refresh the
-                    # active-subscription table and orphan cleanup remains safe.
                     "account_keys": sorted(account_keys),
                     "targets": sorted(group.targets),
                 }

@@ -15,6 +15,7 @@ try:
     from .groups import (
         TWEET_GROUP_TEMPLATE_KEY_FIELD,
         TWEET_GROUP_TEMPLATE_KEY_LEGACY,
+        is_retired_group,
         ensure_tweet_group_template_keys,
         sanitize_removed_feature_config,
     )
@@ -29,6 +30,7 @@ except ImportError:
     from config.groups import (
         TWEET_GROUP_TEMPLATE_KEY_FIELD,
         TWEET_GROUP_TEMPLATE_KEY_LEGACY,
+        is_retired_group,
         ensure_tweet_group_template_keys,
         sanitize_removed_feature_config,
     )
@@ -124,7 +126,7 @@ def _upgrade_config_v1(draft: dict) -> list[dict]:
 
     disabled = []
     for group in groups:
-        if not isinstance(group, dict):
+        if not isinstance(group, dict) or is_retired_group(group):
             continue
         if _has_legacy_schedule(group):
             group.pop("interval_check_enabled", None)
