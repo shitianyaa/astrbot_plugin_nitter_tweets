@@ -160,6 +160,8 @@ def downgrade_oversized_video(
     warn: MediaWarning,
 ) -> XdownMediaCandidate:
     """下载前预检：选中档超 size 上限时降到下一低分辨率档。"""
+    if max_bytes <= 0:
+        return selected
     size = get_size(selected)
     if size is None or size <= max_bytes:
         return selected

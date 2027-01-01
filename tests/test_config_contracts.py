@@ -92,6 +92,10 @@ def test_media_limit_default_is_declared_in_media_group():
     assert field["default"] == 0
     assert "订阅推送" in field["hint"]
     assert "不限" in field["hint"]
+    size_field = schema["media"]["items"]["media_max_size_mb"]
+    assert size_field["default"] == 25.0
+    assert "0–200" in size_field["hint"]
+    assert "不限" in size_field["hint"]
 
 
 def test_media_content_modes_preserve_legacy_values_and_survive_repeat_migration():

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import ssl
 import time
 from dataclasses import dataclass
@@ -160,10 +161,7 @@ class MediaService:
             * 60
         )
         self.timeout = 25.0
-        self.max_bytes = clamp_float(
-            config_get(config, "media_max_size_mb", 25.0), 1.0, 200.0
-        )
-        self.max_bytes = int(self.max_bytes * 1024 * 1024)
+        self.max_bytes = self._resolve_max_bytes(config)
         # 普通媒体不长期缓存；发送流程结束后由 cleanup_after_send 删除。
         self.xdown_url = "https://xdown.app/api/ajaxSearch"
         self.cache_dir = _plugin_data_dir() / "cache"
@@ -172,6 +170,23 @@ class MediaService:
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.download_retry_attempts = 3
         self.download_retry_delay_seconds = 5.0
+
+    @staticmethod
+    def _resolve_max_bytes(config) -> int:
+        raw = config_get(config, "media_max_size_mb", 25.0)
+        if isinstance(raw, bool):
+            size_mb = 25.0
+        else:
+            try:
+                size_mb = float(raw)
+            except (TypeError, ValueError, OverflowError):
+                size_mb = 25.0
+            if not math.isfinite(size_mb):
+                size_mb = 25.0
+        size_mb = max(0.0, min(200.0, size_mb))
+        if size_mb <= 0.0:
+            return 0
+        return max(1, int(size_mb * 1024 * 1024))
 
     def _cache_manager(self) -> MediaCache:
         """兼容绕过构造函数或直接切换缓存目录的调用方。"""
@@ -781,7 +796,11 @@ class MediaService:
                 request, self.timeout, proxy_url=self.media_proxy_url
             ) as response:
                 content_length = response.headers.get("Content-Length")
-                if content_length and int(content_length) > self.max_bytes:
+                if (
+                    self.max_bytes > 0
+                    and content_length
+                    and int(content_length) > self.max_bytes
+                ):
                     raise RuntimeError(MEDIA_SIZE_LIMIT_ERROR)
 
                 downloaded = 0
@@ -791,7 +810,7 @@ class MediaService:
                         if not chunk:
                             break
                         downloaded += len(chunk)
-                        if downloaded > self.max_bytes:
+                        if self.max_bytes > 0 and downloaded > self.max_bytes:
                             raise RuntimeError(MEDIA_SIZE_LIMIT_ERROR)
                         file.write(chunk)
 

@@ -171,10 +171,16 @@ async def test_no_retry_storm_on_unavailable_provider():
 
 @pytest.fixture
 def retry_sleep(monkeypatch):
-    sleep = AsyncMock()
-    monkeypatch.setattr("ai.provider.asyncio", Mock(wraps=asyncio, sleep=sleep))
-    yield
-    sleep.assert_awaited_once_with(0.5)
+    delays = []
+    sleep = asyncio.sleep
+
+    async def record(delay):
+        if delay > 0:
+            delays.append(float(delay))
+        await sleep(0)
+
+    monkeypatch.setattr(asyncio, "sleep", record)
+    return delays
 
 
 @pytest.mark.asyncio
@@ -185,13 +191,12 @@ async def test_rate_limit_backs_off_then_stops_for_task(retry_sleep, size):
     t = translator(limit, translate_batch_size=size)
     report = await t.attach_translations(tweets(4))
     assert report.calls == 2 and report.failed == 4
+    assert retry_sleep == [0.5]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("quoted", [True, False])
-async def test_second_partial_replay_cannot_replace_previous_fragments(
-    quoted, retry_sleep
-):
+async def test_second_partial_replay_cannot_replace_previous_fragments(quoted):
     text = "First paragraph.\n\nSecond paragraph."
     old = "第一段。\n\nSecond paragraph."
     tweet = tweets(1)[0]
@@ -290,12 +295,17 @@ async def test_manual_prepares_once_and_keeps_delivery_order(merge):
 
 
 @pytest.mark.asyncio
-async def test_timeout_stops_after_two_failed_batches(retry_sleep):
-    t = translator([TimeoutError(), TimeoutError()], translate_batch_size=2)
+@pytest.mark.parametrize("error", [TimeoutError(), ConnectionError()])
+async def test_two_failed_batches_stop_task_without_resending(error, retry_sleep):
+    t = translator(error, translate_batch_size=2)
     items = tweets(8)
     report = await t.attach_translations(items)
     assert report.calls == 2
     assert report.failed == 8
+    assert report.recoveries == 0 and retry_sleep == []
+    calls = t.context.llm_generate.await_args_list
+    assert all(call.kwargs["request_max_retries"] == 2 for call in calls)
+    assert items[2].text in calls[1].kwargs["prompt"]
     assert not any(x.translation for x in items)
 
 
@@ -735,9 +745,7 @@ async def test_group_and_manual_translation_are_independent(manual, subscription
 @pytest.mark.parametrize(
     "error", [TimeoutError("secret-response"), RuntimeError("secret-response")]
 )
-async def test_group_translation_failures_use_safe_logs(
-    monkeypatch, error, retry_sleep
-):
+async def test_group_translation_failures_use_safe_logs(monkeypatch, error):
     host, ring = MagicMock(), MagicMock()
     monkeypatch.setattr("shared.observability.logger", host)
     monkeypatch.setattr("shared.observability.log_buffer.append", ring)
@@ -789,20 +797,48 @@ async def test_only_explicit_length_errors_trigger_splitting(reason, expected):
     assert await model.request("test", multiple=False) == (None, expected)
 
 
+def mock_provider_http(monkeypatch, respond):
+    from astrbot.core import db_helper
+
+    # Newer SDKs enqueue an async database write after each HTTP attempt.
+    writer = getattr(db_helper, "chat_usage_writer", None)
+    if writer is not None:
+        monkeypatch.setattr(writer, "enqueue", lambda record: None)
+    monkeypatch.setattr(
+        ProviderOpenAIOfficial,
+        "_create_http_client",
+        lambda *_: httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "keys,both_limited",
-    [(["first", "second"], False), (["first", "second"], True), (["first"], True)],
+    "keys,statuses,expected_keys,delays,translated",
+    [
+        (["first"], [503], ["first"] * 2, [1], True),
+        (["first"], [503, 503], ["first"] * 2, [1], False),
+        (["first", "second"], [429] * 2, ["first", "first", "second"], [1, 0.5], True),
+        (
+            ["first", "second"],
+            [429] * 4,
+            ["first"] * 2 + ["second"] * 2,
+            [1, 0.5, 1],
+            False,
+        ),
+        (["first"], [429] * 4, ["first"] * 4, [1, 0.5, 1], False),
+    ],
 )
-async def test_translation_rotates_rate_limited_key_within_retry_budget(
-    monkeypatch, keys, both_limited, retry_sleep
+async def test_translation_transport_attempts_and_key_rotation(
+    monkeypatch, keys, statuses, expected_keys, delays, translated, retry_sleep
 ):
     calls = []
 
     async def respond(request):
         calls.append(request.headers["authorization"])
-        if both_limited or calls[-1] == "Bearer first":
-            return httpx.Response(429, json={"error": {"message": "rate limited"}})
+        if len(calls) <= len(statuses):
+            return httpx.Response(
+                statuses[len(calls) - 1], json={"error": {"message": "busy"}}
+            )
         return httpx.Response(
             200,
             json={
@@ -820,11 +856,7 @@ async def test_translation_rotates_rate_limited_key_within_retry_budget(
             },
         )
 
-    monkeypatch.setattr(
-        ProviderOpenAIOfficial,
-        "_create_http_client",
-        lambda *_: httpx.AsyncClient(transport=httpx.MockTransport(respond)),
-    )
+    mock_provider_http(monkeypatch, respond)
     monkeypatch.setattr(
         "astrbot.core.provider.sources.openai_source.random.choice", lambda seq: seq[0]
     )
@@ -845,9 +877,11 @@ async def test_translation_rotates_rate_limited_key_within_retry_budget(
         report = await translator.attach_translations(
             [TweetItem("A long enough English sentence.", "", "")]
         )
-        assert calls == ["Bearer first", f"Bearer {keys[-1]}"]
-        assert report.calls == 2
-        assert report.translated == int(not both_limited)
+        assert calls == [f"Bearer {key}" for key in expected_keys]
+        assert retry_sleep == delays
+        assert report.recoveries == int(statuses[0] == 429)
+        assert report.calls == 1 + report.recoveries
+        assert report.translated == int(translated)
         assert provider.api_keys == keys
         assert provider.client.max_retries == sdk_retries
     finally:
@@ -882,11 +916,7 @@ async def test_only_translation_disables_thinking_on_wire(monkeypatch):
             },
         )
 
-    monkeypatch.setattr(
-        ProviderOpenAIOfficial,
-        "_create_http_client",
-        lambda *_: httpx.AsyncClient(transport=httpx.MockTransport(respond)),
-    )
+    mock_provider_http(monkeypatch, respond)
     config = {
         "api_base": "https://example.invalid/v1",
         "key": ["test"],
@@ -950,9 +980,7 @@ async def test_rejected_parameter_falls_back_once_per_task(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_other_errors_and_cancellation_do_not_retry_as_default(
-    monkeypatch, retry_sleep
-):
+async def test_other_errors_and_cancellation_do_not_retry_as_default(monkeypatch):
     adapter = SimpleNamespace(
         text_chat=AsyncMock(
             side_effect=[ValueError("bad request"), asyncio.CancelledError()]
@@ -1007,11 +1035,7 @@ async def test_sdk_context_limit_splits_before_empty_message_retry(monkeypatch, 
             },
         )
 
-    monkeypatch.setattr(
-        ProviderOpenAIOfficial,
-        "_create_http_client",
-        lambda *_: httpx.AsyncClient(transport=httpx.MockTransport(respond)),
-    )
+    mock_provider_http(monkeypatch, respond)
     provider = ProviderOpenAIOfficial(
         {"api_base": "https://example.invalid/v1", "key": ["test"], "model": "demo"}, {}
     )

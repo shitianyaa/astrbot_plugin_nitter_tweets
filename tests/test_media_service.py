@@ -816,6 +816,53 @@ def test_video_selection_with_size_limit(quality, resolution_sizes_mb, expected)
     assert selected.resolution == expected
 
 
+def test_media_max_size_mb_unlimited_and_bounds(tmp_path, monkeypatch):
+    for raw, expected in (
+        (0, 0),
+        (0.0, 0),
+        (-5, 0),
+        (25, 25 * MB),
+        (250, 200 * MB),
+        ("invalid", 25 * MB),
+        (True, 25 * MB),
+        (float("nan"), 25 * MB),
+        (0.0000001, 1),
+    ):
+        assert MediaService._resolve_max_bytes({"media_max_size_mb": raw}) == expected
+
+    high = _candidate(2160, size_bytes=95 * MB)
+    low = _candidate(720, size_bytes=8 * MB)
+    get_size = Mock(side_effect=AssertionError("unlimited mode must skip size probe"))
+    warn = Mock()
+    assert (
+        candidates.downgrade_oversized_video(
+            TWEET, [low, high], high, max_bytes=0, get_size=get_size, warn=warn
+        )
+        is high
+    )
+    warn.assert_not_called()
+
+    service = object.__new__(MediaService)
+    service.media_proxy_url = None
+    service.cache_dir = tmp_path / "cache"
+    service.cache_dir.mkdir()
+    service.legacy_cache_dir = tmp_path / "legacy"
+    service.legacy_cache_dir.mkdir()
+    service.max_bytes = 0
+    service.timeout = 5.0
+    resp = _Response(b"x" * 2048)
+    resp.headers = {"Content-Length": str(500 * MB)}
+    monkeypatch.setattr(
+        service_module, "compat_urlopen", lambda *_args, **_kwargs: resp
+    )
+    media = TweetMedia("image", "https://example.test/huge.jpg")
+    media.path = service._download(media)
+    try:
+        assert media.path.read_bytes() == b"x" * 2048
+    finally:
+        service.cleanup_after_send([_cache_tweet(media)])
+
+
 def test_fxtwitter_candidates_downgrades_from_4k_to_1080p():
     """Estimated bitrate size can force a lower resolution before downloading."""
     candidates = [

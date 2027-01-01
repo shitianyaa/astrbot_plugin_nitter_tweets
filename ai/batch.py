@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from dataclasses import dataclass, field
@@ -172,12 +173,13 @@ class BatchRunner:
                         results[key] = await self.translate_fragments(key, text, clean)
                     continue
                 if (
-                    error in ("network", "rate_limit")
+                    error == "rate_limit"
                     and not state.unavailable
                     and not regular_retries
                     and state.retries_left
                 ):
-                    pending.insert(0, (part, "retry"))
+                    await asyncio.sleep(0.5)
+                    pending.insert(0, (part, "rate_limit"))
                     continue
                 break
             content = getattr(response, "completion_text", "") or ""

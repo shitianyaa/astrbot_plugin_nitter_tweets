@@ -191,7 +191,8 @@ async def test_writable_policy_matches_schema_even_if_dedicated_fields_become_vi
         ("cooldown_seconds", False),
         ("cooldown_seconds", -0.1),
         ("cooldown_seconds", "nan"),
-        ("media_max_size_mb", 0),
+        ("media_max_size_mb", -0.1),
+        ("media_max_size_mb", 200.1),
         ("html_max_pages", 0),
         ("send_target_interval", 1.5),
         ("send_user_interval", 2.0),
@@ -232,6 +233,11 @@ async def test_config_round_trips_numeric_boundaries_and_multiline_list(make_con
     )
     assert result["values"] == {**changes, "link_preview_groups": ["12", "34"]}
     assert config.saved == 1
+    unlimited = await _Host(config).update_config_item(
+        {"key": "media_max_size_mb", "value": 0}
+    )
+    assert unlimited["success"] and unlimited["value"] == 0.0
+    assert config["media"]["media_max_size_mb"] == 0.0
 
 
 @pytest.mark.asyncio

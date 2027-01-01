@@ -85,11 +85,7 @@ def _isolated_provider(original, *, disable_thinking):
                     raise e
                 return await super()._handle_api_error(e, *args, **kwargs)
 
-        provider = TranslationProvider(config, deepcopy(original.provider_settings))
-        # request_max_retries only controls AstrBot's wrapper. The SDK would
-        # otherwise retry the same key twice before we can switch keys.
-        provider.client.max_retries = 0
-        return provider
+        return TranslationProvider(config, deepcopy(original.provider_settings))
     except Exception:
         return None
 
@@ -153,6 +149,8 @@ def _error_kind(exc):
 
 @dataclass
 class CallStats:
+    """Provider calls, excluding transport retries inside AstrBot."""
+
     calls: int = 0
     measured: int = 0
     input_tokens: int = 0
@@ -189,10 +187,8 @@ class TranslationModel:
     async def request(self, prompt: str, *, multiple: bool):
         if self.state.unavailable:
             return None, "unavailable"
-        # The next call may be a retry, a sibling fragment, or the next post.
-        if self.state.failures:
-            await asyncio.sleep(0.5)
         timeout = 60 if multiple else 15
+        request = {"prompt": prompt, "request_max_retries": 2}
         original = _lookup(self.context, self.pid)
         while True:
             disable = self.disable_thinking and not self.state.fallback
@@ -210,10 +206,10 @@ class TranslationModel:
                         ]
                         if alternatives:
                             scoped.api_keys = alternatives
-                    action = scoped.text_chat(prompt=prompt, request_max_retries=1)
+                    action = scoped.text_chat(**request)
                 else:
                     action = self.context.llm_generate(
-                        chat_provider_id=self.pid, prompt=prompt
+                        chat_provider_id=self.pid, **request
                     )
                 result = await asyncio.wait_for(action, timeout=timeout)
                 self.stats.record(result)

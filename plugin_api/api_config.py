@@ -36,7 +36,7 @@ _NUMERIC_BOUNDS = {
     "merge_tweet_threshold": (0, 20),
     "max_video_duration_minutes": (1, 8),
     "max_media_per_tweet": (0, 12),
-    "media_max_size_mb": (1, 200),
+    "media_max_size_mb": (0, 200),
     "translate_batch_size": (1, 100),
 }
 
