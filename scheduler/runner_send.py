@@ -5,8 +5,10 @@ from __future__ import annotations
 from functools import wraps
 
 try:
+    from ..delivery import default as _delivery_default
     from . import dispatch as _dispatch
 except ImportError:
+    from delivery import default as _delivery_default
     from scheduler import dispatch as _dispatch
 
 DispatchStage = _dispatch.DispatchStage
@@ -16,9 +18,9 @@ BatchSummaryTracker = _dispatch.BatchSummaryTracker
 ChunkDeliveryReceipt = _dispatch.ChunkDeliveryReceipt
 DEFAULT_GROUP_NAME = _dispatch.DEFAULT_GROUP_NAME
 MergedSendOutcome = _dispatch.MergedSendOutcome
-MessageChain = _dispatch.MessageChain
+MessageChain = _delivery_default.MessageChain
 PendingTweetBatch = _dispatch.PendingTweetBatch
-Plain = _dispatch.Plain
+Plain = _delivery_default.Plain
 PushStopped = _dispatch.PushStopped
 ScheduleGroup = _dispatch.ScheduleGroup
 ScheduledCheckResult = _dispatch.ScheduledCheckResult

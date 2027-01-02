@@ -20,6 +20,7 @@ try:
         parse_config_bool,
         resolve_hide_original_when_translated,
     )
+    from ..delivery import build_plain_reply
     from ..delivery.platforms import PlatformResolver
     from ..media_support.status_link import extract_status_links
     from ..media_support.status_resolve import (
@@ -36,6 +37,7 @@ except ImportError:
         parse_config_bool,
         resolve_hide_original_when_translated,
     )
+    from delivery import build_plain_reply
     from delivery.platforms import PlatformResolver
     from media_support.status_link import extract_status_links
     from media_support.status_resolve import (
@@ -258,8 +260,9 @@ class LinkPreviewMixin:
                     )
                     try:
                         await event.send(
-                            event.plain_result(
-                                f"推文链接解析失败：{link.canonical_url}"
+                            build_plain_reply(
+                                event,
+                                f"推文链接解析失败：{link.canonical_url}",
                             )
                         )
                     except Exception as send_exc:
@@ -289,8 +292,9 @@ class LinkPreviewMixin:
                     )
                     try:
                         await event.send(
-                            event.plain_result(
-                                f"推文链接解析失败：{link.canonical_url}"
+                            build_plain_reply(
+                                event,
+                                f"推文链接解析失败：{link.canonical_url}",
                             )
                         )
                     except Exception as send_exc:

@@ -34,12 +34,38 @@ except ImportError:
 
 
 def build_message_chain(components, *, link_style: str = "plain") -> MessageChain:
-    """Build a MessageChain and enable Telegram markdown only for telegram_md."""
+    """Build a MessageChain with explicit Markdown intent."""
     chain = MessageChain(components)
-    # Only enable markdown when caller asked for telegram_md; never override plain.
-    if link_style == "telegram_md" and hasattr(chain, "use_markdown"):
-        chain.use_markdown(True)
+    if hasattr(chain, "use_markdown"):
+        if link_style == "telegram_md":
+            chain.use_markdown(True)
+        elif link_style == "plain":
+            chain.use_markdown(False)
     return chain
+
+
+def build_plain_chain(text: str) -> MessageChain:
+    """Build a plain-text MessageChain with explicit ``use_markdown(False)``."""
+    return build_message_chain([Plain(text)], link_style="plain")
+
+
+def build_plain_reply(event, text: str):
+    """Build a plain-text reply that opts out of implicit platform Markdown.
+
+    AstrBot >=4.30 treats ``use_markdown_=None`` as native Markdown on QQ
+    Official (and DingTalk). Explicitly marking plain command replies with
+    ``use_markdown(False)`` prevents underscores, asterisks, and UMO strings
+    from being parsed as Markdown while remaining compatible with lightweight
+    test stubs that do not expose ``use_markdown``.
+    """
+    result = (
+        event.plain_result(text)
+        if hasattr(event, "plain_result")
+        else build_plain_chain(text)
+    )
+    if hasattr(result, "use_markdown"):
+        result.use_markdown(False)
+    return result
 
 
 class DefaultDeliveryAdapter(DeliveryAdapter):

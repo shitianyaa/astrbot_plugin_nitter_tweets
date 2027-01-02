@@ -6,7 +6,6 @@ import asyncio
 import time
 from inspect import getattr_static
 
-from astrbot.api.all import MessageChain, Plain
 from astrbot.api.event import AstrMessageEvent
 
 try:
@@ -15,7 +14,7 @@ try:
         config_get,
         resolve_hide_original_when_translated,
     )
-    from ..delivery import DeliveryResult
+    from ..delivery import DeliveryResult, build_plain_chain, build_plain_reply
     from ..media_support.routing import backend_uses_fx, backend_uses_nitter
     from ..shared import normalize_username, sanitize_sensitive_text
     from ..shared.delivery_trace import (
@@ -31,7 +30,7 @@ except ImportError:
         config_get,
         resolve_hide_original_when_translated,
     )
-    from delivery import DeliveryResult
+    from delivery import DeliveryResult, build_plain_chain, build_plain_reply
     from media_support.routing import backend_uses_fx, backend_uses_nitter
     from shared import normalize_username, sanitize_sensitive_text
     from shared.delivery_trace import (
@@ -74,13 +73,13 @@ async def _cmd_tweets_impl(
             if is_media_only
             else f"用法：{cmd} 用户名 [数量]"
         )
-        await event.send(event.plain_result(f"{hint}\n例如：{cmd} nasa 5"))
+        await event.send(build_plain_reply(event, f"{hint}\n例如：{cmd} nasa 5"))
         return
 
     cooldown_left = self._cooldown_left(event)
     if cooldown_left > 0:
         await event.send(
-            event.plain_result(f"请求太快啦，{cooldown_left:.0f} 秒后再试。")
+            build_plain_reply(event, f"请求太快啦，{cooldown_left:.0f} 秒后再试。")
         )
         return
 
@@ -109,7 +108,7 @@ async def _cmd_tweets_impl(
     if raw_limit:
         parsed_limit, limit_error = self._parse_command_limit(raw_limit)
         if limit_error:
-            await event.send(event.plain_result(limit_error))
+            await event.send(build_plain_reply(event, limit_error))
             return
         requested_limit = parsed_limit
     else:
@@ -126,7 +125,7 @@ async def _cmd_tweets_impl(
         desc = "推文"
 
     await event.send(
-        event.plain_result(f"正在获取 @{username} 最近最多 {limit} 条{desc}...")
+        build_plain_reply(event, f"正在获取 @{username} 最近最多 {limit} 条{desc}...")
     )
 
     started = time.perf_counter()
@@ -197,7 +196,7 @@ async def _cmd_tweets_impl(
                     warning=True,
                 )
                 await event.send(
-                    event.plain_result(f"获取 @{username} 推文失败，请稍后重试。")
+                    build_plain_reply(event, f"获取 @{username} 推文失败，请稍后重试。")
                 )
                 return
             safe_block_log(
@@ -248,8 +247,9 @@ async def _cmd_tweets_impl(
                 warning=True,
             )
             await event.send(
-                event.plain_result(
-                    f"获取 @{username} 推文失败，请检查自建 Nitter 实例。"
+                build_plain_reply(
+                    event,
+                    f"获取 @{username} 推文失败，请检查自建 Nitter 实例。",
                 )
             )
             return
@@ -268,14 +268,16 @@ async def _cmd_tweets_impl(
             sensitive_filtered=sensitive_filtered,
         )
         if sensitive_filtered:
-            await event.send(event.plain_result("本次查询结果均因敏感标记被过滤。"))
+            await event.send(
+                build_plain_reply(event, "本次查询结果均因敏感标记被过滤。")
+            )
             return
         empty_msg = (
             f"没有找到 @{username} 的{desc}。"
             if is_media_only
             else f"没有找到 @{username} 的公开推文。"
         )
-        await event.send(event.plain_result(empty_msg))
+        await event.send(build_plain_reply(event, empty_msg))
         return
 
     kwargs = {}
@@ -527,10 +529,7 @@ async def _send_manual_tweets_with_fallback(
             else "⚠️ 内容触发平台风控，已自动略过。"
         )
         try:
-            if hasattr(event, "plain_result"):
-                await event.send(event.plain_result(notice))
-            else:
-                await event.send(MessageChain([Plain(notice)]))
+            await event.send(build_plain_reply(event, notice))
         except Exception as exc:
             safe_block_log(
                 "warning",
@@ -552,7 +551,7 @@ async def _send_manual_tweets_with_fallback(
     )
     try:
         record_plain_fallback()
-        await event.send(MessageChain([Plain(fallback_text)]))
+        await event.send(build_plain_chain(fallback_text))
         if any(getattr(tweet, "media", None) for tweet in remaining):
             record_warning("已降级为纯文本")
         record_sent(len(tweets))
@@ -564,13 +563,8 @@ async def _send_manual_tweets_with_fallback(
         )
         try:
             await event.send(
-                MessageChain(
-                    [
-                        Plain(
-                            f"已获取 @{username} 的推文，但发送失败。"
-                            "请查看插件日志或稍后重试。"
-                        )
-                    ]
+                build_plain_chain(
+                    f"已获取 @{username} 的推文，但发送失败。请查看插件日志或稍后重试。"
                 )
             )
         except Exception as notice_exc:

@@ -1,3 +1,8 @@
+try:
+    from ..delivery import build_plain_chain, build_plain_reply
+except ImportError:
+    from delivery import build_plain_chain, build_plain_reply
+
 from .link_preview import LinkPreviewMixin
 from .maintenance import MaintenanceCommandMixin
 from .manual import ManualCommandMixin
@@ -10,4 +15,6 @@ __all__ = [
     "ManualCommandMixin",
     "SubscriptionCommandMixin",
     "TargetBlacklistCommandMixin",
+    "build_plain_chain",
+    "build_plain_reply",
 ]

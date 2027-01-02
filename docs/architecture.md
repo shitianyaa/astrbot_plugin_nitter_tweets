@@ -235,7 +235,7 @@ UMO 的第一段是平台实例 ID，不能直接据此断言平台类型。
 
 ### 其他平台
 
-- `qq_official.py` 区分 Event Markdown 与基于 OpenID 的 UMO 主动发送。主动 Markdown 被拒可退为文本，媒体单独发送。
+- `qq_official.py` 与 `qq_official_support.py` 兼容 AstrBot `qq-bot-python-sdk`（`v4.31+`）与旧版 `botpy` 入口，区分 Event Markdown 与基于 OpenID 的 UMO 主动发送。按错误码（`40034012`、`50056`）与旧文案退回独立纯文本，支持限流等待重试与 4000 字上限自动分段；群主动发送同步预热会话场景以保障冷启动后的媒体上传，媒体仍单独发送。普通命令、无更新通知与纯文本链显式关闭隐式 Markdown。
 - `lark.py` 优先原生 post，`lark_support.py` 解析客户端并读取本地图片。必须提供文件系统路径，失败可退到普通消息和附件。
 - `telegram.py` 为文本关闭链接预览。flood control 的等待值不超过 120 秒时加 1 秒再重试同一条，超限或重试失败停止该降级路径。
 - `default.py` 承接微信 OC 等普通适配器。仅媒体降级仍受文字可见性约束。非 OneBot 平台不走 OneBot 编码梯度。

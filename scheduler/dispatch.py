@@ -30,23 +30,13 @@ except ImportError:
     )
 
 try:
-    from astrbot.api.all import MessageChain
-except ImportError:
-    from astrbot.api.event import MessageChain
-
-try:
-    from astrbot.api.message_components import Plain
-except ImportError:
-    from astrbot.core.message.components import Plain
-
-try:
     from ..ai import format_ai_tweet_summary
     from ..config import (
         config_get,
         configured_merge_tweet_threshold,
         parse_config_bool,
     )
-    from ..delivery import MergedSendOutcome, SendOutcome
+    from ..delivery import MergedSendOutcome, SendOutcome, build_plain_chain
     from ..delivery.outcomes import (
         ChunkDeliveryReceipt,
         TweetDeliveryReceipt,
@@ -77,7 +67,7 @@ except ImportError:
         configured_merge_tweet_threshold,
         parse_config_bool,
     )
-    from delivery import MergedSendOutcome, SendOutcome
+    from delivery import MergedSendOutcome, SendOutcome, build_plain_chain
     from delivery.outcomes import (
         ChunkDeliveryReceipt,
         TweetDeliveryReceipt,
@@ -479,7 +469,7 @@ class DispatchStage:
         success = 0
         for target_index, umo in enumerate(result.targets):
             try:
-                chain = MessageChain([Plain(text)])
+                chain = build_plain_chain(text)
                 await before_platform_send()
                 sent = await self._host.context.send_message(umo, chain)
                 if sent is not False:

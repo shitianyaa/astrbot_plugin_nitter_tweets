@@ -203,3 +203,33 @@ def test_pause_and_resume_commands_cover_success_global_hold_and_errors(plugin):
     asyncio.run(plugin.cmd_tweets_resume(boom_evt, "boom"))
     assert "恢复保存失败，暂停状态保持。" in boom_evt.sent[-1]
     assert calls[0] == ("science", True, "聊天指令")
+
+
+def test_plain_command_replies_opt_out_of_implicit_markdown(plugin):
+    from astrbot.core.message.message_event_result import (
+        MessageChain,
+        MessageEventResult,
+    )
+
+    from delivery import build_plain_chain, build_plain_reply
+
+    class _RealChainEvent(_Event):
+        def plain_result(self, text):
+            return MessageEventResult().message(text)
+
+    stub_reply = build_plain_reply(_Event("cmd"), "hello_world")
+    assert stub_reply == "hello_world"
+
+    real_reply = build_plain_reply(_RealChainEvent("cmd"), "hello_world")
+    assert getattr(real_reply, "use_markdown_", None) is False
+
+    plain_chain = build_plain_chain("hello_world")
+    assert isinstance(plain_chain, MessageChain)
+    assert getattr(plain_chain, "use_markdown_", None) is False
+
+    plugin.media = SimpleNamespace(
+        clear_cache=lambda: SimpleNamespace(removed=1, failed=0, skipped_dirs=0)
+    )
+    evt = _RealChainEvent("推文缓存清理")
+    asyncio.run(plugin.cmd_tweets_clear_cache(evt))
+    assert getattr(evt.sent[-1], "use_markdown_", None) is False

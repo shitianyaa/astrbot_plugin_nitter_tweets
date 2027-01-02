@@ -477,6 +477,10 @@ async def test_no_update_notice_respects_recovery_and_hidden_text(
     await DispatchStage(scheduler).finish(group, result, candidates, prepared, True)
     if mode == "normal":
         scheduler._send_no_update_notice.assert_awaited_once_with(result, 0)
+        scheduler.context.send_message = AsyncMock(return_value=True)
+        await DispatchStage(scheduler).send_no_update_notice(result, 0)
+        sent_chain = scheduler.context.send_message.await_args.args[1]
+        assert getattr(sent_chain, "use_markdown_", None) is False
     else:
         scheduler._send_no_update_notice.assert_not_awaited()
 

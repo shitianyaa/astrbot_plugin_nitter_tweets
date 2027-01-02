@@ -5,11 +5,11 @@ from astrbot.core.star.filter.command import GreedyStr
 
 try:
     from ..config.subscriptions import save_target_blacklist
-    from ..delivery import TweetSender
+    from ..delivery import TweetSender, build_plain_reply
     from ..shared.scheduler_access import target_blacklist_lock
 except ImportError:
     from config.subscriptions import save_target_blacklist
-    from delivery import TweetSender
+    from delivery import TweetSender, build_plain_reply
     from shared.scheduler_access import target_blacklist_lock
 
 
@@ -42,21 +42,23 @@ class TargetBlacklistCommandMixin:
     ):
         event.stop_event()
         if not action:
-            await event.send(event.plain_result(self._target_blacklist_usage()))
+            await event.send(build_plain_reply(event, self._target_blacklist_usage()))
             return
 
         target_umo, values = self._parse_target_blacklist_args(event, tokens)
         if action == "list":
             if values:
-                await event.send(event.plain_result(self._target_blacklist_usage()))
+                await event.send(
+                    build_plain_reply(event, self._target_blacklist_usage())
+                )
                 return
             await event.send(
-                event.plain_result(self._format_target_blacklist(target_umo))
+                build_plain_reply(event, self._format_target_blacklist(target_umo))
             )
             return
 
         if not target_umo or not values:
-            await event.send(event.plain_result(self._target_blacklist_usage()))
+            await event.send(build_plain_reply(event, self._target_blacklist_usage()))
             return
 
         parsed_users: list[tuple[str, str]] = []
@@ -70,8 +72,9 @@ class TargetBlacklistCommandMixin:
                 parsed_users.append((raw_value, username.users[0]))
         if invalid:
             await event.send(
-                event.plain_result(
-                    "无效博主用户名：" + self._format_limited_values(invalid)
+                build_plain_reply(
+                    event,
+                    "无效博主用户名：" + self._format_limited_values(invalid),
                 )
             )
             return
@@ -83,8 +86,9 @@ class TargetBlacklistCommandMixin:
                 info = self.scheduler.config_reader.parse_target_blocked_users()
             except Exception as exc:
                 await event.send(
-                    event.plain_result(
-                        f"读取目标作者黑名单失败：{type(exc).__name__}: {exc}"
+                    build_plain_reply(
+                        event,
+                        f"读取目标作者黑名单失败：{type(exc).__name__}: {exc}",
                     )
                 )
                 return
@@ -111,7 +115,7 @@ class TargetBlacklistCommandMixin:
             )
 
         if save_error:
-            await event.send(event.plain_result(f"保存失败：{save_error}"))
+            await event.send(build_plain_reply(event, f"保存失败：{save_error}"))
             return
 
         action_label = "已加入" if action == "add" else "已移除"
@@ -122,7 +126,7 @@ class TargetBlacklistCommandMixin:
         ]
         if duplicates:
             lines.append("已存在或未找到：" + self._format_limited_values(duplicates))
-        await event.send(event.plain_result("\n".join(lines)))
+        await event.send(build_plain_reply(event, "\n".join(lines)))
 
     def _parse_target_blacklist_args(
         self, event: AstrMessageEvent, tokens: list[str]

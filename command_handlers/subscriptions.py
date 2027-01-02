@@ -12,6 +12,7 @@ try:
         default_import_group,
         normalize_import_username,
     )
+    from ..delivery import build_plain_reply
     from ..scheduler import ScheduleGroup
     from ..scheduler.subscriptions import change_subscriptions_locked
     from ..shared.group_ids import DEFAULT_GROUP_ID, DEFAULT_GROUP_NAME
@@ -23,6 +24,7 @@ except ImportError:
         default_import_group,
         normalize_import_username,
     )
+    from delivery import build_plain_reply
     from scheduler import ScheduleGroup
     from scheduler.subscriptions import change_subscriptions_locked
     from shared.group_ids import DEFAULT_GROUP_ID, DEFAULT_GROUP_NAME
@@ -36,7 +38,9 @@ class SubscriptionCommandMixin:
         event.stop_event()
         groups = self.scheduler.config_reader.schedule_groups(log_invalid_targets=False)
         if not groups:
-            await event.send(event.plain_result("Nitter 订阅列表\n没有可用分组。"))
+            await event.send(
+                build_plain_reply(event, "Nitter 订阅列表\n没有可用分组。")
+            )
             return
 
         total_sources = sum(len(g.account_keys) for g in groups)
@@ -65,7 +69,7 @@ class SubscriptionCommandMixin:
                 lines.append(
                     f"  （List ID {len(group.list_ids)} 个，详情见 /推文状态）"
                 )
-        await event.send(event.plain_result("\n".join(lines)))
+        await event.send(build_plain_reply(event, "\n".join(lines)))
 
     async def _cmd_tweets_export_subscriptions_impl(
         self, event: AstrMessageEvent, args=GreedyStr
@@ -81,10 +85,11 @@ class SubscriptionCommandMixin:
             )
             if group is None:
                 await event.send(
-                    event.plain_result(
+                    build_plain_reply(
+                        event,
                         f"未找到分组：{group_name}\n"
                         "可用分组: "
-                        + self._format_limited_values(self._available_group_labels())
+                        + self._format_limited_values(self._available_group_labels()),
                     )
                 )
                 return
@@ -100,7 +105,7 @@ class SubscriptionCommandMixin:
             f"lists={list_count}" + (f", filter={group_name!r}" if group_name else "")
         )
         await event.send(
-            event.plain_result("\n".join(self._export_subscription_lines(groups)))
+            build_plain_reply(event, "\n".join(self._export_subscription_lines(groups)))
         )
 
     async def _cmd_tweets_delete_subscriptions_impl(
@@ -150,7 +155,7 @@ class SubscriptionCommandMixin:
                 f"{prefix}无效: " + self._format_limited_values(info.invalid_entries)
             )
 
-        await event.send(event.plain_result("\n".join(lines)))
+        await event.send(build_plain_reply(event, "\n".join(lines)))
 
     async def _cmd_tweets_import_impl(self, event: AstrMessageEvent, args=GreedyStr):
         """批量导入定时订阅账号，可指定分组。"""
@@ -181,7 +186,7 @@ class SubscriptionCommandMixin:
                     message = self._format_subscription_change(
                         group, change, len(entries), delete=delete
                     )
-        await event.send(event.plain_result(message))
+        await event.send(build_plain_reply(event, message))
 
     def _subscription_input_error(
         self,

@@ -11,6 +11,7 @@ import pytest
 from astrbot.api.message_components import Plain
 from astrbot.core.message.message_event_result import MessageChain
 
+import delivery.qq_official as qq_official_delivery_module
 import delivery.telegram as telegram_delivery_module
 from delivery import SendOutcome, TweetSender
 from delivery.default import DefaultDeliveryAdapter, build_message_chain
@@ -430,7 +431,7 @@ async def test_merged_direct_retries_and_fallback_preserve_telegram_markdown(tmp
 @trace_delivery_task
 async def test_forward_plain_fallbacks_preserve_telegram_markdown(monkeypatch):
     plain_chain = build_message_chain([Plain("hi")], link_style="plain")
-    assert getattr(plain_chain, "use_markdown_", False) in (False, None)
+    assert getattr(plain_chain, "use_markdown_", None) is False
 
     sender = TweetSender({})
     tweet = TweetItem(
@@ -928,10 +929,16 @@ def _plain_text(chain):
     )
 
 
-def _qq_tweet(*, media=None, text="hello *world*", translation="") -> TweetItem:
+def _qq_tweet(
+    *,
+    media=None,
+    text="hello *world*",
+    translation="",
+    link="https://x.com/nasa/status/1",
+) -> TweetItem:
     return TweetItem(
         text=text,
-        link="https://x.com/nasa/status/1",
+        link=link,
         published="2026-08-10 12:00:00",
         media=list(media or []),
         translation=translation,
@@ -971,13 +978,35 @@ async def test_qq_official_pure_media_skips_empty_markdown_and_text():
     )
 
 
-def _official_umo_adapter(sender, api, *, message_type="GroupMessage"):
+def _official_umo_adapter(
+    sender,
+    api=None,
+    *,
+    messages=None,
+    message_type="GroupMessage",
+    session_id=None,
+    session_scene=None,
+    remember_session_scene=None,
+):
+    resolved_session = (
+        session_id
+        if session_id is not None
+        else ("group-openid" if message_type == "GroupMessage" else "user-openid")
+    )
+    client_attrs = {}
+    if messages is not None:
+        client_attrs["messages"] = messages
+    if api is not None:
+        client_attrs["api"] = api
+    platform_attrs = {"client": SimpleNamespace(**client_attrs)}
+    if session_scene is not None:
+        platform_attrs["_session_scene"] = session_scene
+    if remember_session_scene is not None:
+        platform_attrs["remember_session_scene"] = remember_session_scene
     profile = SimpleNamespace(
         message_type=message_type,
-        session_id=(
-            "group-openid" if message_type == "GroupMessage" else "user-openid"
-        ),
-        platform=SimpleNamespace(client=SimpleNamespace(api=api)),
+        session_id=resolved_session,
+        platform=SimpleNamespace(**platform_attrs),
         should_split_qq_direct_images=True,
         should_split_qq_direct_videos=True,
     )
@@ -1136,13 +1165,110 @@ async def test_qq_official_scheduled_summary_uses_markdown_api():
     assert "content" not in payload
 
 
+class _QQAPIError(RuntimeError):
+    def __init__(
+        self, message: str = "", *, code: int | None = None, status: int | None = None
+    ):
+        super().__init__(message)
+        self.code = code
+        self.status = status
+
+
+class RateLimitError(RuntimeError):
+    def __init__(
+        self, message: str = "rate limited", *, retry_after: float | None = None
+    ):
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+class SequenceNumberError(RuntimeError):
+    pass
+
+
 @pytest.mark.asyncio
-async def test_qq_official_umo_markdown_rejection_falls_back_to_plain_text():
+@pytest.mark.parametrize(
+    (
+        "message_type",
+        "raw_session_id",
+        "expected_target",
+        "sdk_method",
+        "legacy_method",
+    ),
+    [
+        (
+            "GroupMessage",
+            "user_A1B2C3D4E5F60718293A4B5C6D7E8F90",
+            "A1B2C3D4E5F60718293A4B5C6D7E8F90",
+            "send_group",
+            "post_group_message",
+        ),
+        (
+            "FriendMessage",
+            "user-openid",
+            "user-openid",
+            "send_c2c",
+            "post_c2c_message",
+        ),
+    ],
+)
+async def test_qq_official_umo_prefers_v431_sdk_over_legacy_api(
+    message_type,
+    raw_session_id,
+    expected_target,
+    sdk_method,
+    legacy_method,
+):
+    sender = _sender(images=False, videos=False)
+    messages = SimpleNamespace(**{sdk_method: AsyncMock(return_value={"id": "sdk-1"})})
+    legacy_api = SimpleNamespace(
+        **{legacy_method: AsyncMock(return_value={"id": "legacy-1"})}
+    )
+    adapter = _official_umo_adapter(
+        sender,
+        legacy_api,
+        messages=messages,
+        message_type=message_type,
+        session_id=raw_session_id,
+    )
+
+    outcome = await adapter.send_to_umo(
+        object(),
+        f"official:{message_type}:{raw_session_id}",
+        "nasa",
+        "https://nitter.example",
+        [_qq_tweet()],
+    )
+
+    assert outcome.success is True
+    sdk_call = getattr(messages, sdk_method)
+    sdk_call.assert_awaited_once()
+    getattr(legacy_api, legacy_method).assert_not_awaited()
+    assert sdk_call.await_args.args == (expected_target,)
+    payload = sdk_call.await_args.kwargs
+    assert payload["msg_type"] == 2
+    assert payload["markdown"]["content"].startswith("**@nasa**")
+    assert "content" not in payload
+    assert "msg_id" not in payload
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "rejection_exc",
+    [
+        RuntimeError("不允许发送原生 markdown"),
+        _QQAPIError("markdown not allowed", code=40034012),
+        _QQAPIError("forbidden markdown", code=50056),
+    ],
+)
+async def test_qq_official_umo_markdown_rejection_falls_back_to_plain_text(
+    rejection_exc,
+):
     sender = _sender(images=False, videos=False)
     api = SimpleNamespace(
         post_group_message=AsyncMock(
             side_effect=[
-                RuntimeError("不允许发送原生 markdown"),
+                rejection_exc,
                 {"id": "1"},
             ]
         )
@@ -1178,6 +1304,297 @@ async def test_qq_official_umo_markdown_rejection_falls_back_to_plain_text():
     assert "**" not in plain_payload["content"]
     assert "markdown" not in plain_payload
     assert plain_payload["msg_seq"] == markdown_payload["msg_seq"] + 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("rate_exc", "expected_sleep"),
+    [
+        (RateLimitError("hit rate limit", retry_after=3), 4.0),
+        (_QQAPIError("proactive frequency limit", code=40034100), 5.0),
+        (SequenceNumberError("too many requests"), 5.0),
+    ],
+)
+async def test_qq_official_rate_limit_waits_once_and_retries(
+    monkeypatch, rate_exc, expected_sleep
+):
+    sleeps: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(qq_official_delivery_module.asyncio, "sleep", fake_sleep)
+    sender = _sender(images=False, videos=False)
+    messages = SimpleNamespace(
+        send_group=AsyncMock(side_effect=[rate_exc, {"id": "ok"}])
+    )
+    adapter = _official_umo_adapter(sender, messages=messages)
+
+    outcome = await adapter.send_to_umo(
+        object(),
+        "official:GroupMessage:group-openid",
+        "nasa",
+        "https://nitter.example",
+        [_qq_tweet()],
+    )
+
+    assert outcome.success is True
+    assert sleeps == [expected_sleep]
+    assert messages.send_group.await_count == 2
+    assert messages.send_group.await_args_list[0].kwargs["msg_type"] == 2
+    assert messages.send_group.await_args_list[1].kwargs["msg_type"] == 2
+
+
+@pytest.mark.asyncio
+async def test_qq_official_rate_limit_stops_without_plain_fallback_when_exhausted(
+    monkeypatch,
+):
+    sleeps: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(qq_official_delivery_module.asyncio, "sleep", fake_sleep)
+
+    # Excessive retry_after skips sleeping and stops retryable degradation.
+    sender = _sender(images=False, videos=False)
+    messages_long = SimpleNamespace(
+        send_group=AsyncMock(side_effect=RateLimitError("slow down", retry_after=120))
+    )
+    adapter_long = _official_umo_adapter(sender, messages=messages_long)
+    long_outcome = await adapter_long.send_to_umo(
+        object(),
+        "official:GroupMessage:group-openid",
+        "nasa",
+        "https://nitter.example",
+        [_qq_tweet()],
+    )
+    assert long_outcome.success is False
+    assert "限流" in long_outcome.warning
+    assert sleeps == []
+    assert messages_long.send_group.await_count == 1
+
+    # Repeated rate limit after one backoff stops without falling back to plain text.
+    messages_repeat = SimpleNamespace(
+        send_group=AsyncMock(
+            side_effect=[
+                RateLimitError("first", retry_after=2),
+                RateLimitError("still limited", retry_after=4),
+            ]
+        )
+    )
+    adapter_repeat = _official_umo_adapter(sender, messages=messages_repeat)
+    repeat_outcome = await adapter_repeat.send_to_umo(
+        object(),
+        "official:GroupMessage:group-openid",
+        "nasa",
+        "https://nitter.example",
+        [_qq_tweet()],
+    )
+    assert repeat_outcome.success is False
+    assert "限流" in repeat_outcome.warning
+    assert sleeps == [3.0]
+    assert messages_repeat.send_group.await_count == 2
+
+    # AstrBot event/media path uses retry_after_flood_control on 429/RateLimitError.
+    sleeps.clear()
+    real_sender = TweetSender({})
+    real_sender.platform_resolver = SimpleNamespace(
+        from_event=lambda _event: PlatformProfile(
+            platform_id="qq_official",
+            platform_types=("qq_official",),
+            message_type="GroupMessage",
+            session_id="group-openid",
+        )
+    )
+    event = SimpleNamespace(
+        unified_msg_origin="qq_official:GroupMessage:group-openid",
+        send=AsyncMock(side_effect=[RateLimitError("media 429", retry_after=2), None]),
+    )
+    attempt = await real_sender._send_event_chain(
+        event,
+        MessageChain([Plain("media")]),
+        "qq media",
+    )
+    assert attempt.success is True
+    assert sleeps == [3.0]
+    assert event.send.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_qq_official_proactive_scene_warmup_and_channel_delegation():
+    group_openid = "A1B2C3D4E5F60718293A4B5C6D7E8F90"
+
+    # 1. Confirmed group text send warms cold-start group scene (unique_session normalized).
+    scenes: dict[str, str] = {}
+    remembered: list[tuple[str, str]] = []
+
+    def remember(sid: str, scene: str) -> None:
+        remembered.append((sid, scene))
+        scenes[sid] = scene
+
+    sender = _sender(images=False, videos=False)
+    messages = SimpleNamespace(send_group=AsyncMock(return_value={"id": "ok"}))
+    adapter = _official_umo_adapter(
+        sender,
+        messages=messages,
+        session_id=f"user_{group_openid}",
+        session_scene=scenes,
+        remember_session_scene=remember,
+    )
+    outcome = await adapter.send_to_umo(
+        object(),
+        f"official:GroupMessage:user_{group_openid}",
+        "nasa",
+        "https://nitter.example",
+        [_qq_tweet()],
+    )
+    assert outcome.success is True
+    assert remembered == [(group_openid, "group")]
+
+    # 2. media_only + hide_media_text warms 32-hex group_openid, skips numeric guild channel_id,
+    # and never overwrites an existing "channel" scene.
+    tweet_with_img = _qq_tweet(
+        media=[TweetMedia("image", "https://pbs.example/1.jpg", Path("1.jpg"))]
+    )
+    for session_id, initial_scene, expected_calls in [
+        (group_openid, {}, [(group_openid, "group")]),
+        ("1234567890", {}, []),
+        (group_openid, {group_openid: "channel"}, []),
+    ]:
+        seen_calls: list[tuple[str, str]] = []
+        media_sender = _sender(images=True, videos=False)
+        media_sender.renderer.hide_media_text = True
+        media_sender.renderer.send_batch_summary_enabled = False
+        media_adapter = _official_umo_adapter(
+            media_sender,
+            messages=SimpleNamespace(send_group=AsyncMock(return_value={"id": "ok"})),
+            session_id=session_id,
+            session_scene=dict(initial_scene),
+            remember_session_scene=lambda sid, scene, calls=seen_calls: calls.append(
+                (sid, scene)
+            ),
+        )
+        media_outcome = await media_adapter.send_to_umo(
+            object(),
+            f"official:GroupMessage:{session_id}",
+            "nasa",
+            "https://nitter.example",
+            [tweet_with_img],
+            media_only=True,
+        )
+        assert media_outcome.success is True
+        assert seen_calls == expected_calls
+
+    # 3. Recorded guild "channel" scene delegates to AstrBot (returns None from send_context_chain).
+    channel_messages = SimpleNamespace(send_group=AsyncMock(return_value={"id": "no"}))
+    channel_adapter = _official_umo_adapter(
+        _sender(images=False, videos=False),
+        messages=channel_messages,
+        session_id="987654321",
+        session_scene={"987654321": "channel"},
+    )
+    chain = QQOfficialDeliveryAdapter._message_chain(
+        [Plain("**@nasa**")],
+        link_style="qq_official_md",
+        plain_text="@nasa",
+    )
+    delegated = await channel_adapter.send_context_chain(
+        object(),
+        "official:GroupMessage:987654321",
+        chain,
+        "guild channel",
+    )
+    assert delegated is None
+    channel_messages.send_group.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_qq_official_splits_oversized_messages_within_limit():
+    limit = QQOfficialDeliveryAdapter.MAX_MESSAGE_CHARS
+
+    # 1. Multi-tweet UMO push > 3800 chars splits at tweet boundaries and pairs plain fallbacks.
+    t1 = _qq_tweet(
+        text="第一条正文 " + ("a" * 2200), link="https://x.com/nasa/status/1"
+    )
+    t2 = _qq_tweet(
+        text="第二条正文 " + ("b" * 2200), link="https://x.com/nasa/status/2"
+    )
+    sender = _sender(images=False, videos=False)
+    messages = SimpleNamespace(
+        send_group=AsyncMock(
+            side_effect=[
+                _QQAPIError("markdown blocked", code=40034012),
+                {"id": "plain-1"},
+                _QQAPIError("markdown blocked", code=40034012),
+                {"id": "plain-2"},
+            ]
+        )
+    )
+    adapter = _official_umo_adapter(sender, messages=messages)
+    outcome = await adapter.send_to_umo(
+        object(),
+        "official:GroupMessage:group-openid",
+        "nasa",
+        "https://nitter.example",
+        [t1, t2],
+    )
+    assert outcome.success is True
+    assert messages.send_group.await_count == 4
+    md_chunks = [
+        call.kwargs["markdown"]["content"]
+        for call in messages.send_group.await_args_list
+        if call.kwargs["msg_type"] == 2
+    ]
+    plain_chunks = [
+        call.kwargs["content"]
+        for call in messages.send_group.await_args_list
+        if call.kwargs["msg_type"] == 0
+    ]
+    assert len(md_chunks) == 2
+    assert len(plain_chunks) == 2
+    assert all(len(chunk) <= limit for chunk in md_chunks)
+    assert all(len(chunk) <= limit and "**" not in chunk for chunk in plain_chunks)
+    assert "第一条正文" in md_chunks[0] and "第二条正文" not in md_chunks[0]
+    assert "第二条正文" in md_chunks[1]
+    assert "第一条正文" in plain_chunks[0] and "第二条正文" in plain_chunks[1]
+
+    # 2. Single oversized tweet (> 4500 chars) splits on paragraph boundaries in send_event.
+    long_body = "\n\n".join(f"段落{i} " + ("x" * 1000) for i in range(5))
+    long_tweet = _qq_tweet(text=long_body)
+    event_sender = _sender(images=False, videos=False)
+    event_adapter = _qq_adapter(event_sender)
+    accepted = await event_adapter.send_event(
+        object(),
+        "nasa",
+        "https://nitter.example",
+        [long_tweet],
+    )
+    assert accepted is True
+    assert event_sender._send_event_chain.await_count >= 2
+    for call in event_sender._send_event_chain.await_args_list:
+        chain = call.args[1]
+        assert chain.use_markdown_ is True
+        assert len(_plain_text(chain)) <= limit
+
+    # 3. Oversized summary splits cleanly within limit.
+    summary_text = "\n".join(f"- 摘要行 {i}: " + ("s" * 200) for i in range(25))
+    summary_messages = SimpleNamespace(send_group=AsyncMock(return_value={"id": "ok"}))
+    summary_adapter = _official_umo_adapter(
+        _sender(images=False, videos=False),
+        messages=summary_messages,
+    )
+    summary_outcome = await summary_adapter.send_summary_to_umo(
+        object(),
+        "official:GroupMessage:group-openid",
+        summary_text,
+    )
+    assert summary_outcome.success is True
+    assert summary_messages.send_group.await_count >= 2
+    assert all(
+        len(call.kwargs["markdown"]["content"]) <= limit
+        for call in summary_messages.send_group.await_args_list
+    )
 
 
 @pytest.mark.asyncio

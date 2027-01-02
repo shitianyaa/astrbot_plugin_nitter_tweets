@@ -6,10 +6,12 @@ from astrbot.api.event import AstrMessageEvent
 from astrbot.core.star.filter.command import GreedyStr
 
 try:
+    from ..delivery import build_plain_reply
     from ..media_support.network import UnsafeUrlError, validate_http_url
     from ..shared import normalize_username
     from ..shared.observability import safe_block_log
 except ImportError:
+    from delivery import build_plain_reply
     from media_support.network import UnsafeUrlError, validate_http_url
     from shared import normalize_username
     from shared.observability import safe_block_log
@@ -21,21 +23,22 @@ async def _cmd_mirror_probe_impl(self, event: AstrMessageEvent, args=GreedyStr):
 
     parsed = self._parse_mirror_probe_args(event, args)
     if parsed[3]:
-        await event.send(event.plain_result(parsed[3]))
+        await event.send(build_plain_reply(event, parsed[3]))
         return
     username, limit, instance_text, _ = parsed
 
     cooldown_left = self._cooldown_left(event)
     if cooldown_left > 0:
         await event.send(
-            event.plain_result(f"请求太快啦，{cooldown_left:.0f} 秒后再试。")
+            build_plain_reply(event, f"请求太快啦，{cooldown_left:.0f} 秒后再试。")
         )
         return
 
     self._mark_cooldown(event)
     await event.send(
-        event.plain_result(
-            f"正在测试 {instance_text}：获取 @{username} 最近最多 {limit} 条推文..."
+        build_plain_reply(
+            event,
+            f"正在测试 {instance_text}：获取 @{username} 最近最多 {limit} 条推文...",
         )
     )
 
@@ -49,15 +52,16 @@ async def _cmd_mirror_probe_impl(self, event: AstrMessageEvent, args=GreedyStr):
             f"[NitterTweets] 测试 Nitter 实例失败: username={username}, error={type(exc).__name__}",
         )
         await event.send(
-            event.plain_result(
+            build_plain_reply(
+                event,
                 f"通过 {instance_text} 获取 @{username} 推文失败："
-                "自建 Nitter 实例不可用，或该用户没有公开推文。"
+                "自建 Nitter 实例不可用，或该用户没有公开推文。",
             )
         )
         return
 
     if not tweets:
-        await event.send(event.plain_result(f"没有找到 @{username} 的公开推文。"))
+        await event.send(build_plain_reply(event, f"没有找到 @{username} 的公开推文。"))
         return
 
     await self._send_tweets_response(event, username, instance, tweets)

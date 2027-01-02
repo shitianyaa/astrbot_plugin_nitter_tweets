@@ -20,12 +20,9 @@ PRIVATE_QQ_PLATFORM_TYPES = {
     "snowluma",
 }
 
-# AstrBot registers the WebSocket and webhook adapters under separate names, but
-# ``QQOfficialWebhookMessageEvent`` subclasses ``QQOfficialMessageEvent`` without
-# overriding delivery, so both share one adapter here.  Unrecognised webhook
-# instances would fall back to the default adapter, which never sets
-# ``use_markdown_`` and therefore lets AstrBot send unescaped bodies as native
-# Markdown.
+# AstrBot registers the WebSocket and webhook adapters under separate names,
+# while both share QQ Official's Markdown rendering, direct proactive delivery,
+# group cold-start scene handling, and separate media splitting here.
 QQ_OFFICIAL_PLATFORM_TYPES = {
     "qq_official",
     "qq_official_webhook",

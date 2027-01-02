@@ -18,6 +18,7 @@ try:
         ManualCommandMixin,
         SubscriptionCommandMixin,
         TargetBlacklistCommandMixin,
+        build_plain_reply,
     )
     from .config import (
         config_get,
@@ -40,6 +41,7 @@ except ImportError:
         ManualCommandMixin,
         SubscriptionCommandMixin,
         TargetBlacklistCommandMixin,
+        build_plain_reply,
     )
     from config import (
         config_get,
@@ -204,7 +206,7 @@ class NitterTweetsPlugin(
         )
         if not image_path.is_file():
             await event.send(
-                event.plain_result("推文帮助图片缺失，请联系管理员重新安装插件。")
+                build_plain_reply(event, "推文帮助图片缺失，请联系管理员重新安装插件。")
             )
             return
         await event.send(event.image_result(str(image_path)))

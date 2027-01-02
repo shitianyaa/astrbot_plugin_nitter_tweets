@@ -6,12 +6,12 @@ from astrbot.api.event import AstrMessageEvent
 from astrbot.core.star.filter.command import GreedyStr
 
 try:
-    from ..delivery import TweetSender
+    from ..delivery import TweetSender, build_plain_reply
     from ..media_support.routing import resolve_fetch_backend
     from ..shared import safe_block_log
     from ..shared.scheduler_access import try_acquire_check_lock
 except ImportError:
-    from delivery import TweetSender
+    from delivery import TweetSender, build_plain_reply
     from media_support.routing import resolve_fetch_backend
     from shared import safe_block_log
     from shared.scheduler_access import try_acquire_check_lock
@@ -26,7 +26,9 @@ class MaintenanceCommandMixin:
         """查看定时推文检查状态。"""
         event.stop_event()
         self.scheduler.start(reason="status_command")
-        await event.send(event.plain_result(await self.scheduler.status_summary()))
+        await event.send(
+            build_plain_reply(event, await self.scheduler.status_summary())
+        )
 
     async def _cmd_tweets_pause_impl(
         self, event: AstrMessageEvent, args, *, paused: bool
@@ -57,7 +59,7 @@ class MaintenanceCommandMixin:
                 message = (
                     f"已解除订阅推送暂停：{scope}。受影响的订阅源下次检查先重建基线。"
                 )
-        await event.send(event.plain_result(message))
+        await event.send(build_plain_reply(event, message))
 
     async def _cmd_tweets_check_impl(
         self,
@@ -70,13 +72,13 @@ class MaintenanceCommandMixin:
         target_umo = TweetSender.event_target(event)
         group, error = self._resolve_check_group_for_target(group_name, target_umo)
         if error:
-            await event.send(event.plain_result(error))
+            await event.send(build_plain_reply(event, error))
             return
 
         self.scheduler.start(reason="manual_check")
         group_label = self._check_group_label(group)
         await event.send(
-            event.plain_result(f"正在执行 Nitter 定时检查：{group_label}...")
+            build_plain_reply(event, f"正在执行 Nitter 定时检查：{group_label}...")
         )
         result = await self.scheduler.run_check(
             reason="manual_command",
@@ -84,18 +86,19 @@ class MaintenanceCommandMixin:
             group_name=group.group_id,
             target_override=[target_umo],
         )
-        await event.send(event.plain_result(result.format_message()))
+        await event.send(build_plain_reply(event, result.format_message()))
 
     async def _cmd_tweets_clear_cache_impl(self, event: AstrMessageEvent):
         """清理普通图片/视频缓存。"""
         event.stop_event()
         result = await asyncio.to_thread(self.media.clear_cache)
         await event.send(
-            event.plain_result(
+            build_plain_reply(
+                event,
                 "Nitter 普通媒体缓存清理完成\n"
                 f"已删除文件: {result.removed}\n"
                 f"删除失败: {result.failed}\n"
-                f"已跳过目录: {result.skipped_dirs}"
+                f"已跳过目录: {result.skipped_dirs}",
             )
         )
 
@@ -114,11 +117,12 @@ class MaintenanceCommandMixin:
             )
             if group is None:
                 await event.send(
-                    event.plain_result(
+                    build_plain_reply(
+                        event,
                         "未找到分组："
                         f"{group_name}\n可用分组: "
                         + self._format_limited_values(self._available_group_labels())
-                        + "\n用法：/推文记录清理 [分组名]；不填分组名时重置全部分组。"
+                        + "\n用法：/推文记录清理 [分组名]；不填分组名时重置全部分组。",
                     )
                 )
                 return
@@ -126,8 +130,9 @@ class MaintenanceCommandMixin:
         async with try_acquire_check_lock(self.scheduler) as acquired:
             if not acquired:
                 await event.send(
-                    event.plain_result(
-                        "后台检查或分组操作正在进行，本次未清理推送进度，请稍后重试。"
+                    build_plain_reply(
+                        event,
+                        "后台检查或分组操作正在进行，本次未清理推送进度，请稍后重试。",
                     )
                 )
                 return
@@ -137,12 +142,13 @@ class MaintenanceCommandMixin:
             legacy_deleted = await self.scheduler.storage.delete_legacy_seen_kv()
         scope = self._check_group_label(group) if group else "全部分组"
         await event.send(
-            event.plain_result(
+            build_plain_reply(
+                event,
                 "Nitter 推送进度已重置\n"
                 f"范围: {scope}\n"
                 f"已清除已处理推文记录: {deleted} 条\n"
                 f"旧版记录清理: {'已执行' if legacy_deleted else '无记录或不支持'}\n"
                 "下次检查只记录当前推文，不发送；之后继续推送新内容。\n"
-                "面板推送历史、订阅和媒体文件保留。"
+                "面板推送历史、订阅和媒体文件保留。",
             )
         )

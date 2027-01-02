@@ -843,6 +843,7 @@ async def test_manual_final_status_after_plain_recovery(
 
     await run()
     event.send.assert_awaited_once()
+    assert getattr(event.send.await_args.args[0], "use_markdown_", None) is False
     text = (log.warning if with_media else log.info).call_args.args[0]
     assert f"执行状态: {expected}" in text
     assert "纯文本补发" in text and "发送失败" not in text

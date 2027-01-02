@@ -1,5 +1,10 @@
 from .base import DeliveryAdapter
-from .default import DefaultDeliveryAdapter
+from .default import (
+    DefaultDeliveryAdapter,
+    build_message_chain,
+    build_plain_chain,
+    build_plain_reply,
+)
 from .lark import LarkDeliveryAdapter
 from .onebot import OneBotDeliveryAdapter
 from .outcomes import DeliveryResult, MergedSendOutcome, SendAttempt, SendOutcome
@@ -29,6 +34,9 @@ __all__ = [
     "SendOutcome",
     "TelegramDeliveryAdapter",
     "TweetSender",
+    "build_message_chain",
+    "build_plain_chain",
+    "build_plain_reply",
     "normalize_platform",
     "parse_umo",
 ]
